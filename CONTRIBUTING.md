@@ -40,7 +40,7 @@ cargo test --all
 CI runs the same four gates on every push and pull request, on Linux; see
 [CI](#ci).
 
-63 tests: 47 unit tests in `hocket-core`, three in `hocketd` and thirteen
+71 tests: 54 unit tests in `hocket-core`, four in `hocketd` and thirteen
 integration tests. Integration tests in `tests/`:
 
 | Test | Asserts |

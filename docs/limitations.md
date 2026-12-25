@@ -15,11 +15,12 @@ it does not do yet, and the order the benchmarks and the code point at next.
   proxies model traffic. `http-llm` is a skeleton that sends no request.
 - **Prompt synthesis.** `TaskSpec` has no prompt field, so the scheduler builds a
   deterministic prompt from the task id and its commands.
-- **No shell parsing.** Commands run through `sh -c`; `CommandPolicy` allows
+- **No shell parsing.** A command with no shell syntax is exec'd directly as
+  argv and everything else runs through `sh -c`; `CommandPolicy` allows
   everything until a parser is plugged in.
-- **Singleflight has no TTL** and its key costs two git spawns per command (see
-  [Benchmarks](benchmarks.md)). Only in-flight calls are de-duplicated, and
-  cross-task de-duplication requires a shared workspace path.
+- **Singleflight has no TTL** and a shared workspace pays two git spawns per
+  command for its key (see [Benchmarks](benchmarks.md)). Only in-flight calls are
+  de-duplicated, and cross-task de-duplication requires a shared workspace path.
 - **`SuspendedTool` is reserved.** No pipeline step enters it, so `resume`
   returns `501` for a `SuspendedTool` task (`409` for other states) and nothing
   is released.
@@ -42,8 +43,8 @@ it does not do yet, and the order the benchmarks and the code point at next.
 
 Not committed work, in the order the benchmarks and the code point at:
 
-1. Cache the worktree state hash per task instead of per command, and add a TTL
-   to singleflight.
+1. Add a TTL to singleflight, and read the state hash in process (gix) instead
+   of spawning git for a shared workspace.
 2. Real isolation behind `IsolationBackend`: cgroup v2 limits, then namespaces.
 3. A `prompt` field on `TaskSpec` and a real `LlmClient` behind `http-llm`.
 4. `SuspendedTool` with a working `resume`, for tool approvals and human input.

@@ -196,7 +196,7 @@ async fn scenario_run(quick: bool) -> String {
     std::fs::create_dir_all(&plain).expect("plain dir");
     let output = dir.path().join("out");
 
-    // The executor on its own: spawn sh, run, collect output, reap the group.
+    // The executor on its own: spawn, run, collect output, reap the group.
     let executor = TokioCommandExecutor::new(Arc::new(NoopBackend));
     let mut samples = Vec::new();
     for _ in 0..iterations {
@@ -210,8 +210,9 @@ async fn scenario_run(quick: bool) -> String {
     }
     let per_command = Stats::new(samples);
 
-    // The singleflight key, which the scheduler computes once per command:
-    // two git spawns on a real worktree, two failed spawns anywhere else.
+    // The singleflight key, which the scheduler computes before every command
+    // of a workspace the task does not own: two git spawns on a git worktree,
+    // one failed spawn anywhere else.
     let mut samples = Vec::new();
     for _ in 0..iterations {
         let t = Instant::now();
@@ -267,15 +268,16 @@ async fn scenario_run(quick: bool) -> String {
     let mut out = String::new();
     out.push_str("## 2. Agent run (Monty: ten REPL commands)\n\n");
     out.push_str(&format!(
-        "Where the time of one command goes ({iterations} runs each). The scheduler computes a \
-         singleflight key before every command, and for a trivial command that key costs more \
-         than the command it guards.\n\n"
+        "Where the time of one command goes ({iterations} runs each). A workspace shared by \
+         two tasks pays for a singleflight key before every command, and for a trivial command \
+         that key costs more than the command it guards; a task that owns its worktree skips \
+         it.\n\n"
     ));
     out.push_str(&table(
         &["measurement", "p50", "p95"],
         &[
             vec![
-                "executor: sh -c true".to_string(),
+                "executor: one trivial command".to_string(),
                 format!("{:.2} ms", ms(per_command.p50())),
                 format!("{:.2} ms", ms(per_command.p95())),
             ],
@@ -285,7 +287,7 @@ async fn scenario_run(quick: bool) -> String {
                 format!("{:.2} ms", ms(key_repo.p95())),
             ],
             vec![
-                "singleflight key with no git (fallback)".to_string(),
+                "singleflight key with no git (one failed spawn)".to_string(),
                 format!("{:.2} ms", ms(key_fallback.p50())),
                 format!("{:.2} ms", ms(key_fallback.p95())),
             ],

@@ -70,14 +70,22 @@ output directory, so per-task output stays complete.
 Because the key contains the cwd, two tasks de-duplicate only when they share a
 workspace path. Per-task worktrees differ by construction, so cross-task
 de-duplication needs a shared workspace; the integration test drives exactly
-that. See [Benchmarks](benchmarks.md) for what the key costs.
+that.
+
+A join also needs the state hash to tell two calls apart when their workspace
+differs, and that hash costs a git spawn or two per command — more than a
+trivial command itself. A worktree whose directory is named after the task id
+cannot be handed to a second task (ids are UUIDs), so nothing can join it and
+the scheduler skips the hash: its key is `hash(argv + cwd)`. Only a workspace
+that is not named after the task pays for the state hash on every command.
+See [Benchmarks](benchmarks.md) for what the key costs.
 
 ## Pluggable backends
 
 | Trait | Implementations |
 | --- | --- |
 | `WorktreeBackend` | `GixBackend` (gix 0.91, feature `worktree-mutation`, preferred), `GitCliBackend` (fallback), `PlainWorktreeBackend` (test double), `FallbackWorktreeBackend` (gix, then git CLI) |
-| `CommandExecutor` | `TokioCommandExecutor`: `sh -c`, own process group, group kill on timeout, output appended to `stdout.log` / `stderr.log` |
+| `CommandExecutor` | `TokioCommandExecutor`: a command with no shell syntax is exec'd directly as argv, anything else runs through `sh -c`; own process group, group kill on timeout, output appended to `stdout.log` / `stderr.log` |
 | `IsolationBackend` | `NoopBackend` (default) and a `cgroup` feature skeleton |
 | `LlmClient` | `MockLlmClient` sleeps `llm_wait_ms` and returns a canned completion; a real HTTP client exists only as the `http-llm` feature skeleton and sends nothing |
 | `CommandPolicy` | `AllowAllPolicy` by default; the seam for a `brush-parser` based policy |

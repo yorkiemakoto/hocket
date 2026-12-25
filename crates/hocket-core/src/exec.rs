@@ -100,20 +100,16 @@ impl CommandExecutor for TokioCommandExecutor {
         tokio::fs::create_dir_all(output_dir).await?;
 
         let started = Instant::now();
-        let mut cmd = tokio::process::Command::new("sh");
-        cmd.arg("-c")
-            .arg(command)
-            .current_dir(worktree)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        // Own process group, so a timeout can kill the whole tree.
-        cmd.process_group(0);
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|err| HocketError::Command(format!("failed to spawn sh: {err}")))?;
+        let argv = plain_argv(command);
+        let mut child = match spawn(&argv, command, worktree) {
+            Ok(child) => child,
+            // The shell resolves what this process cannot see and reports a
+            // missing program as exit 127, so it decides whenever the direct
+            // execve fails.
+            Err(_) if argv.is_some() => spawn(&None, command, worktree)
+                .map_err(|err| HocketError::Command(format!("failed to spawn sh: {err}")))?,
+            Err(err) => return Err(HocketError::Command(format!("failed to spawn sh: {err}"))),
+        };
         let pid = child.id();
         if let Some(pid) = pid {
             if let Err(err) = self.isolation.attach(&scope, pid) {
@@ -180,6 +176,83 @@ impl TokioCommandExecutor {
         let _ = self.isolation.kill(scope);
         let _ = child.start_kill();
     }
+}
+
+/// Shell builtins and reserved words. A command that starts with one of
+/// these keeps running through `sh -c`: `sh -c pwd` prints the logical path
+/// while `/bin/pwd` prints the physical one, and most of the others have no
+/// binary at all. `true` and `false` are deliberately absent: they do
+/// nothing but exit, so the binary is indistinguishable from the builtin.
+const SHELL_RESERVED: &[&str] = &[
+    ".", ":", "[", "alias", "bg", "break", "case", "cd", "command", "continue", "do", "done",
+    "echo", "elif", "else", "esac", "eval", "exec", "exit", "export", "fg", "fi", "for",
+    "function", "getopts", "hash", "if", "in", "jobs", "kill", "local", "printf", "pwd", "read",
+    "readonly", "return", "select", "set", "shift", "source", "test", "then", "time", "times",
+    "trap", "type", "ulimit", "umask", "unalias", "unset", "until", "wait", "while",
+];
+
+/// Split a command that needs no shell into its argv.
+///
+/// Splitting on spaces and tabs is exactly what the shell does when the
+/// command holds no quotes, expansions, redirections, operators or
+/// newlines, so the argv is identical and one `sh` start is saved.
+fn plain_argv(command: &str) -> Option<Vec<String>> {
+    // A newline separates commands for the shell; only spaces and tabs
+    // split fields.
+    if command
+        .chars()
+        .any(|c| c.is_whitespace() && c != ' ' && c != '\t')
+    {
+        return None;
+    }
+    let argv: Vec<String> = command
+        .split_ascii_whitespace()
+        .map(str::to_string)
+        .collect();
+    let program = argv.first()?;
+    // A leading `NAME=value` is an assignment to the shell, not a program.
+    if program.contains('=') || SHELL_RESERVED.contains(&program.as_str()) {
+        return None;
+    }
+    if !argv.iter().all(|token| token.chars().all(is_plain_word)) {
+        return None;
+    }
+    Some(argv)
+}
+
+/// Characters the shell passes through untouched: no quoting, no
+/// expansion, no globbing, no redirection, no operator.
+fn is_plain_word(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(c, '_' | '-' | '.' | '/' | ',' | ':' | '@' | '%' | '+' | '=')
+}
+
+/// Spawn the command, preferring a direct execve when `argv` is `Some`.
+fn spawn(
+    argv: &Option<Vec<String>>,
+    command: &str,
+    worktree: &Path,
+) -> std::io::Result<tokio::process::Child> {
+    let mut cmd = match argv {
+        Some(argv) => {
+            let mut cmd = tokio::process::Command::new(&argv[0]);
+            cmd.args(&argv[1..]);
+            cmd
+        }
+        None => {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.arg("-c").arg(command);
+            cmd
+        }
+    };
+    cmd.current_dir(worktree)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    // Own process group, so a timeout can kill the whole tree.
+    cmd.process_group(0);
+    cmd.spawn()
 }
 
 /// Append one command section to output_dir/stdout.log and stderr.log.
@@ -269,6 +342,128 @@ mod tests {
 
     fn executor() -> TokioCommandExecutor {
         TokioCommandExecutor::new(Arc::new(NoopBackend))
+    }
+
+    #[test]
+    fn plain_commands_skip_the_shell() {
+        assert_eq!(plain_argv("true"), Some(vec!["true".to_string()]));
+        assert_eq!(
+            plain_argv("cargo test --lib"),
+            Some(vec![
+                "cargo".to_string(),
+                "test".to_string(),
+                "--lib".to_string()
+            ])
+        );
+        assert_eq!(
+            plain_argv("  /usr/bin/git   status --porcelain "),
+            Some(vec![
+                "/usr/bin/git".to_string(),
+                "status".to_string(),
+                "--porcelain".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn shell_syntax_and_builtins_stay_on_the_shell() {
+        for command in [
+            "",
+            "   ",
+            "echo hi",
+            "echo a > out",
+            "a && b",
+            "a | b",
+            "a; b",
+            "echo $HOME",
+            "echo 'x'",
+            "echo \"x\"",
+            "ls *.rs",
+            "ls ~",
+            "FOO=bar cmd",
+            "cd /tmp",
+            "exit 3",
+            "pwd",
+            "printf x",
+            "test -f x",
+            "[ -f x ]",
+            "if true",
+            "time ls",
+            "echo `date`",
+            "echo $(date)",
+            "echo a\\ b",
+            "cmd # comment",
+            "echo a\necho b",
+        ] {
+            assert_eq!(
+                plain_argv(command),
+                None,
+                "{command:?} must stay on the shell"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_program_falls_back_to_the_shell() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let worktree = dir.path().join("wt");
+        std::fs::create_dir_all(&worktree).expect("worktree dir");
+
+        let result = executor()
+            .run(
+                &worktree,
+                "hocket-no-such-program",
+                &dir.path().join("out"),
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("the shell reports the failure");
+        assert_eq!(result.exit_code, Some(127));
+        assert!(
+            result.stderr.contains("not found"),
+            "stderr: {}",
+            result.stderr
+        );
+    }
+
+    #[tokio::test]
+    async fn quoted_arguments_keep_their_spacing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let worktree = dir.path().join("wt");
+        std::fs::create_dir_all(&worktree).expect("worktree dir");
+
+        let result = executor()
+            .run(
+                &worktree,
+                "echo \"a  b\"",
+                &dir.path().join("out"),
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("command runs");
+        assert_eq!(result.stdout, "a  b\n", "quotes stay the shell's job");
+    }
+
+    #[tokio::test]
+    async fn fast_path_matches_shell_field_splitting() {
+        if !Path::new("/bin/echo").exists() {
+            eprintln!("SKIPPED: no /bin/echo on this host");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let worktree = dir.path().join("wt");
+        std::fs::create_dir_all(&worktree).expect("worktree dir");
+
+        let result = executor()
+            .run(
+                &worktree,
+                "/bin/echo a  b",
+                &dir.path().join("out"),
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("command runs");
+        assert_eq!(result.stdout, "a b\n");
     }
 
     #[tokio::test]
