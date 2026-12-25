@@ -38,15 +38,47 @@ whole kernel is testable without touching the host.
 
 Measured on macOS 27.0 aarch64, 12 logical cores, git 2.54.0, release build,
 one run. Numbers are machine specific; re-run the suite on yours.
+
 | Measurement | Result |
 | --- | --- |
 | 32 tasks, 2 CPU slots, 200 ms model wait | 207 ms suspending vs 4001 ms holding the slot: **19.35x** |
 | 256 tasks suspended at once | 0 CPU and 0 I/O slots held, 3.6 KiB resident memory per task, 128 tasks per CPU slot |
 | New task, gix worktree | 26.9 ms p50 end to end (create 1.4 ms, remove 0.7 ms) |
+
 Suspending is the whole point: the slots are only held while a task works, so
 the gap grows with the number of waiting tasks, not with the work. Full numbers
 and method in [Benchmarks](docs/benchmarks.md); Hocket next to Monty, WASI,
 Pyodide and containers in [Comparison](docs/comparison.md).
+
+## How it compares
+
+Hocket is a task kernel, not a code sandbox: it runs commands with the
+privileges of the daemon user on the host filesystem, so these rows compare
+start latency, agent-run latency, suspend cost and density, not containment.
+Same host and build as the table above.
+
+| Option | New workspace | Ten commands | Suspend + resume | Per waiting worker |
+| --- | --- | --- | --- | --- |
+| OSS Monty 1.7.0, pool open, back to back | 0.07 ms | 1.5 ms | 0.12 ms | 1 worker, 6.2 MiB RSS |
+| OSS Monty 1.7.0, pool idle 1 s | 0.71 ms | 1.5 ms | 0.12 ms | 1 worker, 6.2 MiB RSS |
+| OSS Monty 1.7.0, new pool | 4.1 ms | 1.5 ms | 0.12 ms | 1 worker, 6.2 MiB RSS |
+| WASI, wasmtime 48.0.0, CPython 3.15.3 on WASI | 14.9 ms | 156 ms | n/a | none: 1 instance per command |
+| `python3` subprocess, no isolation | 15.4 ms | 154 ms (10 x p50) | n/a | 1 process |
+| Hocket, plain workspace | 16.0 ms | 139 ms | 0.1 µs | 1 worktree dir, RSS in noise |
+| Hocket, gix worktree | 31.0 ms | 233 ms | 0.1 µs | 1 worktree dir, RSS in noise |
+| podman 6.2.1 (`nginx:alpine`) | 153 ms | 976 ms | not measured | 1 container per sandbox |
+| Pyodide 0.28.2 on Node v26.13.1 | 585 ms | 3.6 ms | n/a | 1 Node process, 220 MiB RSS |
+
+Read this as a trade, not a ranking. Hocket and a plain `python3` subprocess
+are the only rows that do not contain the code they run, and they are the
+only rows that start in about one process spawn. Everything that isolates pays
+for it in start latency, in memory per waiting worker, or in both. Hocket's ten
+commands include creating its workspace, so that column is not the same shape
+as the competitor rows.
+
+Method, the numbers published by others and the sources:
+[Comparison](docs/comparison.md). `hocket-bench --only compare` reproduces it;
+`scripts/bench-tools.sh` installs the competitor toolchains.
 
 ## Quickstart
 
