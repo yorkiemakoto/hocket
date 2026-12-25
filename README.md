@@ -36,14 +36,16 @@ whole kernel is testable without touching the host.
 
 ## What that buys
 
-Measured on macOS 27.0 aarch64, 12 logical cores, git 2.54.0, release build,
-one run. Numbers are machine specific; re-run the suite on yours.
+Measured on a GitHub Actions hosted runner: `ubuntu-26.04` (Ubuntu 26.04.1 LTS)
+x86_64, 4 logical cores, git 2.56.1, release build, one full run
+([run 51831675354](https://github.com/yorkiemakoto/hocket/actions/runs/51831675354)).
+Numbers are machine specific; re-run the suite on yours.
 
 | Measurement | Result |
 | --- | --- |
-| 32 tasks, 2 CPU slots, 200 ms model wait | 212 ms suspending vs 3423 ms holding the slot: **16.18x** |
-| 256 tasks suspended at once | 0 CPU and 0 I/O slots held, 3.2 KiB resident memory per task, 128 tasks per CPU slot |
-| New task, gix worktree | 5.0 ms p50 end to end (create 1.5 ms, remove 0.9 ms) |
+| 32 tasks, 2 CPU slots, 200 ms model wait | 210 ms suspending vs 3249 ms holding the slot: **15.51x** |
+| 256 tasks suspended at once | 0 CPU and 0 I/O slots held, 2.9 KiB resident memory per task, 128 tasks per CPU slot |
+| New task, gix worktree | 2.6 ms p50 end to end (create 0.9 ms, remove 0.9 ms) |
 
 Suspending is the whole point: the slots are only held while a task works, so
 the gap grows with the number of waiting tasks, not with the work. Full numbers
@@ -59,15 +61,15 @@ Same host and build as the table above.
 
 | Option | New workspace | Ten commands | Suspend + resume | Per waiting worker |
 | --- | --- | --- | --- | --- |
-| OSS Monty 1.7.0, pool open, back to back | 0.04 ms | 1.6 ms | 0.09 ms | 1 worker, 6.3 MiB RSS |
-| OSS Monty 1.7.0, pool idle 1 s | 0.52 ms | 1.6 ms | 0.09 ms | 1 worker, 6.3 MiB RSS |
-| Hocket, plain workspace | 3.0 ms | 20 ms | 0.1 µs | 1 worktree dir, RSS in noise |
-| OSS Monty 1.7.0, new pool | 3.5 ms | 1.6 ms | 0.09 ms | 1 worker, 6.3 MiB RSS |
-| Hocket, gix worktree | 5.9 ms | 23 ms | 0.1 µs | 1 worktree dir, RSS in noise |
-| WASI, wasmtime 48.0.0, CPython 3.15.3 on WASI | 11.4 ms | 115 ms | n/a | none: 1 instance per command |
-| `python3` subprocess, no isolation | 16.2 ms | 162 ms (10 x p50) | n/a | 1 process |
-| podman 6.2.1 (`nginx:alpine`) | 156 ms | 857 ms | not measured | 1 container per sandbox |
-| Pyodide 0.28.2 on Node v26.13.1 | 581 ms | 2.5 ms | n/a | 1 Node process, 200 MiB RSS |
+| OSS Monty 1.7.0, pool open, back to back | 0.07 ms | 0.49 ms | 0.06 ms | 1 worker, 19.8 MiB RSS |
+| OSS Monty 1.7.0, pool idle 1 s | 0.41 ms | 0.49 ms | 0.06 ms | 1 worker, 19.8 MiB RSS |
+| OSS Monty 1.7.0, new pool | 1.5 ms | 0.49 ms | 0.06 ms | 1 worker, 19.8 MiB RSS |
+| Hocket, plain workspace | 1.7 ms | 6 ms | 0.2 µs | 1 worktree dir, RSS in noise |
+| Hocket, gix worktree | 3.9 ms | 7 ms | 0.2 µs | 1 worktree dir, RSS in noise |
+| `python3` subprocess, no isolation | 8.4 ms | 84 ms (10 x p50) | n/a | 1 process |
+| WASI, wasmtime 48.0.0, CPython 3.15.3 on WASI | 21.3 ms | 204 ms | n/a | none: 1 instance per command |
+| podman 5.7.0 (`alpine:latest`) | 82 ms | 830 ms | not measured | 1 container per sandbox |
+| Pyodide 0.28.2 on Node v24.24.0 | 987 ms | 5.1 ms | n/a | 1 Node process, 167 MiB RSS |
 
 Read this as a trade, not a ranking. Hocket and a plain `python3` subprocess
 are the only rows that do not contain the code they run, and they are the
