@@ -107,6 +107,28 @@ impl FifoSemaphore {
         }
     }
 
+    /// Take one slot from each semaphore without changing either semaphore
+    /// unless both slots are available.
+    ///
+    /// The state locks are held together while checking and reserving the
+    /// slots. Callers must use the same lock order for every pair; the ledger
+    /// always passes CPU followed by I/O.
+    fn try_acquire_pair(&self, other: &Self) -> Option<(Slot, Slot)> {
+        let mut state = self.lock();
+        let mut other_state = other.lock();
+        if state.used < self.inner.total
+            && state.waiters.is_empty()
+            && other_state.used < other.inner.total
+            && other_state.waiters.is_empty()
+        {
+            state.used += 1;
+            other_state.used += 1;
+            Some((Slot { sem: self.clone() }, Slot { sem: other.clone() }))
+        } else {
+            None
+        }
+    }
+
     /// Take a slot, queueing FIFO behind other acquirers if needed.
     pub async fn acquire(&self) -> Slot {
         if let Some(slot) = self.try_acquire() {
@@ -363,19 +385,25 @@ impl ResourceLedger {
         Lease::new(self.inner.io.acquire().await, LeaseKind::Io, None)
     }
 
-    /// Take a CPU and an I/O slot together without waiting. The CPU slot is
-    /// released again if the I/O slot is unavailable.
+    /// Take a CPU and an I/O slot together without waiting. Neither slot is
+    /// reserved unless both pools have capacity, so a failed pair attempt does
+    /// not release a transient lease or wake the admission loop.
     pub fn try_acquire_compute(&self) -> Option<(Lease, Lease)> {
-        let cpu = self.try_acquire_cpu()?;
-        let io = self.try_acquire_io()?;
-        Some((cpu, io))
+        let (cpu, io) = self.inner.cpu.try_acquire_pair(&self.inner.io)?;
+        Some((
+            Lease::new(cpu, LeaseKind::Cpu, None),
+            Lease::new(io, LeaseKind::Io, None),
+        ))
     }
 
     /// Take a CPU and an I/O slot, queueing FIFO if needed.
     pub async fn acquire_compute(&self) -> (Lease, Lease) {
-        let cpu = self.acquire_cpu().await;
-        let io = self.acquire_io().await;
-        (cpu, io)
+        loop {
+            if let Some(pair) = self.try_acquire_compute() {
+                return pair;
+            }
+            self.wait_for_capacity().await;
+        }
     }
 
     /// Take an LLM stream of the given provider, queueing FIFO if the quota is full.
@@ -407,6 +435,8 @@ impl ResourceLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
+    use std::task::Poll;
     use std::time::Duration;
 
     fn ledger(cpu: usize, io: usize) -> ResourceLedger {
@@ -449,6 +479,74 @@ mod tests {
         assert_eq!(ledger.io_used(), 1);
         drop((cpu, io));
         assert_eq!(ledger.io_used(), 0);
+    }
+
+    #[tokio::test]
+    async fn failed_compute_probe_does_not_notify_capacity() {
+        let ledger = ledger(2, 1);
+        let io = ledger.try_acquire_io().expect("free io slot");
+        let capacity = ledger.inner.capacity.clone();
+        let registered = Arc::new(Notify::new());
+        let registered_signal = registered.clone();
+        let waiter = tokio::spawn(async move {
+            let mut notified = Box::pin(capacity.notified());
+            std::future::poll_fn(move |cx| {
+                if notified.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(())
+                } else {
+                    registered_signal.notify_one();
+                    Poll::Pending
+                }
+            })
+            .await;
+        });
+        registered.notified().await;
+
+        for _ in 0..16 {
+            assert!(ledger.try_acquire_compute().is_none());
+        }
+        tokio::task::yield_now().await;
+        assert!(
+            !waiter.is_finished(),
+            "a failed pair probe must not wake capacity waiters"
+        );
+
+        drop(io);
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("capacity waiter should wake after I/O is released")
+            .expect("capacity waiter task");
+    }
+
+    #[tokio::test]
+    async fn acquire_compute_waits_for_the_pair_without_holding_cpu() {
+        let ledger = ledger(2, 1);
+        let io = ledger.try_acquire_io().expect("free io slot");
+        let waiting_ledger = ledger.clone();
+        let waiter = tokio::spawn(async move { waiting_ledger.acquire_compute().await });
+
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            ledger.cpu_used(),
+            0,
+            "compute wait must not hold a CPU slot"
+        );
+        assert_eq!(ledger.io_used(), 1, "the I/O slot remains saturated");
+        assert!(
+            !waiter.is_finished(),
+            "compute acquisition should still wait"
+        );
+
+        drop(io);
+        let (cpu, io) = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("compute acquisition should wake after I/O is released")
+            .expect("compute acquisition task");
+        assert_eq!(ledger.cpu_used(), 1);
+        assert_eq!(ledger.io_used(), 1);
+        drop((cpu, io));
     }
 
     #[tokio::test]
