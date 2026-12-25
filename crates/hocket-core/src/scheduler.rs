@@ -448,7 +448,8 @@ impl TaskScheduler {
         self.inner.store.transition(id, TaskState::Running)?;
 
         for command in &spec.commands {
-            self.run_command(command, &worktree, &output_dir).await?;
+            self.run_command(id, command, &worktree, &output_dir)
+                .await?;
         }
 
         if spec.llm_wait_ms > 0 {
@@ -474,9 +475,24 @@ impl TaskScheduler {
         Ok(())
     }
 
-    async fn run_command(&self, command: &str, worktree: &Path, output_dir: &Path) -> Result<()> {
+    async fn run_command(
+        &self,
+        id: &str,
+        command: &str,
+        worktree: &Path,
+        output_dir: &Path,
+    ) -> Result<()> {
         self.inner.backends.policy.check(command)?;
-        let state_hash = singleflight::worktree_state_hash(worktree).await;
+        // The state hash only separates two in-flight calls that could join
+        // each other, and a join needs the same workspace path. A worktree
+        // named after this task's id cannot be handed to a second task, so
+        // nothing can join it and the git spawns behind the hash would be
+        // pure latency. A shared workspace keeps paying for the hash.
+        let state_hash = if owns_worktree(worktree, id) {
+            None
+        } else {
+            singleflight::worktree_state_hash(worktree).await
+        };
         let key = singleflight::command_key(command, worktree, state_hash.as_deref());
 
         let executor = self.inner.backends.executor.clone();
@@ -629,6 +645,15 @@ fn build_prompt(id: &str, spec: &TaskSpec) -> String {
     format!("hocket task {id}: summarize the result of running: {commands}")
 }
 
+/// Whether the worktree path belongs to this task alone. Task ids are
+/// UUIDs, so a directory named after the id is never handed to a second
+/// task; any other path may be shared and needs the full singleflight key.
+fn owns_worktree(worktree: &Path, id: &str) -> bool {
+    worktree
+        .file_name()
+        .is_some_and(|name| name.to_str() == Some(id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -666,6 +691,32 @@ mod tests {
             llm_wait_ms,
             keep_worktree: false,
         }
+    }
+
+    #[test]
+    fn owns_worktree_only_for_task_named_paths() {
+        let id = "0f0c2b1a-0000-4000-8000-000000000000";
+        assert!(owns_worktree(&Path::new("/wt").join(id), id));
+        assert!(!owns_worktree(Path::new("/wt/shared"), id));
+        assert!(!owns_worktree(Path::new("/"), id));
+    }
+
+    #[tokio::test]
+    async fn separate_worktrees_never_join() {
+        let (scheduler, _dir) = harness(2, 2);
+        let first = scheduler.submit(spec(&["echo same"], 0)).expect("submit");
+        let second = scheduler.submit(spec(&["echo same"], 0)).expect("submit");
+        for id in [&first, &second] {
+            scheduler
+                .wait_for_state(id, TaskState::Completed, Duration::from_secs(20))
+                .await
+                .expect("completed");
+        }
+        let snapshot = scheduler.metrics_snapshot();
+        assert_eq!(snapshot.commands_executed, 2, "both commands ran");
+        assert_eq!(snapshot.singleflight_misses, 2);
+        assert_eq!(snapshot.singleflight_hits, 0, "own worktrees cannot join");
+        scheduler.shutdown().await;
     }
 
     #[tokio::test]

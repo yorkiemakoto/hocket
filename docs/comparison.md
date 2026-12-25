@@ -9,21 +9,23 @@ start latency, agent-run latency, suspend cost and density, not containment.
 
 | Option | New workspace | Ten commands | Suspend + resume | Per waiting worker |
 | --- | --- | --- | --- | --- |
-| OSS Monty 1.7.0, pool open, back to back | 0.07 ms | 1.5 ms | 0.12 ms | 1 worker, 6.2 MiB RSS |
-| OSS Monty 1.7.0, pool idle 1 s | 0.71 ms | 1.5 ms | 0.12 ms | 1 worker, 6.2 MiB RSS |
-| OSS Monty 1.7.0, new pool | 4.1 ms | 1.5 ms | 0.12 ms | 1 worker, 6.2 MiB RSS |
-| WASI, wasmtime 48.0.0, CPython 3.15.3 on WASI | 14.9 ms | 156 ms | n/a | none: 1 instance per command |
-| `python3` subprocess, no isolation | 15.4 ms | 154 ms (10 x p50) | n/a | 1 process |
-| Hocket, plain workspace | 16.0 ms | 139 ms | 0.1 µs | 1 worktree dir, RSS in noise |
-| Hocket, gix worktree | 31.0 ms | 233 ms | 0.1 µs | 1 worktree dir, RSS in noise |
-| podman 6.2.1 (`nginx:alpine`) | 153 ms | 976 ms | not measured | 1 container per sandbox |
-| Pyodide 0.28.2 on Node v26.13.1 | 585 ms | 3.6 ms | n/a | 1 Node process, 220 MiB RSS |
+| OSS Monty 1.7.0, pool open, back to back | 0.04 ms | 1.6 ms | 0.09 ms | 1 worker, 6.3 MiB RSS |
+| OSS Monty 1.7.0, pool idle 1 s | 0.52 ms | 1.6 ms | 0.09 ms | 1 worker, 6.3 MiB RSS |
+| Hocket, plain workspace | 3.0 ms | 20 ms | 0.1 µs | 1 worktree dir, RSS in noise |
+| OSS Monty 1.7.0, new pool | 3.5 ms | 1.6 ms | 0.09 ms | 1 worker, 6.3 MiB RSS |
+| Hocket, gix worktree | 5.9 ms | 23 ms | 0.1 µs | 1 worktree dir, RSS in noise |
+| WASI, wasmtime 48.0.0, CPython 3.15.3 on WASI | 11.4 ms | 115 ms | n/a | none: 1 instance per command |
+| `python3` subprocess, no isolation | 16.2 ms | 162 ms (10 x p50) | n/a | 1 process |
+| podman 6.2.1 (`nginx:alpine`) | 156 ms | 857 ms | not measured | 1 container per sandbox |
+| Pyodide 0.28.2 on Node v26.13.1 | 581 ms | 2.5 ms | n/a | 1 Node process, 200 MiB RSS |
 
 A Hocket workspace is one task with a single trivial command, and ten commands is
-one task that keeps its workspace. The container row is `podman run --rm <image>
+one task that keeps its workspace. Hocket's rows now land in the same tier as
+Monty's new pool row: both pay for one process spawn, and Hocket adds a worktree
+and persisted output on top. The container row is `podman run --rm <image>
 /bin/true` plus ten `podman exec` calls against a running container, on an
 applehv VM: the same shape as Monty's Docker row, and it lands in the same range
-(153 ms here against their 195 ms).
+(156 ms here against their 195 ms).
 
 Rows are ordered by new-workspace latency, cheapest first. The competitor rows
 follow Monty's definitions, so they can be read against the published table
@@ -39,10 +41,10 @@ How the competitor rows were measured:
   idle row sleeps one second before each checkout and the new pool row creates
   `Monty()` first; ten commands is ten `feed_run` calls on one session; suspend
   plus resume is `session.dump()` plus `load_session()` on a fresh session
-  (0.05 ms dump + 0.07 ms restore, 1024 B state).
+  (0.05 ms dump + 0.05 ms restore, 1024 B state).
 - **WASI / wasmtime**: `python.wasm` precompiled to `.cwasm`, then one instance
-  per command: deserialize 1.1 ms, instantiate 0.1 ms, run 15.1 ms, teardown
-  37.7 ms (not counted).
+  per command: deserialize 1.0 ms, instantiate 0.1 ms, run 10.4 ms, teardown
+  31.7 ms (not counted).
 - **Pyodide**: one child process per new sandbox, timed from spawn to exit, which
   loads Pyodide and evaluates `1 + 1`; ten commands is ten evaluations with a
   fresh dict per evaluation. Monty's published row drives Pyodide under Deno
