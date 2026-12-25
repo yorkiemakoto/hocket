@@ -1,0 +1,124 @@
+# Reference
+
+The wire surface of a running daemon: the v1 HTTP API and its OpenAPI contract,
+the optional MCP endpoint, the metrics snapshot, the `hocket` CLI and the
+daemon flags. How the pieces fit together is in
+[Architecture](architecture.md).
+
+## HTTP API
+
+The v1 API is described by [`openapi.json`](../openapi.json) (OpenAPI 3.1) and
+served at `GET /openapi.json`.
+
+| Method | Path | Result |
+| --- | --- | --- |
+| `POST` | `/v1/tasks` | `202` with `Location` header and `{"id", "state"}`; `400` for an invalid spec; `409` on an idempotency-key conflict |
+| `GET` | `/v1/tasks` | `200` with `{"items": [TaskResource], "next_cursor": ...}`; `state`, `limit` (1-200, default 50) and `cursor` query parameters |
+| `GET` | `/v1/tasks/{id}` | `200` with the task resource; `404` when unknown |
+| `POST` | `/v1/tasks/{id}/cancel` | `200` with the cancelled task resource; `409` when terminal; `404` when unknown |
+| `POST` | `/v1/tasks/{id}/resume` | reserved: `501` for `SuspendedTool`, `409` for other states, `404` when unknown |
+| `GET` | `/v1/tasks/{id}/events` | `200` `text/event-stream` of `event: task` snapshots ending at the terminal state |
+| `GET` | `/v1/tasks/{id}/logs/{stream}` | `200` `text/plain` for `stdout`, `stderr` or `llm`; `404` when not available |
+| `GET` | `/v1/healthz` | `200` with `{"status": "ok"}` |
+| `GET` | `/metrics` | `200` with the metrics snapshot |
+| `GET` | `/openapi.json` | `200` with this OpenAPI document |
+| `POST` | `/mcp` | stateless MCP JSON-RPC endpoint when `--enable-mcp` is set |
+
+`POST /v1/tasks` accepts an optional `Idempotency-Key` header (up to 255
+bytes): replaying the same key with the same body returns the original task id
+and state; reusing it with a different body returns `409`.
+
+Errors are RFC 9457 problem details with
+`content-type: application/problem+json`:
+
+```json
+{
+  "type": "https://hocket.dev/problems/unknown_provider",
+  "title": "Bad Request",
+  "status": 400,
+  "detail": "no llm stream quota configured for provider nope",
+  "instance": "/v1/tasks",
+  "code": "unknown_provider"
+}
+```
+
+`UnknownTask` maps to `404`, `Conflict` and `NotCancellable` to `409`,
+`UnknownProvider`, `InvalidSpec` and `Policy` to `400`, `Unsupported` to `501`,
+and worktree/internal errors to `500`. Malformed JSON, invalid query strings,
+unknown routes and wrong methods also return problem details.
+
+A task resource separates immutable `spec` from mutable `status`; host-local
+paths are not exposed. Logs are read through the logs endpoint.
+
+```json
+{
+  "id": "0f0c...",
+  "spec": { "repo": "/path/to/repo", "base_ref": "HEAD", "commands": ["echo hello"],
+            "llm_provider": "mock", "llm_wait_ms": 500, "keep_worktree": false },
+  "status": {
+    "state": "suspended_llm",
+    "leases": { "cpu": false, "io": false, "llm_streams": ["mock"] },
+    "created_at": "2026-12-25T13:24:53.844Z",
+    "updated_at": "2026-12-25T13:24:54.001Z",
+    "error": null
+  }
+}
+```
+
+## MCP
+
+`--enable-mcp` mounts a stateless Model Context Protocol endpoint at `POST /mcp`
+(Streamable HTTP, JSON-RPC 2.0 responses, no server-initiated SSE stream). It is
+disabled by default; without the flag `/mcp` is a normal `404` problem.
+
+Supported methods: `initialize`, `ping`, `tools/list`, `tools/call` and
+notifications (`notifications/initialized` returns `202 Accepted`). Tools:
+`hocket_submit_task`, `hocket_get_task`, `hocket_list_tasks`,
+`hocket_cancel_task`, `hocket_get_task_logs` and `hocket_get_metrics`. Tool
+execution errors are returned as MCP tool content with `isError: true` and a
+problem-details JSON payload; malformed JSON-RPC requests use standard JSON-RPC
+error codes.
+
+## Metrics
+
+`GET /metrics` returns `active_tasks` (everything not completed, failed or
+cancelled, so it includes suspended and queued tasks), `suspended_tasks`,
+`queued_tasks`, `cpu_slots_used` / `cpu_slots_total`, `io_slots_used` /
+`io_slots_total`, `llm_streams_used` / `llm_streams_total`,
+`llm_queue_waiters`, `llm_providers` (per provider `used`, `max`, `waiters`),
+`singleflight_hits`, `singleflight_misses`, `commands_executed`,
+`llm_queue_waits`, `tasks_completed`, `tasks_failed` and `tasks_cancelled`.
+
+## CLI
+
+`hocket [--server URL] <command>`, default server `http://127.0.0.1:8787`.
+
+| Command | Purpose |
+| --- | --- |
+| `submit` | `--repo` (required, canonicalized locally), `--base` (default `HEAD`), `--command` (repeatable, in order), `--llm-provider` (default `mock`), `--llm-wait-ms` (default `0`), `--keep-worktree`, `--idempotency-key`, `--wait` |
+| `status <id>` | Print the task resource |
+| `list` | `--state`, `--limit` (default 50), `--cursor` |
+| `cancel <id>` | Cancel a queued or running task |
+| `metrics` | Print the metrics snapshot |
+| `resume <id>` | Reserved for `SuspendedTool` (currently returns `501`) |
+
+## Daemon flags
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `--addr` | `127.0.0.1:8787` | Listen address |
+| `--worktrees-root` | `.hocket/worktrees` | One worktree per task |
+| `--outputs-root` | `.hocket/outputs` | One output directory per task |
+| `--cpu-slots` | `4` | CPU slots shared by all tasks |
+| `--io-slots` | `2` | I/O slots shared by all tasks |
+| `--llm-provider NAME=MAX` | `mock=2` when none given | Per provider stream quota, repeatable |
+| `--command-timeout-ms` | `120000` | Per command timeout |
+| `--worktree-backend` | `auto` | `auto`, `gix`, `git-cli` or `plain` |
+| `--enable-mcp` | off | Mount the stateless MCP endpoint at `/mcp` |
+
+`--cpu-slots`, `--io-slots`, `--command-timeout-ms` must be at least 1 and
+`--llm-provider` names must be non-empty, unique and have a positive count.
+Logging follows `RUST_LOG` through `tracing_subscriber`. `Ctrl-C` and `SIGTERM`
+stop admission, abort in-flight tasks and release every lease.
+
+Back to the [README](../README.md).
