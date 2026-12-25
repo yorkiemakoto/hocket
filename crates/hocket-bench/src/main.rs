@@ -11,13 +11,15 @@
 //! * invariants under load (never exceed the configured slots, no leaked leases),
 //! * FIFO admission order,
 //! * footprint per suspended task,
-//! * singleflight de-duplication, including the isolation trade-off.
+//! * singleflight de-duplication, including the isolation trade-off,
+//! * a comparison with the other ways of running agent code: what this host
+//!   measures, and what other projects publish for themselves.
 //!
 //! Usage: `cargo run -p hocket-bench --release [-- --quick] [--only <scenario>]`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -61,13 +63,14 @@ async fn main() {
     println!("- mode: {}", if quick { "quick" } else { "full" });
     println!();
 
-    let scenarios: [(&str, &str); 6] = [
+    let scenarios: [(&str, &str); 7] = [
         ("start", "start latency"),
         ("run", "agent run"),
         ("suspend", "suspend and resume"),
         ("limits", "resource limits"),
         ("dedup", "singleflight"),
         ("footprint", "footprint"),
+        ("compare", "comparison"),
     ];
     for (key, _) in scenarios {
         if only.as_deref().is_some_and(|wanted| wanted != key) {
@@ -79,6 +82,7 @@ async fn main() {
             "suspend" => print!("{}", scenario_suspend(quick).await),
             "limits" => print!("{}", scenario_limits(quick).await),
             "dedup" => print!("{}", scenario_dedup(quick).await),
+            "compare" => print!("{}", scenario_compare(quick).await),
             _ => print!("{}", scenario_footprint(quick).await),
         }
         println!();
@@ -1322,4 +1326,641 @@ fn dir_size(path: &Path) -> u64 {
         }
     }
     total
+}
+
+// --------------------------------------------------------------- comparison
+
+/// One row of a published latency table.
+struct PublishedRow {
+    tech: &'static str,
+    new_sandbox: &'static str,
+    agent_run: &'static str,
+    combined: &'static str,
+    how: &'static str,
+}
+
+/// The latency table from Monty's own comparison page.
+const MONTY_LATENCY: [PublishedRow; 7] = [
+    PublishedRow {
+        tech: "OSS Monty, pool already open",
+        new_sandbox: "0.8 ms",
+        agent_run: "0.4 ms",
+        combined: "1.2 ms",
+        how: "median of 20 checkouts after 1 s idle, 2026-09-24",
+    },
+    PublishedRow {
+        tech: "OSS Monty, new pool",
+        new_sandbox: "5 ms",
+        agent_run: "0.4 ms",
+        combined: "5 ms",
+        how: "median of 7 pool creations",
+    },
+    PublishedRow {
+        tech: "Agent Sandboxes (Logfire), pre-warmed pool",
+        new_sandbox: "24 ms",
+        agent_run: "125 ms",
+        combined: "150 ms",
+        how: "medians of 15 sessions from GCP us-east4-a, 2026-11-25",
+    },
+    PublishedRow {
+        tech: "WASI / wasmtime, precompiled CPython",
+        new_sandbox: "16 ms",
+        agent_run: "180 ms",
+        combined: "200 ms",
+        how: "python.wasm precompiled to .cwasm, in-process",
+    },
+    PublishedRow {
+        tech: "Docker, running container, docker exec",
+        new_sandbox: "195 ms",
+        agent_run: "700 ms",
+        combined: "900 ms",
+        how: "Docker Desktop 29.6.2, python:3.14-alpine",
+    },
+    PublishedRow {
+        tech: "Sandboxing service, existing Daytona sandbox",
+        new_sandbox: "1500 ms",
+        agent_run: "400 ms",
+        combined: "1900 ms",
+        how: "daytona 0.207.0, EU region, called from London",
+    },
+    PublishedRow {
+        tech: "Pyodide, running Deno sandbox",
+        new_sandbox: "2700 ms",
+        agent_run: "35 ms",
+        combined: "2700 ms",
+        how: "mcp-run-python 0.0.22, Deno 2.5.5, Pyodide 0.28.2",
+    },
+];
+
+/// Hosted sandbox cold starts, measured by a competing vendor.
+const HOSTED_COLD_START: [(&str, &str); 4] = [
+    ("E2B", "264 ms"),
+    ("Daytona v0", "819 ms"),
+    ("Modal", "929 ms"),
+    ("Lizard, the measuring vendor", "228 ms"),
+];
+
+/// What each option isolates, exposes, can pause and costs while waiting.
+const TRADE_OFFS: [(&str, &str, &str, &str, &str); 7] = [
+    (
+        "OSS Monty",
+        "interpreter sandbox in a worker subprocess",
+        "no filesystem, network or environment unless passed in",
+        "interpreter dump, kilobytes",
+        "about 2 MB per worker, hundreds per host",
+    ),
+    (
+        "Agent Sandboxes (Logfire)",
+        "the same interpreter sandbox, hosted",
+        "hosted volumes, no host access",
+        "interpreter dump, kilobytes",
+        "20 MiB memory cap per session",
+    ),
+    (
+        "Docker",
+        "kernel namespaces and cgroups, escapes exist",
+        "bind mounts, volumes, network policies",
+        "CRIU, experimental",
+        "one container per sandbox",
+    ),
+    (
+        "WASI / wasmtime",
+        "WebAssembly sandbox plus WASI capabilities",
+        "preopened directories only",
+        "none",
+        "one module instance per command",
+    ),
+    (
+        "Pyodide",
+        "browser WASM, not built for server isolation",
+        "virtual filesystem",
+        "none",
+        "one Deno process",
+    ),
+    (
+        "Sandboxing service (Daytona, E2B, Modal)",
+        "container or microVM run by the provider",
+        "upload and download over the API",
+        "microVM memory image, hundreds of MB and ms",
+        "provider fleet, billed per execution or compute",
+    ),
+    (
+        "YOLO Python",
+        "none",
+        "full host filesystem, network and environment",
+        "none",
+        "one process",
+    ),
+];
+
+struct ContainerRuntime {
+    bin: String,
+    version: String,
+    image: String,
+}
+
+struct ContainerMeasurements {
+    runtime: ContainerRuntime,
+    run: Option<Stats>,
+    ten_exec: Option<Stats>,
+}
+
+const CONTAINER_IMAGES: [&str; 5] = [
+    "docker.io/library/alpine:latest",
+    "alpine:latest",
+    "busybox:latest",
+    "docker.io/library/nginx:alpine",
+    "docker.io/library/ubuntu:22.04",
+];
+
+/// Hocket against the other ways of running agent code.
+async fn scenario_compare(quick: bool) -> String {
+    let n = if quick { 8 } else { 16 };
+    let container_n = if quick { 5 } else { 10 };
+    let rounds = if quick { 2 } else { 3 };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = init_repo(dir.path());
+
+    let plain_new =
+        hocket_new_task(dir.path(), &repo, "cmp-new-plain", WorktreeKind::Plain, n).await;
+    let gix_new = if git_available() {
+        Some(hocket_new_task(dir.path(), &repo, "cmp-new-gix", WorktreeKind::Gix, n).await)
+    } else {
+        None
+    };
+    let plain_ten = hocket_ten_commands(
+        dir.path(),
+        &repo,
+        "cmp-ten-plain",
+        WorktreeKind::Plain,
+        rounds,
+    )
+    .await;
+    let gix_ten = if git_available() {
+        Some(hocket_ten_commands(dir.path(), &repo, "cmp-ten-gix", WorktreeKind::Gix, rounds).await)
+    } else {
+        None
+    };
+    let cycle = suspend_cycle(if quick { 200 } else { 2000 }).await;
+    let waiting = if quick { 64 } else { 256 };
+    let density = hocket_density(dir.path(), &repo, waiting).await;
+    assert_eq!(density.suspended, waiting, "every task must be parked");
+    let python = python_subprocess_latency(n).await;
+    let container = container_measurements(container_n, rounds).await;
+
+    let waiting_cell = match density.rss_per_task_kib {
+        Some(rss) if rss >= 0.5 => format!("{rss:.1} KiB resident, one worktree dir"),
+        Some(_) => "one worktree dir, resident within noise".to_string(),
+        None => "one worktree dir".to_string(),
+    };
+    let cycle_cell = format!("{:.1} us", us(cycle.p50()));
+
+    let mut rows = vec![vec![
+        "Hocket, plain workspace".to_string(),
+        format!("{:.1} ms", ms(plain_new.p50())),
+        format!("{:.0} ms", ms(plain_ten.p50())),
+        cycle_cell.clone(),
+        waiting_cell.clone(),
+    ]];
+    if let Some(gix_new) = gix_new {
+        rows.push(vec![
+            "Hocket, gix worktree".to_string(),
+            format!("{:.1} ms", ms(gix_new.p50())),
+            gix_ten.map_or_else(
+                || "skipped".to_string(),
+                |ten| format!("{:.0} ms", ms(ten.p50())),
+            ),
+            cycle_cell.clone(),
+            waiting_cell.clone(),
+        ]);
+    }
+    if let Some(python) = &python {
+        rows.push(vec![
+            "python3 subprocess, no isolation".to_string(),
+            format!("{:.1} ms", ms(python.p50())),
+            format!("{:.0} ms (10 x p50)", ms(python.p50()) * 10.0),
+            "not applicable".to_string(),
+            "one process".to_string(),
+        ]);
+    }
+    if let Some(container) = &container {
+        rows.push(vec![
+            format!(
+                "{} {} ({}), this host",
+                container.runtime.bin, container.runtime.version, container.runtime.image
+            ),
+            container.run.as_ref().map_or_else(
+                || "not measured".to_string(),
+                |run| format!("{:.0} ms", ms(run.p50())),
+            ),
+            container.ten_exec.as_ref().map_or_else(
+                || "not measured".to_string(),
+                |ten| format!("{:.0} ms", ms(ten.p50())),
+            ),
+            "not measured".to_string(),
+            "one container per sandbox".to_string(),
+        ]);
+    }
+
+    let mut out = String::new();
+    out.push_str("## 7. Comparison with other ways of running agent code\n\n");
+    out.push_str(
+        "Hocket is a task kernel, not a code sandbox: it runs commands with the privileges of \
+         the daemon user on the host filesystem. These rows compare start latency, agent-run \
+         latency, suspend cost and density, not containment. The first table is measured on this \
+         host; the next two are published by others, on other hardware, with their own \
+         definitions.\n\n",
+    );
+    out.push_str("### Measured on this host\n\n");
+    out.push_str(&table(
+        &[
+            "option",
+            "new workspace",
+            "ten commands",
+            "suspend + resume",
+            "per waiting worker",
+        ],
+        &rows,
+    ));
+    out.push_str(&format!(
+        "\nHocket new workspace is one task with a single trivial command, submitted one at a \
+         time ({n} times). Ten commands is one task that keeps its workspace, median of {rounds} \
+         runs. Suspend plus resume is one cycle on the ledger primitives. Per waiting worker is \
+         {waiting} tasks parked on a model: each keeps one worktree directory on disk plus a \
+         small in-process record, and the resident figure is a process delta, so a warm process \
+         that reuses freed memory reads close to zero.\n\n"
+    ));
+
+    out.push_str("### Published by Pydantic Monty\n\n");
+    out.push_str(
+        "Monty's own comparison page, measured 2026-09-03 on an Apple M3 Max unless a row says \
+         otherwise. New sandbox is the time from the request to the result of 1 + 1; agent run is \
+         ten commands against a sandbox that already exists. Options without a persistent \
+         interpreter replay commands 1 to n, so they pay an interpreter start per command.\n\n",
+    );
+    let published: Vec<Vec<String>> = MONTY_LATENCY
+        .iter()
+        .map(|row| {
+            vec![
+                row.tech.to_string(),
+                row.new_sandbox.to_string(),
+                row.agent_run.to_string(),
+                row.combined.to_string(),
+                row.how.to_string(),
+            ]
+        })
+        .collect();
+    out.push_str(&table(
+        &[
+            "option",
+            "new sandbox",
+            "agent run",
+            "combined",
+            "how it was measured",
+        ],
+        &published,
+    ));
+
+    out.push_str("\n### Published hosted sandbox cold starts\n\n");
+    out.push_str(
+        "Median time from the create call to the first command result, 1,200 starts per \
+         provider, measured and published by Lizard, a competing sandbox vendor, with the raw \
+         CSV. Daytona advertises sub-90 ms creation; Monty's own measurement from London did not \
+         reproduce it.\n\n",
+    );
+    let hosted: Vec<Vec<String>> = HOSTED_COLD_START
+        .iter()
+        .map(|(name, value)| vec![(*name).to_string(), (*value).to_string()])
+        .collect();
+    out.push_str(&table(
+        &["provider", "median create to first command"],
+        &hosted,
+    ));
+
+    out.push_str("\n### What each option isolates and what it costs\n\n");
+    let mut trade: Vec<Vec<String>> = TRADE_OFFS
+        .iter()
+        .map(|(tech, isolation, surface, pause, cost)| {
+            vec![
+                (*tech).to_string(),
+                (*isolation).to_string(),
+                (*surface).to_string(),
+                (*pause).to_string(),
+                (*cost).to_string(),
+            ]
+        })
+        .collect();
+    trade.push(vec![
+        "Hocket".to_string(),
+        "none by default, cgroup skeleton only".to_string(),
+        "full host filesystem and network".to_string(),
+        "none: leases are dropped, the worktree stays on disk".to_string(),
+        "one worktree directory and a few KiB of process state".to_string(),
+    ]);
+    out.push_str(&table(
+        &[
+            "option",
+            "isolation boundary",
+            "filesystem and network",
+            "pause and resume",
+            "cost of a waiting worker",
+        ],
+        &trade,
+    ));
+
+    out.push_str("\n### Sources\n\n");
+    out.push_str(
+        "- Pydantic Monty, Comparison to Alternatives: \
+         https://github.com/pydantic/monty/blob/main/docs/alternatives.md \
+         (the vendor's own numbers and methodology)\n\
+         - Lizard, Sandbox Cold Start Benchmark: \
+         https://lizard.build/blog/e2b-vs-daytona-vs-modal \
+         (measured by a competing vendor, raw CSV published)\n\
+         - Agentic AI Wiki, E2B vs Daytona vs Modal vs Northflank: \
+         https://menuagentic.com/blogs/e2b-vs-daytona-vs-modal-vs-northflank-sandboxes \
+         (burst creation of 0.67 s to 5.06 s, and what the meter does while nothing executes)\n\
+         - All accessed 2026-12-25.\n",
+    );
+    out
+}
+
+/// End-to-end latency of one task with a single trivial command.
+async fn hocket_new_task(
+    root: &Path,
+    repo: &Path,
+    name: &str,
+    kind: WorktreeKind,
+    n: usize,
+) -> Stats {
+    let rig = build_rig(
+        RigConfig::new(name, root, repo).backend(kind).cpu(1).io(1),
+        Arc::new(MockLlmClient::new()),
+    );
+    let mut samples = Vec::with_capacity(n);
+    for _ in 0..n {
+        let t = Instant::now();
+        let id = rig
+            .scheduler
+            .submit(spec(repo, &["true"], 0))
+            .expect("submit");
+        samples.extend(wait_terminal(&rig.scheduler, vec![(id, t)], Duration::from_secs(60)).await);
+    }
+    rig.scheduler.shutdown().await;
+    Stats::new(samples)
+}
+
+/// Wall clock of ten trivial commands in one task, one run per sample.
+async fn hocket_ten_commands(
+    root: &Path,
+    repo: &Path,
+    name: &str,
+    kind: WorktreeKind,
+    rounds: usize,
+) -> Stats {
+    let rig = build_rig(
+        RigConfig::new(name, root, repo).backend(kind).cpu(1).io(1),
+        Arc::new(MockLlmClient::new()),
+    );
+    let mut samples = Vec::with_capacity(rounds);
+    for _ in 0..rounds {
+        let t = Instant::now();
+        let id = rig
+            .scheduler
+            .submit(spec(repo, &["true"; 10], 0))
+            .expect("submit");
+        wait_terminal(&rig.scheduler, vec![(id, t)], Duration::from_secs(120)).await;
+        samples.push(t.elapsed());
+    }
+    rig.scheduler.shutdown().await;
+    Stats::new(samples)
+}
+
+/// One suspend plus resume cycle on the ledger primitives.
+async fn suspend_cycle(iterations: usize) -> Stats {
+    let ledger = ResourceLedger::new(
+        LedgerConfig {
+            cpu_slots_total: 1,
+            io_slots_total: 1,
+            llm_streams: HashMap::from([("mock".to_string(), 1usize)]),
+        },
+        Metrics::new(),
+    );
+    let mut samples = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let t = Instant::now();
+        let (cpu, io) = ledger.acquire_compute().await;
+        drop((cpu, io));
+        let stream = ledger.acquire_llm("mock").await.expect("stream");
+        drop(stream);
+        let reacquired = ledger.acquire_compute().await;
+        drop(reacquired);
+        samples.push(t.elapsed());
+    }
+    Stats::new(samples)
+}
+
+/// What one task parked on a model costs.
+struct Density {
+    suspended: usize,
+    rss_per_task_kib: Option<f64>,
+}
+
+/// Tasks parked on a model, and the resident memory each one costs.
+async fn hocket_density(root: &Path, repo: &Path, tasks: usize) -> Density {
+    let rig = build_rig(
+        RigConfig::new("cmp-density", root, repo)
+            .backend(WorktreeKind::Plain)
+            .cpu(2)
+            .io(2)
+            .llm_streams(tasks),
+        HoldLlm::new(),
+    );
+    let before = rss_bytes();
+    for _ in 0..tasks {
+        rig.scheduler.submit(spec(repo, &[], 1)).expect("submit");
+    }
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while rig.scheduler.store().counts().suspended < tasks {
+        assert!(Instant::now() < deadline, "tasks never suspended");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let after = rss_bytes();
+    let suspended = rig.scheduler.store().counts().suspended;
+    rig.scheduler.shutdown().await;
+
+    let rss_per_task_kib = match (before, after) {
+        (Some(before), Some(after)) => {
+            Some(after.saturating_sub(before) as f64 / 1024.0 / tasks as f64)
+        }
+        _ => None,
+    };
+    Density {
+        suspended,
+        rss_per_task_kib,
+    }
+}
+/// A no-isolation baseline: one interpreter start per command.
+async fn python_subprocess_latency(n: usize) -> Option<Stats> {
+    let mut samples = Vec::with_capacity(n + 1);
+    for _ in 0..=n {
+        let t = Instant::now();
+        let output = tokio::time::timeout(
+            Duration::from_secs(60),
+            tokio::process::Command::new("python3")
+                .args(["-c", "print(1 + 1)"])
+                .output(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        samples.push(t.elapsed());
+    }
+    // The first run pays for whatever the host has not cached yet.
+    samples.remove(0);
+    Some(Stats::new(samples))
+}
+
+/// A container runtime with a usable local image, when this host has one.
+async fn detect_container_runtime() -> Option<ContainerRuntime> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(image) = std::env::var("HOCKET_BENCH_IMAGE") {
+        candidates.push(image);
+    }
+    candidates.extend(CONTAINER_IMAGES.iter().map(|image| (*image).to_string()));
+
+    for bin in ["podman", "docker"] {
+        let Ok(version) = tokio::process::Command::new(bin)
+            .args(["version", "--format", "{{.Server.Version}}"])
+            .output()
+            .await
+        else {
+            continue;
+        };
+        if !version.status.success() {
+            continue;
+        }
+        let version = String::from_utf8_lossy(&version.stdout).trim().to_string();
+        if version.is_empty() {
+            continue;
+        }
+        for image in &candidates {
+            let Ok(exists) = tokio::process::Command::new(bin)
+                .args(["image", "inspect", image])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .await
+            else {
+                continue;
+            };
+            if exists.status.success() {
+                return Some(ContainerRuntime {
+                    bin: bin.to_string(),
+                    version,
+                    image: image.clone(),
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Create, start and run a trivial command in a throwaway container.
+async fn container_run_latency(runtime: &ContainerRuntime, n: usize) -> Option<Stats> {
+    let mut samples = Vec::with_capacity(n + 1);
+    for _ in 0..=n {
+        let t = Instant::now();
+        let output = tokio::time::timeout(
+            Duration::from_secs(120),
+            tokio::process::Command::new(&runtime.bin)
+                .args(["run", "--rm", &runtime.image, "/bin/true"])
+                .output(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        samples.push(t.elapsed());
+    }
+    samples.remove(0);
+    Some(Stats::new(samples))
+}
+
+/// Ten commands against one running container, one round per sample.
+async fn container_exec_totals(
+    runtime: &ContainerRuntime,
+    name: &str,
+    rounds: usize,
+) -> Option<Stats> {
+    let mut totals = Vec::with_capacity(rounds);
+    for _ in 0..rounds {
+        let mut total = Duration::ZERO;
+        for _ in 0..10 {
+            let t = Instant::now();
+            let output = tokio::time::timeout(
+                Duration::from_secs(60),
+                tokio::process::Command::new(&runtime.bin)
+                    .args(["exec", name, "/bin/true"])
+                    .output(),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            total += t.elapsed();
+        }
+        totals.push(total);
+    }
+    Some(Stats::new(totals))
+}
+
+/// Start one container, time ten commands against it, then remove it.
+async fn container_exec_latency(runtime: &ContainerRuntime, rounds: usize) -> Option<Stats> {
+    let name = format!("hocket-bench-{}", std::process::id());
+    let started = tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::process::Command::new(&runtime.bin)
+            .args([
+                "run",
+                "-d",
+                "--rm",
+                "--name",
+                &name,
+                &runtime.image,
+                "sleep",
+                "300",
+            ])
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !started.status.success() {
+        return None;
+    }
+    let totals = container_exec_totals(runtime, &name, rounds).await;
+    let _ = tokio::process::Command::new(&runtime.bin)
+        .args(["rm", "-f", &name])
+        .output()
+        .await;
+    totals
+}
+
+async fn container_measurements(n: usize, rounds: usize) -> Option<ContainerMeasurements> {
+    let runtime = detect_container_runtime().await?;
+    let run = container_run_latency(&runtime, n).await;
+    let ten_exec = container_exec_latency(&runtime, rounds).await;
+    Some(ContainerMeasurements {
+        runtime,
+        run,
+        ten_exec,
+    })
 }

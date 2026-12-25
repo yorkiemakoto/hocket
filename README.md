@@ -23,6 +23,7 @@ freed slots immediately.
 - [State machine](#state-machine)
 - [Reference](#reference)
 - [Benchmarks](#benchmarks)
+- [Comparison](#comparison)
 - [Testing](#testing)
 - [Known limitations](#known-limitations)
 - [Roadmap](#roadmap)
@@ -281,44 +282,116 @@ against holding a slot while waiting, invariants under load, FIFO admission,
 footprint per suspended task, and de-duplication.
 
 ```bash
-cargo run -p hocket-bench --release              # full run, about 13 s
-cargo run -p hocket-bench --release -- --quick   # about 6 s
+cargo run -p hocket-bench --release              # full run, about 31 s
+cargo run -p hocket-bench --release -- --quick   # about 22 s
 cargo run -p hocket-bench --release -- --only suspend
 ```
+
+Scenarios: `start`, `run`, `suspend`, `limits`, `dedup`, `footprint`,
+`compare`. The `compare` scenario also measures a local container runtime when
+one is available; set `HOCKET_BENCH_IMAGE` to choose the image.
 
 Measured on macOS 27.0 aarch64, 12 logical cores, git 2.54.0, release build, one
 run. Numbers are machine specific; re-run the suite on yours.
 
 | Scenario | Result |
 | --- | --- |
-| New task, gix worktree | 26.0 ms p50 end to end (create 1.4 ms, remove 0.7 ms) |
-| New task, git CLI worktree | 58.9 ms p50 end to end (create 24.1 ms, remove 10.1 ms) |
-| New task, plain directory | 14.0 ms p50 end to end (create 0.05 ms) |
+| New task, gix worktree | 27.0 ms p50 end to end (create 1.4 ms, remove 0.7 ms) |
+| New task, git CLI worktree | 59.0 ms p50 end to end (create 24.0 ms, remove 10.0 ms) |
+| New task, plain directory | 14.9 ms p50 end to end (create 0.04 ms) |
 | One command (`sh -c true`) | 3.4 ms p50, 3.7 ms p95 |
-| Singleflight key, git worktree | 18.1 ms p50, 19.3 ms p95 |
+| Singleflight key, git worktree | 18.2 ms p50, 20.1 ms p95 |
 | Singleflight key, no git | 8.3 ms p50 (two failed spawns, then the fallback key) |
-| Suspend + resume cycle | 0.1 µs p50, 0.8 µs max |
-| 32 tasks, 200 ms model wait, 2 CPU slots | 212 ms suspending vs 3958 ms holding the slot: **18.7x** |
-| 8 tasks, same workload | 203 ms vs 996 ms: 4.9x |
-| 96 tasks, 4 CPU and 2 I/O slots | 71 tasks/s, p50 684 ms, p95 1283 ms, peak 3/4 CPU and 2/2 I/O, no leaked lease, FIFO admission |
+| Suspend + resume cycle | 0.1 µs p50, 1.1 µs max |
+| 32 tasks, 200 ms model wait, 2 CPU slots | 209 ms suspending vs 3962 ms holding the slot: **19.0x** |
+| 8 tasks, same workload | 203 ms vs 997 ms: 4.9x |
+| 96 tasks, 4 CPU and 2 I/O slots | 71 tasks/s, p50 699 ms, p95 1297 ms, peak 3/4 CPU and 2/2 I/O, no leaked lease, FIFO admission |
 | 8 identical commands, shared workspace | 1 execution, 7 joins (88% hit ratio) |
 | 8 identical commands, separate worktrees | 8 executions, 0 joins |
-| 256 tasks suspended at once | 0 CPU and 0 I/O slots held, 3.6 KiB resident memory per task, 128 tasks per CPU slot |
+| 256 tasks suspended at once | 0 CPU and 0 I/O slots held, 3.2 KiB resident memory per task, 128 tasks per CPU slot |
 
 Three things the numbers say:
 
 - **Suspending is the whole point.** With 2 CPU slots and a 200 ms model wait,
-  32 tasks finish in 212 ms because the slots are only held while a task works.
-  Pinning a slot for the task's lifetime costs 3958 ms. The gap grows with the
+  32 tasks finish in 209 ms because the slots are only held while a task works.
+  Pinning a slot for the task's lifetime costs 3962 ms. The gap grows with the
   number of waiting tasks, not with the work.
 - **The de-duplication key costs more than a cheap command.** Computing it
-  spawns `git rev-parse` and `git status` per command: 18.1 ms against 3.4 ms
-  for `sh -c true`, a 5.4x overhead. Session reuse therefore only wins 1.08x on
-  plain worktrees and 1.13x on gix worktrees for ten trivial commands. Caching
+  spawns `git rev-parse` and `git status` per command: 18.2 ms against 3.4 ms
+  for `sh -c true`, a 5.3x overhead. Session reuse therefore only wins 1.07x on
+  plain worktrees and 1.14x on gix worktrees for ten trivial commands. Caching
   the state hash per worktree is the first optimisation the benchmark points at.
 - **Bookkeeping, not git, dominates task start.** A gix worktree is created in
-  1.4 ms, yet a full task takes 26 ms; the rest is the per-command key, the
+  1.4 ms, yet a full task takes 27 ms; the rest is the per-command key, the
   process spawn and output persistence.
+
+## Comparison
+
+`hocket-bench --only compare` puts Hocket next to the other ways of running
+agent code. Hocket is a task kernel, not a code sandbox: it runs commands with
+the privileges of the daemon user on the host filesystem, so these rows compare
+start latency, agent-run latency, suspend cost and density, not containment.
+
+### Measured on this host
+
+| Option | New workspace | Ten commands | Suspend + resume | Per waiting worker |
+| --- | --- | --- | --- | --- |
+| Hocket, plain workspace | 13.9 ms | 125 ms | 0.1 µs | one worktree directory, a few KiB of process state |
+| Hocket, gix worktree | 27.0 ms | 231 ms | 0.1 µs | the same |
+| `python3` subprocess, no isolation | 15.9 ms | 159 ms (10 x p50) | not applicable | one process |
+| podman 6.2.1, `nginx:alpine` | 152 ms | 864 ms | not measured | one container per sandbox |
+
+A Hocket workspace is one task with a single trivial command, and ten commands is
+one task that keeps its workspace. The container row is `podman run --rm <image>
+/bin/true` plus ten `podman exec` calls against a running container, on an
+applehv VM: the same shape as Monty's Docker row, and it lands in the same range
+(152 ms here against their 195 ms).
+
+### Published by others
+
+Monty's own comparison page, measured 2026-09-03 on an Apple M3 Max unless a row
+says otherwise:
+
+| Option | New sandbox | Agent run | Combined |
+| --- | --- | --- | --- |
+| OSS Monty, pool already open | 0.8 ms | 0.4 ms | 1.2 ms |
+| OSS Monty, new pool | 5 ms | 0.4 ms | 5 ms |
+| Agent Sandboxes (Logfire), pre-warmed pool | 24 ms | 125 ms | 150 ms |
+| WASI / wasmtime, precompiled CPython | 16 ms | 180 ms | 200 ms |
+| Docker, running container, `docker exec` | 195 ms | 700 ms | 900 ms |
+| Sandboxing service, existing Daytona sandbox | 1500 ms | 400 ms | 1900 ms |
+| Pyodide, running Deno sandbox | 2700 ms | 35 ms | 2700 ms |
+
+Hosted sandbox cold starts, median from the create call to the first command
+result over 1,200 starts per provider, measured by Lizard, a competing vendor:
+E2B 264 ms, Daytona v0 819 ms, Modal 929 ms, Lizard 228 ms.
+
+### What each option isolates and what it costs
+
+| Option | Isolation boundary | Filesystem and network | Pause and resume | Cost of a waiting worker |
+| --- | --- | --- | --- | --- |
+| OSS Monty | interpreter sandbox in a worker subprocess | none unless passed in | interpreter dump, kilobytes | about 2 MB per worker |
+| Agent Sandboxes (Logfire) | the same sandbox, hosted | hosted volumes | interpreter dump, kilobytes | 20 MiB memory cap per session |
+| Docker | kernel namespaces and cgroups, escapes exist | bind mounts, volumes, network policies | CRIU, experimental | one container per sandbox |
+| WASI / wasmtime | WebAssembly plus WASI capabilities | preopened directories only | none | one module instance per command |
+| Pyodide | browser WASM, not built for server isolation | virtual filesystem | none | one Deno process |
+| Sandboxing service (Daytona, E2B, Modal) | container or microVM run by the provider | upload and download over the API | microVM memory image, hundreds of MB and ms | provider fleet, billed per execution or compute |
+| YOLO Python | none | full host access | none | one process |
+| Hocket | none by default, cgroup skeleton only | full host filesystem and network | none: leases are dropped, the worktree stays on disk | one worktree directory and a few KiB of process state |
+
+Read this as a trade, not a ranking. Hocket and YOLO Python are the only rows
+that do not contain the code they run, and they are the only rows that start in
+about one process spawn. Everything that isolates pays for it in start latency,
+in memory per waiting worker, or in both.
+
+### Sources
+
+- Pydantic Monty, [Comparison to Alternatives](https://github.com/pydantic/monty/blob/main/docs/alternatives.md): the vendor's own numbers and methodology.
+- Lizard, [Sandbox Cold Start Benchmark: E2B, Daytona, Modal](https://lizard.build/blog/e2b-vs-daytona-vs-modal): measured by a competing vendor, raw CSV published.
+- Agentic AI Wiki, [E2B vs Daytona vs Modal vs Northflank](https://menuagentic.com/blogs/e2b-vs-daytona-vs-modal-vs-northflank-sandboxes): burst creation of 0.67 s to 5.06 s, and what the meter does while nothing executes.
+
+All accessed 2026-12-25. Only the first table was measured by this project; the
+rest is quoted, on other hardware, with each source's own definitions.
 
 ## Testing
 
