@@ -445,8 +445,8 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all
 ```
 
-CI runs the same four gates on every push and pull request, on Linux and macOS;
-see [CI](#ci).
+CI runs the same four gates on every push and pull request, on Linux; see
+[CI](#ci).
 
 53 tests: 43 unit tests in `hocket-core`, one in `hocketd` and nine integration
 tests. Integration tests in `tests/`:
@@ -473,7 +473,7 @@ Four workflows live in `.github/workflows/`:
 
 | Workflow | Trigger | What it runs |
 | --- | --- | --- |
-| `ci.yml` | push to `main`, pull requests | `cargo fmt --all --check`, `cargo clippy --all-targets` with and without `--all-features` under `-D warnings`, and `cargo test --all` on Linux and macOS |
+| `ci.yml` | push to `main`, pull requests | `cargo fmt --all --check`, `cargo clippy --all-targets` with and without `--all-features` under `-D warnings`, and `cargo test --all` on Linux |
 | `benchmark.yml` | weekly, manual | `hocket-bench` with the competitor toolchains when they install; the report becomes a step summary and an artifact |
 | `audit.yml` | push to `main`, pull requests, weekly | `cargo audit` against the RustSec advisory database |
 | `checks.yml` | push to `main`, pull requests | `shellcheck` on `scripts/bench-tools.sh`, Python and Node syntax checks, and `scripts/check_readme_links.py` on the README |
