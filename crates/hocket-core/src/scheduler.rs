@@ -32,10 +32,19 @@ pub struct SchedulerConfig {
     pub outputs_root: PathBuf,
     /// Per command timeout.
     pub command_timeout: Duration,
+    /// Timeout for one LLM `complete` call.
+    ///
+    /// The simulated model latency (`llm_wait_ms`) is owned by the scheduler
+    /// and is not part of this window. A call that outlives the timeout is
+    /// cancelled, the task fails with [`HocketError::LlmTimeout`] and its
+    /// stream lease is released, so a hung client cannot hold a stream
+    /// forever. Must be greater than zero.
+    pub llm_timeout: Duration,
 }
 
 impl SchedulerConfig {
-    /// Defaults: 4 CPU slots, 2 I/O slots, 2 mock streams, 120s command timeout.
+    /// Defaults: 4 CPU slots, 2 I/O slots, 2 mock streams, 120s command
+    /// timeout and a 300s LLM call timeout.
     pub fn new(worktrees_root: impl Into<PathBuf>, outputs_root: impl Into<PathBuf>) -> Self {
         Self {
             cpu_slots: 4,
@@ -44,6 +53,7 @@ impl SchedulerConfig {
             worktrees_root: worktrees_root.into(),
             outputs_root: outputs_root.into(),
             command_timeout: Duration::from_secs(120),
+            llm_timeout: Duration::from_secs(300),
         }
     }
 }
@@ -265,9 +275,21 @@ impl TaskScheduler {
             let mut pending = lock(&self.inner.pending);
             pending.retain(|queued| queued != id);
         }
+        // Abort first: dropping the task future releases every lease it holds,
+        // so the terminal snapshot below never claims a lease that is still
+        // taken.
+        let handle = lock(&self.inner.handles).remove(id);
+        if let Some(handle) = handle {
+            handle.abort();
+            let _ = handle.await;
+        }
         self.inner
             .store
-            .transition(id, TaskState::Cancelled)
+            .update_with(id, |task| {
+                task.state = task.state.transition(TaskState::Cancelled)?;
+                task.leases = LeaseSummary::default();
+                Ok(())
+            })
             .map_err(|_| {
                 let state = self
                     .inner
@@ -280,14 +302,6 @@ impl TaskScheduler {
                     state,
                 }
             })?;
-        let handle = lock(&self.inner.handles).remove(id);
-        if let Some(handle) = handle {
-            handle.abort();
-            let _ = handle.await;
-        }
-        let _ = self.inner.store.update(id, |task| {
-            task.leases = LeaseSummary::default();
-        });
         if let Err(err) = self.finish(id, &task.spec).await {
             tracing::warn!(task = id, error = %err, "cancelled task cleanup failed");
         }
@@ -306,13 +320,18 @@ impl TaskScheduler {
         if let Some(handle) = lock(&self.inner.admission).take() {
             handle.abort();
         }
-        let handles: Vec<JoinHandle<()>> = {
+        let handles: Vec<(TaskId, JoinHandle<()>)> = {
             let mut guard = lock(&self.inner.handles);
-            guard.drain().map(|(_, handle)| handle).collect()
+            guard.drain().collect()
         };
-        for handle in handles {
+        for (id, handle) in handles {
             handle.abort();
             let _ = handle.await;
+            // The future is gone and so are its leases: mirror that instead of
+            // leaving a snapshot that claims slots nobody holds.
+            let _ = self.inner.store.update(&id, |task| {
+                task.leases = LeaseSummary::default();
+            });
         }
     }
 
@@ -405,24 +424,27 @@ impl TaskScheduler {
             Ok(spec) => self.finish(&id, &spec).await,
             Err(err) => Err(err),
         };
+        // Every lease is gone before the terminal snapshot is published, so the
+        // state and the lease summary can never disagree.
         leases.release_all();
-        self.record_leases(&id, &leases);
 
         let cancelled = self
             .inner
             .store
             .get(&id)
             .is_some_and(|task| task.state == TaskState::Cancelled);
-        if !cancelled {
+        if cancelled {
+            self.record_leases(&id, &leases);
+        } else {
             match outcome {
-                Ok(()) => match self.inner.store.transition(&id, TaskState::Completed) {
-                    Ok(_) => {
+                Ok(()) => match self.commit_state(&id, TaskState::Completed, &leases) {
+                    Ok(()) => {
                         self.inner.metrics.inc_tasks_completed();
                         tracing::info!(task = %id, "task completed");
                     }
-                    Err(err) => self.fail_task(&id, &err.to_string()),
+                    Err(err) => self.fail_task_with_leases(&id, &err.to_string(), &leases),
                 },
-                Err(err) => self.fail_task(&id, &err.to_string()),
+                Err(err) => self.fail_task_with_leases(&id, &err.to_string(), &leases),
             }
         }
         lock(&self.inner.handles).remove(&id);
@@ -437,7 +459,9 @@ impl TaskScheduler {
             .ok_or_else(|| HocketError::UnknownTask(id.to_string()))?
             .spec;
 
-        self.inner.store.transition(id, TaskState::Provisioning)?;
+        // Publish the first state change together with the granted compute
+        // leases, so no reader sees Provisioning without its slots.
+        self.commit_state(id, TaskState::Provisioning, leases)?;
         let worktree = self.create_worktree(&spec, id).await?;
         let output_dir = self.inner.config.outputs_root.join(id);
         tokio::fs::create_dir_all(&output_dir).await?;
@@ -533,7 +557,11 @@ impl TaskScheduler {
     }
 
     /// The core invariant: suspend, drop compute leases, hold an LLM stream
-    /// lease across the wait, then re-acquire compute and resume.
+    /// lease across the wait and the call, release it before any file I/O, then
+    /// re-acquire compute and resume.
+    ///
+    /// Each state change is published together with the lease summary, so no
+    /// snapshot shows a state that disagrees with the leases the task holds.
     async fn llm_step(
         &self,
         id: &str,
@@ -541,38 +569,51 @@ impl TaskScheduler {
         output_dir: &Path,
         leases: &mut TaskLeases,
     ) -> Result<()> {
-        self.inner.store.transition(id, TaskState::SuspendedLlm)?;
+        // Suspend and hand the compute slots back in one snapshot.
         leases.release_compute();
-        self.record_leases(id, leases);
+        self.commit_state(id, TaskState::SuspendedLlm, leases)?;
 
         let lease = self.inner.ledger.acquire_llm(&spec.llm_provider).await?;
         leases.llm = Some(lease);
         self.record_leases(id, leases);
 
-        let client = match self
+        // The scheduler owns the simulated model latency: every client is
+        // called after the wait, so the wait and the call cannot drift apart.
+        tokio::time::sleep(Duration::from_millis(spec.llm_wait_ms)).await;
+
+        let prompt = build_prompt(id, spec);
+        let timeout = self.inner.config.llm_timeout;
+        let complete = self
             .inner
             .backends
             .llm
-            .with_simulated_wait(spec.llm_wait_ms)
-        {
-            Some(client) => client,
-            None => {
-                tokio::time::sleep(Duration::from_millis(spec.llm_wait_ms)).await;
-                self.inner.backends.llm.clone()
+            .complete(&spec.llm_provider, &prompt);
+        let text = match tokio::time::timeout(timeout, complete).await {
+            Ok(result) => result?,
+            Err(_) => {
+                // Dropping the call future cancels it; run_task then releases
+                // the stream lease and fails the task.
+                let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+                tracing::warn!(
+                    task = id,
+                    provider = %spec.llm_provider,
+                    timeout_ms,
+                    "llm call timed out"
+                );
+                return Err(HocketError::LlmTimeout(timeout_ms));
             }
         };
-        let prompt = build_prompt(id, spec);
-        let text = client.complete(&spec.llm_provider, &prompt).await?;
-        tokio::fs::write(output_dir.join("llm.txt"), &text).await?;
 
+        // Free the stream before touching the filesystem: no lease at all is
+        // held while llm.txt is written.
         leases.llm = None;
         self.record_leases(id, leases);
+        tokio::fs::write(output_dir.join("llm.txt"), &text).await?;
 
         let (cpu, io) = self.inner.ledger.acquire_compute().await;
         leases.cpu = Some(cpu);
         leases.io = Some(io);
-        self.record_leases(id, leases);
-        self.inner.store.transition(id, TaskState::Running)?;
+        self.commit_state(id, TaskState::Running, leases)?;
         Ok(())
     }
 
@@ -595,22 +636,41 @@ impl TaskScheduler {
     }
 
     fn fail_task(&self, id: &str, error: &str) {
-        let _ = self.inner.store.fail(id, error);
+        self.fail_with(id, error, LeaseSummary::default());
+    }
+
+    /// Fail a task and mirror the leases it just released in the same snapshot.
+    fn fail_task_with_leases(&self, id: &str, error: &str, leases: &TaskLeases) {
+        self.fail_with(id, error, leases.summary());
+    }
+
+    fn fail_with(&self, id: &str, error: &str, summary: LeaseSummary) {
+        let _ = self.inner.store.update_with(id, |task| {
+            task.error = Some(error.to_string());
+            if !task.state.is_terminal() {
+                task.state = TaskState::Failed;
+            }
+            task.leases = summary;
+            Ok(())
+        });
         self.inner.metrics.inc_tasks_failed();
         tracing::warn!(task = id, error, "task failed");
     }
 
+    /// Publish a validated state transition and the lease summary in one
+    /// snapshot, so a reader can never observe a state that disagrees with the
+    /// leases the task holds.
+    fn commit_state(&self, id: &str, next: TaskState, leases: &TaskLeases) -> Result<()> {
+        let summary = leases.summary();
+        self.inner.store.update_with(id, |task| {
+            task.state = task.state.transition(next)?;
+            task.leases = summary;
+            Ok(())
+        })
+    }
+
     fn record_leases(&self, id: &str, leases: &TaskLeases) {
-        let summary = LeaseSummary {
-            cpu: leases.cpu.is_some(),
-            io: leases.io.is_some(),
-            llm_streams: leases
-                .llm
-                .as_ref()
-                .and_then(|lease| lease.provider().map(str::to_string))
-                .into_iter()
-                .collect(),
-        };
+        let summary = leases.summary();
         let _ = self.inner.store.update(id, |task| task.leases = summary);
     }
 }
@@ -622,6 +682,20 @@ struct TaskLeases {
 }
 
 impl TaskLeases {
+    /// The leases this task currently holds, as mirrored into the task record.
+    fn summary(&self) -> LeaseSummary {
+        LeaseSummary {
+            cpu: self.cpu.is_some(),
+            io: self.io.is_some(),
+            llm_streams: self
+                .llm
+                .as_ref()
+                .and_then(|lease| lease.provider().map(str::to_string))
+                .into_iter()
+                .collect(),
+        }
+    }
+
     fn release_compute(&mut self) {
         self.cpu = None;
         self.io = None;
@@ -664,6 +738,20 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn harness(cpu: usize, io: usize) -> (TaskScheduler, tempfile::TempDir) {
+        harness_with(
+            cpu,
+            io,
+            Arc::new(MockLlmClient::new()),
+            Duration::from_secs(30),
+        )
+    }
+
+    fn harness_with(
+        cpu: usize,
+        io: usize,
+        llm: Arc<dyn LlmClient>,
+        llm_timeout: Duration,
+    ) -> (TaskScheduler, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = SchedulerConfig {
             cpu_slots: cpu,
@@ -672,11 +760,12 @@ mod tests {
             worktrees_root: dir.path().join("worktrees"),
             outputs_root: dir.path().join("outputs"),
             command_timeout: Duration::from_secs(30),
+            llm_timeout,
         };
         let backends = Backends {
             worktree: Arc::new(PlainWorktreeBackend::new(&config.worktrees_root).expect("backend")),
             executor: Arc::new(TokioCommandExecutor::new(Arc::new(NoopBackend))),
-            llm: Arc::new(MockLlmClient::new()),
+            llm,
             policy: Arc::new(AllowAllPolicy),
         };
         (TaskScheduler::start(config, backends), dir)
@@ -778,6 +867,61 @@ mod tests {
         let text = std::fs::read_to_string(output_dir.join("llm.txt")).expect("llm.txt");
         assert!(text.contains("provider=mock"));
         assert_eq!(scheduler.ledger().llm().used("mock"), 0);
+        scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hanging_llm_client_times_out_and_frees_the_stream() {
+        let llm = Arc::new(HangingLlm::default());
+        let (scheduler, _dir) = harness_with(2, 2, llm.clone(), Duration::from_millis(150));
+        let id = scheduler.submit(spec(&[], 1)).expect("submit");
+        let task = scheduler
+            .wait_for_state(&id, TaskState::Failed, Duration::from_secs(20))
+            .await
+            .expect("failed");
+        assert!(
+            task.error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("llm call timed out"),
+            "error: {:?}",
+            task.error
+        );
+        assert_eq!(task.leases, LeaseSummary::default(), "no lease survives");
+        assert_eq!(llm.entered.load(Ordering::SeqCst), 1, "the call was made");
+        assert_eq!(scheduler.ledger().llm().used("mock"), 0, "stream freed");
+        assert_eq!(scheduler.ledger().cpu_used(), 0);
+        assert_eq!(scheduler.ledger().io_used(), 0);
+        assert!(
+            scheduler
+                .ledger()
+                .llm()
+                .try_acquire("mock")
+                .expect("known provider")
+                .is_some(),
+            "the freed stream is reusable"
+        );
+        assert_eq!(scheduler.metrics_snapshot().tasks_failed, 1);
+        scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn llm_client_error_frees_every_lease() {
+        let (scheduler, _dir) = harness_with(2, 2, Arc::new(FailingLlm), Duration::from_secs(30));
+        let id = scheduler.submit(spec(&["echo hi"], 1)).expect("submit");
+        let task = scheduler
+            .wait_for_state(&id, TaskState::Failed, Duration::from_secs(20))
+            .await
+            .expect("failed");
+        assert!(task
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("mock is down"));
+        assert_eq!(task.leases, LeaseSummary::default());
+        assert_eq!(scheduler.ledger().llm().used("mock"), 0);
+        assert_eq!(scheduler.ledger().cpu_used(), 0);
+        assert_eq!(scheduler.ledger().io_used(), 0);
         scheduler.shutdown().await;
     }
 
@@ -912,6 +1056,31 @@ mod tests {
         assert_eq!(scheduler.ledger().cpu_used(), 0);
         assert_eq!(scheduler.ledger().io_used(), 0);
         let _ = id;
+    }
+
+    /// A client whose call never returns, so only a timeout can end it.
+    #[derive(Default)]
+    struct HangingLlm {
+        entered: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmClient for HangingLlm {
+        async fn complete(&self, _provider: &str, _prompt: &str) -> Result<String> {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+            Ok(String::new())
+        }
+    }
+
+    /// A client that fails every call.
+    struct FailingLlm;
+
+    #[async_trait::async_trait]
+    impl LlmClient for FailingLlm {
+        async fn complete(&self, provider: &str, _prompt: &str) -> Result<String> {
+            Err(HocketError::Llm(format!("{provider} is down")))
+        }
     }
 
     struct GatedExecutor {

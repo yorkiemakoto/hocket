@@ -16,15 +16,13 @@ use crate::metrics::Metrics;
 #[async_trait]
 pub trait LlmClient: Send + Sync {
     /// Complete the prompt using the given provider.
-    async fn complete(&self, provider: &str, prompt: &str) -> Result<String>;
-
-    /// Return a view of this client that simulates the given model latency.
     ///
-    /// The default returns None, in which case the scheduler applies the wait
-    /// itself while it holds the LLM stream lease.
-    fn with_simulated_wait(&self, _wait_ms: u64) -> Option<Arc<dyn LlmClient>> {
-        None
-    }
+    /// The scheduler applies the simulated model latency (`llm_wait_ms`) itself
+    /// while it holds the LLM stream lease, and calls this method afterwards,
+    /// so every client sees the same contract: the wait is never the client's
+    /// job. The call is bounded by `SchedulerConfig::llm_timeout`; on timeout
+    /// the future is dropped, so an implementation has to be cancellation safe.
+    async fn complete(&self, provider: &str, prompt: &str) -> Result<String>;
 }
 
 #[derive(Debug, Default)]
@@ -83,13 +81,6 @@ impl LlmClient for MockLlmClient {
             "mock completion for provider={provider} prompt_bytes={}",
             prompt.len()
         ))
-    }
-
-    fn with_simulated_wait(&self, wait_ms: u64) -> Option<Arc<dyn LlmClient>> {
-        Some(Arc::new(MockLlmClient {
-            latency_ms: wait_ms,
-            counters: self.counters.clone(),
-        }))
     }
 }
 
@@ -227,13 +218,13 @@ mod tests {
         assert_eq!(client.calls(), 1);
         assert_eq!(client.calls_for("mock"), 1);
 
-        let slow = client
-            .with_simulated_wait(40)
-            .expect("mock supports simulated waits");
+        // A client that models real latency still sleeps; the simulated wait of
+        // a task is the scheduler's job, not the client's.
+        let slow = MockLlmClient::with_latency(40);
         let started = std::time::Instant::now();
         slow.complete("mock", "hi").await.expect("completion");
         assert!(started.elapsed() >= Duration::from_millis(35));
-        assert_eq!(client.calls(), 2, "counters are shared with the parent");
+        assert_eq!(slow.calls(), 1);
     }
 
     #[tokio::test]

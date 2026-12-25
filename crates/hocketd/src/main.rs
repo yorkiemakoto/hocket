@@ -35,6 +35,9 @@ struct Args {
     /// Per command timeout in milliseconds.
     #[arg(long, default_value_t = 120_000)]
     command_timeout_ms: u64,
+    /// Timeout for one LLM call in milliseconds.
+    #[arg(long, default_value_t = 300_000)]
+    llm_timeout_ms: u64,
     /// Worktree backend: auto, gix, git-cli or plain.
     #[arg(long, default_value = "auto")]
     worktree_backend: String,
@@ -66,6 +69,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         worktrees_root: args.worktrees_root,
         outputs_root: args.outputs_root,
         command_timeout: Duration::from_millis(args.command_timeout_ms),
+        llm_timeout: Duration::from_millis(args.llm_timeout_ms),
     };
     let backends = Backends {
         worktree: build_worktree_backend(kind, &config.worktrees_root)?,
@@ -99,6 +103,9 @@ fn validate_args(args: &Args) -> Result<(), String> {
     }
     if args.command_timeout_ms == 0 {
         return Err("--command-timeout-ms must be at least 1".to_string());
+    }
+    if args.llm_timeout_ms == 0 {
+        return Err("--llm-timeout-ms must be at least 1".to_string());
     }
     Ok(())
 }

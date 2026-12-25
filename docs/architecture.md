@@ -38,9 +38,12 @@ state and describes the pieces that make it schedulable. Wire formats are in
 3. `Provisioning`: create the worktree and the output directory.
 4. `Running`: run each command through `CommandPolicy`, singleflight and the
    executor. A non-zero exit or a timeout fails the task.
-5. LLM step (`llm_wait_ms > 0`): move to `SuspendedLlm`, drop the CPU and I/O
-   leases, acquire an LLM stream lease (FIFO), call the client, release the
-   stream, re-acquire CPU and I/O, move back to `Running`.
+5. LLM step (`llm_wait_ms > 0`): move to `SuspendedLlm` and drop the CPU and
+   I/O leases in one snapshot, acquire an LLM stream lease (FIFO), wait the
+   simulated latency, call the client under `llm_timeout`, release the stream,
+   write `llm.txt` while holding no lease at all, then re-acquire CPU and I/O
+   and move back to `Running`. A call that outlives `llm_timeout` is cancelled
+   and fails the task with `LlmTimeout`, freeing the stream.
 6. `Completed`: remove the worktree unless `keep_worktree`, release leases, bump
    metrics. `Failed`: release every lease and record the error; the worktree is
    kept for post-mortem. `Cancelled`: reachable from any non-terminal state via
@@ -49,6 +52,22 @@ state and describes the pieces that make it schedulable. Wire formats are in
 
 Teardown runs while the task still holds its compute leases, so a slow worktree
 removal is visible as a `Running` task that occupies its slots.
+
+## LLM step
+
+The scheduler owns the simulated model latency: `llm_wait_ms` is applied while
+the task holds its stream lease, before `LlmClient::complete` is called, so no
+client implements the wait itself. The call is bounded by
+`SchedulerConfig::llm_timeout` (daemon flag `--llm-timeout-ms`); when it
+elapses the call future is dropped, the task fails with `LlmTimeout` and the
+stream goes back to the ledger, so a hung client cannot hold a stream forever.
+
+The stream lease is released before `llm.txt` is written, so no lease at all is
+held during file I/O. Every state change is published together with the lease
+summary in a single `TaskStore` snapshot, so a reader of the API or
+`/metrics` never sees a state that disagrees with the leases: a suspended task
+holds no compute slot, a terminal task holds nothing, and a stream lease only
+exists inside the LLM step.
 
 ## Ledger
 
@@ -87,7 +106,7 @@ See [Benchmarks](benchmarks.md) for what the key costs.
 | `WorktreeBackend` | `GixBackend` (gix 0.91, feature `worktree-mutation`, preferred), `GitCliBackend` (fallback), `PlainWorktreeBackend` (test double), `FallbackWorktreeBackend` (gix, then git CLI) |
 | `CommandExecutor` | `TokioCommandExecutor`: a command with no shell syntax is exec'd directly as argv, anything else runs through `sh -c`; own process group, group kill on timeout, output appended to `stdout.log` / `stderr.log` |
 | `IsolationBackend` | `NoopBackend` (default) and a `cgroup` feature skeleton |
-| `LlmClient` | `MockLlmClient` sleeps `llm_wait_ms` and returns a canned completion; a real HTTP client exists only as the `http-llm` feature skeleton and sends nothing |
+| `LlmClient` | `MockLlmClient` returns a canned completion (`with_latency` models a slow client); the simulated `llm_wait_ms` is applied by the scheduler; a real HTTP client exists only as the `http-llm` feature skeleton and sends nothing |
 | `CommandPolicy` | `AllowAllPolicy` by default; the seam for a `brush-parser` based policy |
 
 ## State machine

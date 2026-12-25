@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use hocket_core::{
-    build_worktree_backend, AllowAllPolicy, Backends, CommandExecutor, CommandResult,
+    build_worktree_backend, AllowAllPolicy, Backends, CommandExecutor, CommandResult, HocketError,
     IsolationBackend, LlmClient, MockLlmClient, NoopBackend, Result, SchedulerConfig, Task, TaskId,
     TaskScheduler, TaskSpec, TaskState, TokioCommandExecutor, WorktreeBackend, WorktreeKind,
 };
@@ -142,16 +142,19 @@ pub struct HarnessBuilder {
     gate_remove: Option<Arc<BlockingGate>>,
     shared_worktree: bool,
     with_repo: bool,
+    llm_timeout: Duration,
 }
 
 impl HarnessBuilder {
-    /// Defaults: 4 CPU slots, 4 I/O slots, 2 mock streams, a git repository.
+    /// Defaults: 4 CPU slots, 4 I/O slots, 2 mock streams, a git repository
+    /// and a 30s LLM call timeout.
     pub fn new() -> Self {
         Self {
             cpu_slots: 4,
             io_slots: 4,
             llm_streams: HashMap::from([("mock".to_string(), 2usize)]),
             with_repo: true,
+            llm_timeout: Duration::from_secs(30),
             ..Self::default()
         }
     }
@@ -216,6 +219,12 @@ impl HarnessBuilder {
         self
     }
 
+    /// Timeout for one LLM call.
+    pub fn llm_timeout(mut self, timeout: Duration) -> Self {
+        self.llm_timeout = timeout;
+        self
+    }
+
     /// Build the harness and start the scheduler.
     pub fn build(self) -> Harness {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -257,6 +266,7 @@ impl HarnessBuilder {
             worktrees_root: worktrees_root.clone(),
             outputs_root: outputs_root.clone(),
             command_timeout: Duration::from_secs(30),
+            llm_timeout: self.llm_timeout,
         };
         let scheduler = TaskScheduler::start(
             config,
@@ -319,6 +329,65 @@ impl LlmClient for GatedLlm {
         let permit = self.permits.acquire().await.expect("gate closed");
         permit.forget();
         Ok(format!("gated completion from {provider}"))
+    }
+}
+
+/// An LLM client whose call never returns, so only a timeout can end it.
+#[derive(Default)]
+pub struct HangingLlm {
+    entered: Mutex<Vec<String>>,
+}
+
+impl HangingLlm {
+    /// A client that hangs on every call.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Number of calls that reached the client.
+    pub fn entered_count(&self) -> usize {
+        self.entered.lock().expect("lock").len()
+    }
+}
+
+#[async_trait]
+impl LlmClient for HangingLlm {
+    async fn complete(&self, provider: &str, prompt: &str) -> Result<String> {
+        self.entered
+            .lock()
+            .expect("lock")
+            .push(format!("{provider}|{prompt}"));
+        std::future::pending::<()>().await;
+        Ok(String::new())
+    }
+}
+
+/// An LLM client that fails every call.
+pub struct FailingLlm {
+    message: String,
+    entered: Mutex<usize>,
+}
+
+impl FailingLlm {
+    /// A client that fails with the given message.
+    pub fn new(message: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            message: message.into(),
+            entered: Mutex::new(0),
+        })
+    }
+
+    /// Number of calls that reached the client.
+    pub fn entered_count(&self) -> usize {
+        *self.entered.lock().expect("lock")
+    }
+}
+
+#[async_trait]
+impl LlmClient for FailingLlm {
+    async fn complete(&self, provider: &str, _prompt: &str) -> Result<String> {
+        *self.entered.lock().expect("lock") += 1;
+        Err(HocketError::Llm(format!("{} ({provider})", self.message)))
     }
 }
 

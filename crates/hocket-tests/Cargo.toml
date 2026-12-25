@@ -32,6 +32,10 @@ name = "llm_quota_queue"
 path = "../../tests/llm_quota_queue.rs"
 
 [[test]]
+name = "llm_step_leases"
+path = "../../tests/llm_step_leases.rs"
+
+[[test]]
 name = "worktree_isolation"
 path = "../../tests/worktree_isolation.rs"
 

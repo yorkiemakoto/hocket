@@ -107,6 +107,7 @@ impl From<HocketError> for ApiError {
             HocketError::Io(_)
             | HocketError::Command(_)
             | HocketError::Timeout(_)
+            | HocketError::LlmTimeout(_)
             | HocketError::Llm(_)
             | HocketError::Shared(_) => Self::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
