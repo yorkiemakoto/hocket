@@ -1,0 +1,765 @@
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::sync::{watch, Notify};
+use tokio::task::JoinHandle;
+
+use crate::error::{HocketError, Result};
+use crate::exec::{append_command_output, CommandExecutor, CommandPolicy, CommandResult};
+use crate::ledger::{Lease, LedgerConfig, ResourceLedger};
+use crate::llm::LlmClient;
+use crate::lock;
+use crate::metrics::{Metrics, MetricsSnapshot};
+use crate::model::{LeaseSummary, Task, TaskId, TaskSpec, TaskState};
+use crate::singleflight::{self, Singleflight};
+use crate::state::TaskStore;
+use crate::worktree::WorktreeBackend;
+
+/// Scheduler sizing and paths.
+#[derive(Debug, Clone)]
+pub struct SchedulerConfig {
+    /// CPU slots shared by all tasks.
+    pub cpu_slots: usize,
+    /// I/O slots shared by all tasks.
+    pub io_slots: usize,
+    /// Maximum concurrent LLM streams per provider.
+    pub llm_streams: HashMap<String, usize>,
+    /// Directory that holds one worktree per task.
+    pub worktrees_root: PathBuf,
+    /// Directory that holds one output directory per task.
+    pub outputs_root: PathBuf,
+    /// Per command timeout.
+    pub command_timeout: Duration,
+}
+
+impl SchedulerConfig {
+    /// Defaults: 4 CPU slots, 2 I/O slots, 2 mock streams, 120s command timeout.
+    pub fn new(worktrees_root: impl Into<PathBuf>, outputs_root: impl Into<PathBuf>) -> Self {
+        Self {
+            cpu_slots: 4,
+            io_slots: 2,
+            llm_streams: HashMap::from([("mock".to_string(), 2usize)]),
+            worktrees_root: worktrees_root.into(),
+            outputs_root: outputs_root.into(),
+            command_timeout: Duration::from_secs(120),
+        }
+    }
+}
+
+/// Every OS side effect the scheduler needs, injected.
+#[derive(Clone)]
+pub struct Backends {
+    /// Worktree lifecycle.
+    pub worktree: Arc<dyn WorktreeBackend>,
+    /// Command execution.
+    pub executor: Arc<dyn CommandExecutor>,
+    /// Model client.
+    pub llm: Arc<dyn LlmClient>,
+    /// Command policy, applied before execution.
+    pub policy: Arc<dyn CommandPolicy>,
+}
+
+struct SchedulerInner {
+    config: SchedulerConfig,
+    ledger: ResourceLedger,
+    store: TaskStore,
+    metrics: Metrics,
+    singleflight: Singleflight<CommandResult>,
+    backends: Backends,
+    pending: Mutex<VecDeque<TaskId>>,
+    submit_notify: Notify,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+    handles: Mutex<Vec<JoinHandle<()>>>,
+    admission: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// Owns admission, the task state machine and every lease transition.
+///
+/// A submitted task is stored as Admitted and queued. The admission loop hands
+/// out a CPU and an I/O slot in FIFO order and spawns the task future. When the
+/// task waits on an LLM it moves to SuspendedLlm, drops both compute leases and
+/// takes an LLM stream lease instead; the freed slots are immediately usable by
+/// another task.
+#[derive(Clone)]
+pub struct TaskScheduler {
+    inner: Arc<SchedulerInner>,
+}
+
+impl TaskScheduler {
+    /// Build a scheduler without starting the admission loop.
+    pub fn new(config: SchedulerConfig, backends: Backends) -> Self {
+        let metrics = Metrics::new();
+        let ledger = ResourceLedger::new(
+            LedgerConfig {
+                cpu_slots_total: config.cpu_slots,
+                io_slots_total: config.io_slots,
+                llm_streams: config.llm_streams.clone(),
+            },
+            metrics.clone(),
+        );
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        Self {
+            inner: Arc::new(SchedulerInner {
+                singleflight: Singleflight::new(metrics.clone()),
+                config,
+                ledger,
+                store: TaskStore::new(),
+                metrics,
+                backends,
+                pending: Mutex::new(VecDeque::new()),
+                submit_notify: Notify::new(),
+                shutdown_tx,
+                shutdown_rx,
+                handles: Mutex::new(Vec::new()),
+                admission: Mutex::new(None),
+            }),
+        }
+    }
+
+    /// Build a scheduler and start its admission loop.
+    ///
+    /// Must be called from inside a Tokio runtime.
+    pub fn start(config: SchedulerConfig, backends: Backends) -> Self {
+        let scheduler = Self::new(config, backends);
+        scheduler.spawn_admission();
+        scheduler
+    }
+
+    /// Start the admission loop if it is not running yet.
+    pub fn spawn_admission(&self) {
+        let handle = tokio::spawn(self.clone().admission_loop());
+        *lock(&self.inner.admission) = Some(handle);
+    }
+
+    /// Queue a task and return its id. Never blocks on capacity.
+    pub fn submit(&self, spec: TaskSpec) -> Result<TaskId> {
+        spec.validate()?;
+        let id = uuid::Uuid::new_v4().to_string();
+        self.inner.store.insert(Task::new(id.clone(), spec));
+        lock(&self.inner.pending).push_back(id.clone());
+        self.inner.submit_notify.notify_one();
+        tracing::info!(task = %id, "task submitted");
+        Ok(id)
+    }
+
+    /// Snapshot of one task.
+    pub fn task(&self, id: &str) -> Option<Task> {
+        self.inner.store.get(id)
+    }
+
+    /// Snapshot of every task.
+    pub fn tasks(&self) -> Vec<Task> {
+        self.inner.store.list()
+    }
+
+    /// The task store.
+    pub fn store(&self) -> &TaskStore {
+        &self.inner.store
+    }
+
+    /// The resource ledger.
+    pub fn ledger(&self) -> &ResourceLedger {
+        &self.inner.ledger
+    }
+
+    /// The metric counters.
+    pub fn metrics(&self) -> &Metrics {
+        &self.inner.metrics
+    }
+
+    /// The scheduler configuration.
+    pub fn config(&self) -> &SchedulerConfig {
+        &self.inner.config
+    }
+
+    /// Everything GET /metrics reports.
+    pub fn metrics_snapshot(&self) -> MetricsSnapshot {
+        let counts = self.inner.store.counts();
+        let ledger = self.inner.ledger.snapshot();
+        MetricsSnapshot {
+            active_tasks: counts.active,
+            suspended_tasks: counts.suspended,
+            queued_tasks: counts.queued,
+            cpu_slots_used: ledger.cpu_slots_used,
+            cpu_slots_total: ledger.cpu_slots_total,
+            io_slots_used: ledger.io_slots_used,
+            io_slots_total: ledger.io_slots_total,
+            llm_streams_used: ledger.llm_streams_used,
+            llm_streams_total: ledger.llm_streams_total,
+            llm_queue_waiters: ledger.llm_queue_waiters,
+            llm_providers: ledger.llm_providers,
+            singleflight_hits: self.inner.metrics.singleflight_hits(),
+            singleflight_misses: self.inner.metrics.singleflight_misses(),
+            commands_executed: self.inner.metrics.commands_executed(),
+            llm_queue_waits: self.inner.metrics.llm_queue_waits(),
+            tasks_completed: self.inner.metrics.tasks_completed(),
+            tasks_failed: self.inner.metrics.tasks_failed(),
+        }
+    }
+
+    /// Poll until the task reaches the given state.
+    pub async fn wait_for_state(
+        &self,
+        id: &str,
+        state: TaskState,
+        timeout: Duration,
+    ) -> Result<Task> {
+        self.inner.store.wait_for_state(id, state, timeout).await
+    }
+
+    /// Release a task that waits in SuspendedTool.
+    ///
+    /// Reserved for a later phase: no MVP pipeline step enters SuspendedTool, so
+    /// this only validates the state and rejects everything else.
+    pub fn resume(&self, id: &str) -> Result<()> {
+        let task = self
+            .inner
+            .store
+            .get(id)
+            .ok_or_else(|| HocketError::UnknownTask(id.to_string()))?;
+        if task.state != TaskState::SuspendedTool {
+            return Err(HocketError::Conflict {
+                task: id.to_string(),
+                state: task.state,
+                expected: TaskState::SuspendedTool,
+            });
+        }
+        tracing::info!(task = id, "resume requested for a suspended tool task");
+        Ok(())
+    }
+
+    /// Stop admission and abort every in-flight task, releasing all leases.
+    pub async fn shutdown(&self) {
+        let _ = self.inner.shutdown_tx.send(true);
+        self.inner.submit_notify.notify_waiters();
+        if let Some(handle) = lock(&self.inner.admission).take() {
+            handle.abort();
+        }
+        let handles: Vec<JoinHandle<()>> = {
+            let mut guard = lock(&self.inner.handles);
+            std::mem::take(&mut *guard)
+        };
+        for handle in handles {
+            handle.abort();
+        }
+    }
+
+    fn is_shutdown(&self) -> bool {
+        *self.inner.shutdown_rx.borrow()
+    }
+
+    async fn admission_loop(self) {
+        loop {
+            if self.is_shutdown() {
+                return;
+            }
+            let next = { lock(&self.inner.pending).pop_front() };
+            let Some(id) = next else {
+                let mut shutdown = self.inner.shutdown_rx.clone();
+                tokio::select! {
+                    _ = self.inner.submit_notify.notified() => continue,
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            return;
+                        }
+                        continue;
+                    }
+                }
+            };
+
+            let Some(task) = self.inner.store.get(&id) else {
+                continue;
+            };
+            if let Err(err) = self.check_admission(&task.spec) {
+                self.fail_task(&id, &err.to_string());
+                continue;
+            }
+
+            let leases = loop {
+                if let Some(pair) = self.inner.ledger.try_acquire_compute() {
+                    break pair;
+                }
+                if self.is_shutdown() {
+                    return;
+                }
+                let mut shutdown = self.inner.shutdown_rx.clone();
+                tokio::select! {
+                    _ = self.inner.ledger.wait_for_capacity() => {}
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            return;
+                        }
+                    }
+                }
+            };
+
+            let handle = tokio::spawn(self.clone().run_task(id, leases.0, leases.1));
+            let mut handles = lock(&self.inner.handles);
+            handles.retain(|handle| !handle.is_finished());
+            handles.push(handle);
+        }
+    }
+
+    fn check_admission(&self, spec: &TaskSpec) -> Result<()> {
+        spec.validate()?;
+        if spec.llm_wait_ms > 0 && !self.inner.ledger.llm().is_configured(&spec.llm_provider) {
+            return Err(HocketError::UnknownProvider(spec.llm_provider.clone()));
+        }
+        Ok(())
+    }
+
+    async fn run_task(self, id: TaskId, cpu: Lease, io: Lease) {
+        let mut leases = TaskLeases {
+            cpu: Some(cpu),
+            io: Some(io),
+            llm: None,
+        };
+        let outcome = match self.execute(&id, &mut leases).await {
+            Ok(spec) => self.finish(&id, &spec).await,
+            Err(err) => Err(err),
+        };
+        leases.release_all();
+        self.record_leases(&id, &leases);
+
+        match outcome {
+            Ok(()) => match self.inner.store.transition(&id, TaskState::Completed) {
+                Ok(_) => {
+                    self.inner.metrics.inc_tasks_completed();
+                    tracing::info!(task = %id, "task completed");
+                }
+                Err(err) => self.fail_task(&id, &err.to_string()),
+            },
+            Err(err) => self.fail_task(&id, &err.to_string()),
+        }
+    }
+
+    /// Provision, run every command and take the optional LLM step.
+    async fn execute(&self, id: &str, leases: &mut TaskLeases) -> Result<TaskSpec> {
+        let spec = self
+            .inner
+            .store
+            .get(id)
+            .ok_or_else(|| HocketError::UnknownTask(id.to_string()))?
+            .spec;
+
+        self.inner.store.transition(id, TaskState::Provisioning)?;
+        let worktree = self.create_worktree(&spec, id).await?;
+        let output_dir = self.inner.config.outputs_root.join(id);
+        tokio::fs::create_dir_all(&output_dir).await?;
+        self.inner.store.update(id, |task| {
+            task.worktree_path = Some(worktree.clone());
+            task.output_dir = Some(output_dir.clone());
+        })?;
+        self.inner.store.transition(id, TaskState::Running)?;
+
+        for command in &spec.commands {
+            self.run_command(command, &worktree, &output_dir).await?;
+        }
+
+        if spec.llm_wait_ms > 0 {
+            self.llm_step(id, &spec, &output_dir, leases).await?;
+        }
+        Ok(spec)
+    }
+
+    /// Remove the worktree unless the task asked to keep it.
+    ///
+    /// Runs while the task still holds its compute leases, so a slow removal is
+    /// visible as a Running task that occupies its slots.
+    async fn finish(&self, id: &str, spec: &TaskSpec) -> Result<()> {
+        if spec.keep_worktree {
+            return Ok(());
+        }
+        let Some(task) = self.inner.store.get(id) else {
+            return Ok(());
+        };
+        if let Some(path) = task.worktree_path {
+            self.remove_worktree(&path).await?;
+        }
+        Ok(())
+    }
+
+    async fn run_command(&self, command: &str, worktree: &Path, output_dir: &Path) -> Result<()> {
+        self.inner.backends.policy.check(command)?;
+        let state_hash = singleflight::worktree_state_hash(worktree).await;
+        let key = singleflight::command_key(command, worktree, state_hash.as_deref());
+
+        let executor = self.inner.backends.executor.clone();
+        let metrics = self.inner.metrics.clone();
+        let worktree_owned = worktree.to_path_buf();
+        let output_owned = output_dir.to_path_buf();
+        let command_owned = command.to_string();
+        let timeout = self.inner.config.command_timeout;
+
+        let (shared, was_leader) = self
+            .inner
+            .singleflight
+            .do_or_join(key, move || async move {
+                metrics.inc_commands_executed();
+                executor
+                    .run(&worktree_owned, &command_owned, &output_owned, timeout)
+                    .await
+            })
+            .await;
+        let result = shared.map_err(HocketError::Shared)?;
+
+        if !was_leader {
+            // The leader persisted its own copy; persist the shared result here.
+            append_command_output(output_dir, &result)?;
+        }
+        if result.timed_out {
+            return Err(HocketError::Timeout(
+                u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            ));
+        }
+        if result.exit_code != Some(0) {
+            return Err(HocketError::Command(format!(
+                "command {command} exited with {:?}",
+                result.exit_code
+            )));
+        }
+        Ok(())
+    }
+
+    /// The core invariant: suspend, drop compute leases, hold an LLM stream
+    /// lease across the wait, then re-acquire compute and resume.
+    async fn llm_step(
+        &self,
+        id: &str,
+        spec: &TaskSpec,
+        output_dir: &Path,
+        leases: &mut TaskLeases,
+    ) -> Result<()> {
+        self.inner.store.transition(id, TaskState::SuspendedLlm)?;
+        leases.release_compute();
+        self.record_leases(id, leases);
+
+        let lease = self.inner.ledger.acquire_llm(&spec.llm_provider).await?;
+        leases.llm = Some(lease);
+        self.record_leases(id, leases);
+
+        let client = match self
+            .inner
+            .backends
+            .llm
+            .with_simulated_wait(spec.llm_wait_ms)
+        {
+            Some(client) => client,
+            None => {
+                tokio::time::sleep(Duration::from_millis(spec.llm_wait_ms)).await;
+                self.inner.backends.llm.clone()
+            }
+        };
+        let prompt = build_prompt(id, spec);
+        let text = client.complete(&spec.llm_provider, &prompt).await?;
+        tokio::fs::write(output_dir.join("llm.txt"), &text).await?;
+
+        leases.llm = None;
+        self.record_leases(id, leases);
+
+        let (cpu, io) = self.inner.ledger.acquire_compute().await;
+        leases.cpu = Some(cpu);
+        leases.io = Some(io);
+        self.record_leases(id, leases);
+        self.inner.store.transition(id, TaskState::Running)?;
+        Ok(())
+    }
+
+    async fn create_worktree(&self, spec: &TaskSpec, id: &str) -> Result<PathBuf> {
+        let backend = self.inner.backends.worktree.clone();
+        let repo = spec.repo.clone();
+        let base_ref = spec.base_ref.clone();
+        let task_id = id.to_string();
+        tokio::task::spawn_blocking(move || backend.create(&repo, &base_ref, &task_id))
+            .await
+            .map_err(|err| HocketError::Worktree(format!("worktree task failed: {err}")))?
+    }
+
+    async fn remove_worktree(&self, path: &Path) -> Result<()> {
+        let backend = self.inner.backends.worktree.clone();
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || backend.remove(&path))
+            .await
+            .map_err(|err| HocketError::Worktree(format!("worktree task failed: {err}")))?
+    }
+
+    fn fail_task(&self, id: &str, error: &str) {
+        let _ = self.inner.store.fail(id, error);
+        self.inner.metrics.inc_tasks_failed();
+        tracing::warn!(task = id, error, "task failed");
+    }
+
+    fn record_leases(&self, id: &str, leases: &TaskLeases) {
+        let summary = LeaseSummary {
+            cpu: leases.cpu.is_some(),
+            io: leases.io.is_some(),
+            llm_streams: leases
+                .llm
+                .as_ref()
+                .and_then(|lease| lease.provider().map(str::to_string))
+                .into_iter()
+                .collect(),
+        };
+        let _ = self.inner.store.update(id, |task| task.leases = summary);
+    }
+}
+
+struct TaskLeases {
+    cpu: Option<Lease>,
+    io: Option<Lease>,
+    llm: Option<Lease>,
+}
+
+impl TaskLeases {
+    fn release_compute(&mut self) {
+        self.cpu = None;
+        self.io = None;
+    }
+
+    fn release_all(&mut self) {
+        self.cpu = None;
+        self.io = None;
+        self.llm = None;
+    }
+}
+
+/// Deterministic prompt for the LLM step. TaskSpec has no prompt field, so the
+/// scheduler synthesizes one from the task id and its commands.
+fn build_prompt(id: &str, spec: &TaskSpec) -> String {
+    let commands = if spec.commands.is_empty() {
+        "(no commands)".to_string()
+    } else {
+        spec.commands.join(" && ")
+    };
+    format!("hocket task {id}: summarize the result of running: {commands}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::{AllowAllPolicy, TokioCommandExecutor};
+    use crate::isolation::NoopBackend;
+    use crate::llm::MockLlmClient;
+    use crate::worktree::PlainWorktreeBackend;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn harness(cpu: usize, io: usize) -> (TaskScheduler, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = SchedulerConfig {
+            cpu_slots: cpu,
+            io_slots: io,
+            llm_streams: HashMap::from([("mock".to_string(), 2usize)]),
+            worktrees_root: dir.path().join("worktrees"),
+            outputs_root: dir.path().join("outputs"),
+            command_timeout: Duration::from_secs(30),
+        };
+        let backends = Backends {
+            worktree: Arc::new(PlainWorktreeBackend::new(&config.worktrees_root).expect("backend")),
+            executor: Arc::new(TokioCommandExecutor::new(Arc::new(NoopBackend))),
+            llm: Arc::new(MockLlmClient::new()),
+            policy: Arc::new(AllowAllPolicy),
+        };
+        (TaskScheduler::start(config, backends), dir)
+    }
+
+    fn spec(commands: &[&str], llm_wait_ms: u64) -> TaskSpec {
+        TaskSpec {
+            repo: PathBuf::from("/unused"),
+            base_ref: "HEAD".to_string(),
+            commands: commands.iter().map(|c| c.to_string()).collect(),
+            llm_provider: "mock".to_string(),
+            llm_wait_ms,
+            keep_worktree: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn task_without_llm_runs_to_completion() {
+        let (scheduler, _dir) = harness(2, 2);
+        let id = scheduler
+            .submit(spec(&["echo one", "echo two"], 0))
+            .expect("submit");
+        let task = scheduler
+            .wait_for_state(&id, TaskState::Completed, Duration::from_secs(20))
+            .await
+            .expect("completed");
+        assert!(task.worktree_path.is_some());
+        assert!(task.output_dir.is_some());
+        let output_dir = task.output_dir.expect("output dir");
+        let stdout = std::fs::read_to_string(output_dir.join("stdout.log")).expect("stdout.log");
+        assert!(stdout.contains("one"));
+        assert!(stdout.contains("two"));
+        assert_eq!(scheduler.ledger().cpu_used(), 0, "leases released");
+        assert_eq!(scheduler.metrics_snapshot().tasks_completed, 1);
+        scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn failing_command_fails_the_task_and_frees_leases() {
+        let (scheduler, _dir) = harness(2, 2);
+        let id = scheduler.submit(spec(&["exit 7"], 0)).expect("submit");
+        let task = scheduler
+            .wait_for_state(&id, TaskState::Failed, Duration::from_secs(20))
+            .await
+            .expect("failed");
+        assert!(task.error.as_deref().unwrap_or_default().contains("7"));
+        assert_eq!(scheduler.ledger().cpu_used(), 0);
+        assert_eq!(scheduler.ledger().io_used(), 0);
+        assert_eq!(scheduler.metrics_snapshot().tasks_failed, 1);
+        scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unknown_provider_fails_at_admission() {
+        let (scheduler, _dir) = harness(2, 2);
+        let mut bad = spec(&[], 50);
+        bad.llm_provider = "nope".to_string();
+        let id = scheduler.submit(bad).expect("submit");
+        let task = scheduler
+            .wait_for_state(&id, TaskState::Failed, Duration::from_secs(20))
+            .await
+            .expect("failed");
+        assert!(task.error.as_deref().unwrap_or_default().contains("nope"));
+        scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn llm_step_writes_response_and_suspends() {
+        let (scheduler, _dir) = harness(2, 2);
+        let id = scheduler.submit(spec(&["echo hi"], 20)).expect("submit");
+        let task = scheduler
+            .wait_for_state(&id, TaskState::Completed, Duration::from_secs(20))
+            .await
+            .expect("completed");
+        let output_dir = task.output_dir.expect("output dir");
+        let text = std::fs::read_to_string(output_dir.join("llm.txt")).expect("llm.txt");
+        assert!(text.contains("provider=mock"));
+        assert_eq!(scheduler.ledger().llm().used("mock"), 0);
+        scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn admission_queues_when_slots_are_exhausted() {
+        let (scheduler, _dir) = harness(1, 1);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let executor = Arc::new(GatedExecutor {
+            gate: gate.clone(),
+            runs: Arc::new(AtomicUsize::new(0)),
+        });
+        let backends = Backends {
+            worktree: Arc::new(
+                PlainWorktreeBackend::new(scheduler.config().worktrees_root.clone())
+                    .expect("backend"),
+            ),
+            executor,
+            llm: Arc::new(MockLlmClient::new()),
+            policy: Arc::new(AllowAllPolicy),
+        };
+        let scheduler = TaskScheduler::start(scheduler.config().clone(), backends);
+
+        let first = scheduler.submit(spec(&["echo slow"], 0)).expect("submit");
+        let second = scheduler.submit(spec(&["echo slow"], 0)).expect("submit");
+        while scheduler.ledger().cpu_used() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(scheduler.ledger().cpu_used(), 1);
+        assert_eq!(
+            scheduler.task(&second).expect("task").state,
+            TaskState::Admitted,
+            "second task waits for admission"
+        );
+        assert_eq!(scheduler.metrics_snapshot().queued_tasks, 1);
+
+        gate.add_permits(2);
+        scheduler
+            .wait_for_state(&first, TaskState::Completed, Duration::from_secs(20))
+            .await
+            .expect("first completes");
+        scheduler
+            .wait_for_state(&second, TaskState::Completed, Duration::from_secs(20))
+            .await
+            .expect("second completes");
+        scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn resume_rejects_everything_but_suspended_tool() {
+        let (scheduler, _dir) = harness(1, 1);
+        let id = scheduler.submit(spec(&[], 0)).expect("submit");
+        scheduler
+            .wait_for_state(&id, TaskState::Completed, Duration::from_secs(20))
+            .await
+            .expect("completed");
+        assert!(matches!(
+            scheduler.resume(&id),
+            Err(HocketError::Conflict { .. })
+        ));
+        assert!(matches!(
+            scheduler.resume("missing"),
+            Err(HocketError::UnknownTask(_))
+        ));
+        scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_leases() {
+        let (scheduler, _dir) = harness(1, 1);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let backends = Backends {
+            worktree: Arc::new(
+                PlainWorktreeBackend::new(scheduler.config().worktrees_root.clone())
+                    .expect("backend"),
+            ),
+            executor: Arc::new(GatedExecutor {
+                gate: gate.clone(),
+                runs: Arc::new(AtomicUsize::new(0)),
+            }),
+            llm: Arc::new(MockLlmClient::new()),
+            policy: Arc::new(AllowAllPolicy),
+        };
+        let scheduler = TaskScheduler::start(scheduler.config().clone(), backends);
+        let id = scheduler
+            .submit(spec(&["echo blocked"], 0))
+            .expect("submit");
+        while scheduler.ledger().cpu_used() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        scheduler.shutdown().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(scheduler.ledger().cpu_used(), 0);
+        assert_eq!(scheduler.ledger().io_used(), 0);
+        let _ = id;
+    }
+
+    struct GatedExecutor {
+        gate: Arc<tokio::sync::Semaphore>,
+        runs: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl CommandExecutor for GatedExecutor {
+        async fn run(
+            &self,
+            _worktree: &Path,
+            command: &str,
+            _output_dir: &Path,
+            _timeout: Duration,
+        ) -> Result<CommandResult> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            self.gate.acquire().await.expect("gate").forget();
+            Ok(CommandResult {
+                command: command.to_string(),
+                exit_code: Some(0),
+                timed_out: false,
+                duration_ms: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                output_truncated: false,
+            })
+        }
+    }
+}

@@ -1,0 +1,52 @@
+[package]
+name = "hocket-tests"
+description = "Integration tests for the Hocket workspace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dev-dependencies]
+async-trait = "0.1"
+hocket-core.workspace = true
+hocketd.workspace = true
+reqwest = { version = "0.13.3", default-features = false, features = ["json"] }
+serde_json = "1.0.157"
+tempfile = "3.27.0"
+tokio = { version = "1.53.4", features = ["full"] }
+
+# Integration tests live in the workspace-root tests/ directory.
+[[test]]
+name = "smoke"
+path = "../../tests/smoke.rs"
+
+[[test]]
+name = "suspend_releases_cpu_slot"
+path = "../../tests/suspend_releases_cpu_slot.rs"
+
+[[test]]
+name = "llm_quota_queue"
+path = "../../tests/llm_quota_queue.rs"
+
+[[test]]
+name = "worktree_isolation"
+path = "../../tests/worktree_isolation.rs"
+
+[[test]]
+name = "command_output_persisted"
+path = "../../tests/command_output_persisted.rs"
+
+[[test]]
+name = "singleflight_dedup"
+path = "../../tests/singleflight_dedup.rs"
+
+[[test]]
+name = "metrics_exposes_suspended_count"
+path = "../../tests/metrics_exposes_suspended_count.rs"
+
+[[test]]
+name = "http_api"
+path = "../../tests/http_api.rs"

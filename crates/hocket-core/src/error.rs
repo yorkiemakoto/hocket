@@ -1,0 +1,51 @@
+use std::sync::Arc;
+
+use crate::model::TaskState;
+
+/// Errors produced by the Hocket core.
+#[derive(Debug, thiserror::Error)]
+pub enum HocketError {
+    /// A state transition that the task state machine does not allow.
+    #[error("invalid state transition: {from} -> {to}")]
+    InvalidTransition { from: TaskState, to: TaskState },
+    /// The requested task id is not known to the scheduler.
+    #[error("unknown task: {0}")]
+    UnknownTask(String),
+    /// The task is in a state that does not allow the requested operation.
+    #[error("task {task} is {state}, expected {expected}")]
+    Conflict {
+        task: String,
+        state: TaskState,
+        expected: TaskState,
+    },
+    /// Filesystem or process I/O failed.
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    /// Worktree creation or removal failed.
+    #[error("worktree error: {0}")]
+    Worktree(String),
+    /// A command could not be started, or exited with a failure.
+    #[error("command error: {0}")]
+    Command(String),
+    /// A command exceeded its timeout and was killed.
+    #[error("command timed out after {0} ms")]
+    Timeout(u64),
+    /// The LLM client failed.
+    #[error("llm error: {0}")]
+    Llm(String),
+    /// No LLM stream quota is configured for the provider.
+    #[error("no llm stream quota configured for provider {0}")]
+    UnknownProvider(String),
+    /// `CommandPolicy` rejected the command.
+    #[error("command rejected by policy: {0}")]
+    Policy(String),
+    /// The backend does not support the requested operation on this host.
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+    /// An error shared between singleflight participants.
+    #[error("shared error: {0}")]
+    Shared(Arc<HocketError>),
+}
+
+/// Convenience alias used across the crate.
+pub type Result<T> = std::result::Result<T, HocketError>;

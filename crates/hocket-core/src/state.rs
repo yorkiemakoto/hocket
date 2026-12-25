@@ -1,0 +1,361 @@
+use std::collections::HashMap;
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{HocketError, Result};
+use crate::model::{now_ms, Task, TaskId, TaskState};
+
+impl TaskState {
+    /// Whether `self -> next` is a legal transition.
+    pub fn can_transition_to(self, next: TaskState) -> bool {
+        use TaskState::{
+            Admitted, Completed, Failed, Provisioning, Running, SuspendedLlm, SuspendedTool,
+        };
+        matches!(
+            (self, next),
+            (Admitted, Provisioning)
+                | (Admitted, Failed)
+                | (Provisioning, Running)
+                | (Provisioning, Failed)
+                | (Running, SuspendedLlm)
+                | (Running, SuspendedTool)
+                | (Running, Completed)
+                | (Running, Failed)
+                | (SuspendedLlm, Running)
+                | (SuspendedLlm, Failed)
+                | (SuspendedTool, Running)
+                | (SuspendedTool, Failed)
+        )
+    }
+
+    /// Validate a transition and return the new state.
+    pub fn transition(self, next: TaskState) -> Result<TaskState> {
+        if self.can_transition_to(next) {
+            Ok(next)
+        } else {
+            Err(HocketError::InvalidTransition {
+                from: self,
+                to: next,
+            })
+        }
+    }
+
+    /// `Completed` or `Failed`.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, TaskState::Completed | TaskState::Failed)
+    }
+
+    /// `SuspendedLlm` or `SuspendedTool`.
+    pub fn is_suspended(self) -> bool {
+        matches!(self, TaskState::SuspendedLlm | TaskState::SuspendedTool)
+    }
+
+    /// Stable snake_case name, matching the serde representation.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TaskState::Admitted => "admitted",
+            TaskState::Provisioning => "provisioning",
+            TaskState::Running => "running",
+            TaskState::SuspendedLlm => "suspended_llm",
+            TaskState::SuspendedTool => "suspended_tool",
+            TaskState::Completed => "completed",
+            TaskState::Failed => "failed",
+        }
+    }
+}
+
+impl std::fmt::Display for TaskState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Aggregate task counts used by `/metrics`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskCounts {
+    /// Tasks known to the store.
+    pub total: usize,
+    /// Tasks that are neither `Completed` nor `Failed`.
+    pub active: usize,
+    /// Tasks waiting in `SuspendedLlm` or `SuspendedTool`.
+    pub suspended: usize,
+    /// Tasks still waiting for admission.
+    pub queued: usize,
+    /// Successfully finished tasks.
+    pub completed: usize,
+    /// Failed tasks.
+    pub failed: usize,
+}
+
+/// Shared, cloneable task registry.
+#[derive(Clone, Default)]
+pub struct TaskStore {
+    inner: Arc<RwLock<HashMap<TaskId, Task>>>,
+}
+
+impl TaskStore {
+    /// Create an empty store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Insert or replace a task.
+    pub fn insert(&self, task: Task) {
+        self.write().insert(task.id.clone(), task);
+    }
+
+    /// Read a task snapshot.
+    pub fn get(&self, id: &str) -> Option<Task> {
+        self.read().get(id).cloned()
+    }
+
+    /// Snapshot of every task, ordered by creation time.
+    pub fn list(&self) -> Vec<Task> {
+        let mut tasks: Vec<Task> = self.read().values().cloned().collect();
+        tasks.sort_by_key(|t| t.created_at);
+        tasks
+    }
+
+    /// Number of tasks in the store.
+    pub fn len(&self) -> usize {
+        self.read().len()
+    }
+
+    /// Whether the store holds no tasks.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Mutate a task in place and bump `updated_at`.
+    pub fn update(&self, id: &str, f: impl FnOnce(&mut Task)) -> Result<()> {
+        let mut guard = self.write();
+        let task = guard
+            .get_mut(id)
+            .ok_or_else(|| HocketError::UnknownTask(id.to_string()))?;
+        f(task);
+        task.updated_at = now_ms();
+        Ok(())
+    }
+
+    /// Apply a validated state transition.
+    pub fn transition(&self, id: &str, next: TaskState) -> Result<TaskState> {
+        let mut guard = self.write();
+        let task = guard
+            .get_mut(id)
+            .ok_or_else(|| HocketError::UnknownTask(id.to_string()))?;
+        let state = task.state.transition(next)?;
+        task.state = state;
+        task.updated_at = now_ms();
+        Ok(state)
+    }
+
+    /// Move a task to `Failed` and record the error. A task that already
+    /// reached a terminal state only gets its error recorded.
+    pub fn fail(&self, id: &str, error: impl Into<String>) -> Result<()> {
+        let mut guard = self.write();
+        let task = guard
+            .get_mut(id)
+            .ok_or_else(|| HocketError::UnknownTask(id.to_string()))?;
+        task.error = Some(error.into());
+        if !task.state.is_terminal() {
+            task.state = TaskState::Failed;
+        }
+        task.updated_at = now_ms();
+        Ok(())
+    }
+
+    /// Aggregate counts.
+    pub fn counts(&self) -> TaskCounts {
+        let guard = self.read();
+        let mut counts = TaskCounts {
+            total: guard.len(),
+            ..TaskCounts::default()
+        };
+        for task in guard.values() {
+            match task.state {
+                TaskState::Completed => counts.completed += 1,
+                TaskState::Failed => counts.failed += 1,
+                TaskState::Admitted => counts.queued += 1,
+                state if state.is_suspended() => counts.suspended += 1,
+                _ => {}
+            }
+        }
+        counts.active = counts.total - counts.completed - counts.failed;
+        counts
+    }
+
+    /// Poll until the task reaches `state`, fails, or the timeout expires.
+    pub async fn wait_for_state(
+        &self,
+        id: &str,
+        state: TaskState,
+        timeout: Duration,
+    ) -> Result<Task> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let task = self
+                .get(id)
+                .ok_or_else(|| HocketError::UnknownTask(id.to_string()))?;
+            if task.state == state {
+                return Ok(task);
+            }
+            if task.state.is_terminal() {
+                return Err(HocketError::Conflict {
+                    task: id.to_string(),
+                    state: task.state,
+                    expected: state,
+                });
+            }
+            if Instant::now() >= deadline {
+                return Err(HocketError::Timeout(
+                    u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<TaskId, Task>> {
+        self.inner.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<TaskId, Task>> {
+        self.inner.write().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::TaskSpec;
+
+    fn spec() -> TaskSpec {
+        TaskSpec::new("/tmp/repo", "HEAD")
+    }
+
+    #[test]
+    fn legal_transitions_are_accepted() {
+        use TaskState::*;
+        let legal = [
+            (Admitted, Provisioning),
+            (Admitted, Failed),
+            (Provisioning, Running),
+            (Provisioning, Failed),
+            (Running, SuspendedLlm),
+            (Running, SuspendedTool),
+            (Running, Completed),
+            (Running, Failed),
+            (SuspendedLlm, Running),
+            (SuspendedLlm, Failed),
+            (SuspendedTool, Running),
+            (SuspendedTool, Failed),
+        ];
+        for (from, to) in legal {
+            assert!(from.can_transition_to(to), "{from} -> {to} must be legal");
+            assert_eq!(from.transition(to).unwrap(), to);
+        }
+    }
+
+    #[test]
+    fn illegal_transitions_are_rejected() {
+        use TaskState::*;
+        let illegal = [
+            (Admitted, Running),
+            (Admitted, Completed),
+            (Provisioning, SuspendedLlm),
+            (Running, Admitted),
+            (SuspendedLlm, Completed),
+            (Completed, Running),
+            (Completed, Failed),
+            (Failed, Running),
+            (Failed, Completed),
+        ];
+        for (from, to) in illegal {
+            assert!(
+                !from.can_transition_to(to),
+                "{from} -> {to} must be illegal"
+            );
+            assert!(matches!(
+                from.transition(to),
+                Err(HocketError::InvalidTransition { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn terminal_and_suspended_predicates() {
+        assert!(TaskState::Completed.is_terminal());
+        assert!(TaskState::Failed.is_terminal());
+        assert!(!TaskState::Running.is_terminal());
+        assert!(TaskState::SuspendedLlm.is_suspended());
+        assert!(TaskState::SuspendedTool.is_suspended());
+        assert!(!TaskState::Running.is_suspended());
+    }
+
+    #[test]
+    fn store_transitions_and_counts() {
+        let store = TaskStore::new();
+        let id = "t1".to_string();
+        store.insert(Task::new(id.clone(), spec()));
+        store.transition(&id, TaskState::Provisioning).unwrap();
+        store.transition(&id, TaskState::Running).unwrap();
+        store.transition(&id, TaskState::SuspendedLlm).unwrap();
+
+        let counts = store.counts();
+        assert_eq!(counts.total, 1);
+        assert_eq!(counts.active, 1);
+        assert_eq!(counts.suspended, 1);
+        assert_eq!(counts.queued, 0);
+
+        assert!(store.transition(&id, TaskState::Completed).is_err());
+        store.transition(&id, TaskState::Running).unwrap();
+        store.transition(&id, TaskState::Completed).unwrap();
+
+        let counts = store.counts();
+        assert_eq!(counts.completed, 1);
+        assert_eq!(counts.active, 0);
+        assert!(store.transition(&id, TaskState::Running).is_err());
+    }
+
+    #[test]
+    fn store_fail_records_error() {
+        let store = TaskStore::new();
+        let id = "t2".to_string();
+        store.insert(Task::new(id.clone(), spec()));
+        store.fail(&id, "boom").unwrap();
+        let task = store.get(&id).unwrap();
+        assert_eq!(task.state, TaskState::Failed);
+        assert_eq!(task.error.as_deref(), Some("boom"));
+        assert_eq!(store.counts().failed, 1);
+        assert!(store.get("missing").is_none());
+    }
+
+    #[tokio::test]
+    async fn wait_for_state_returns_on_match_and_conflict_on_terminal() {
+        let store = TaskStore::new();
+        let id = "t3".to_string();
+        store.insert(Task::new(id.clone(), spec()));
+        let err = store
+            .wait_for_state(&id, TaskState::Running, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HocketError::Timeout(_)));
+
+        store.transition(&id, TaskState::Provisioning).unwrap();
+        store.transition(&id, TaskState::Running).unwrap();
+        let task = store
+            .wait_for_state(&id, TaskState::Running, Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(task.state, TaskState::Running);
+
+        store.fail(&id, "nope").unwrap();
+        let err = store
+            .wait_for_state(&id, TaskState::Completed, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HocketError::Conflict { .. }));
+    }
+}

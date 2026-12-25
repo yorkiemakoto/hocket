@@ -1,0 +1,18 @@
+[package]
+name = "hocket-cli"
+description = "Command line client for the Hocket daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hocket"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5.61", features = ["derive"] }
+hocket-core.workspace = true
+reqwest = { version = "0.13.3", default-features = false, features = ["json"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.53.4", features = ["rt-multi-thread", "macros"] }

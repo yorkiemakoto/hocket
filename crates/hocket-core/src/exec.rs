@@ -1,0 +1,373 @@
+use std::io::Write;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+use crate::error::{HocketError, Result};
+use crate::isolation::IsolationBackend;
+
+/// Outcome of one command execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandResult {
+    /// The command string that was executed.
+    pub command: String,
+    /// Exit code, or None when the process was killed by a signal.
+    pub exit_code: Option<i32>,
+    /// Whether the command exceeded its timeout and was killed.
+    pub timed_out: bool,
+    /// Wall clock duration in milliseconds.
+    pub duration_ms: u64,
+    /// Captured standard output, capped by the executor.
+    pub stdout: String,
+    /// Captured standard error, capped by the executor.
+    pub stderr: String,
+    /// Whether stdout or stderr was truncated at the cap.
+    pub output_truncated: bool,
+}
+
+/// Runs one command inside a worktree and persists its output.
+#[async_trait]
+pub trait CommandExecutor: Send + Sync {
+    /// Execute the command with the worktree as working directory, appending
+    /// stdout and stderr to output_dir/stdout.log and output_dir/stderr.log.
+    async fn run(
+        &self,
+        worktree: &Path,
+        command: &str,
+        output_dir: &Path,
+        timeout: Duration,
+    ) -> Result<CommandResult>;
+}
+
+/// Seam for shell parsing and command allow-listing. The MVP default allows
+/// everything; a brush-parser based policy can be plugged in later.
+pub trait CommandPolicy: Send + Sync {
+    /// Reject a command before it is executed.
+    fn check(&self, command: &str) -> Result<()>;
+}
+
+/// Default policy: allow every command.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AllowAllPolicy;
+
+impl CommandPolicy for AllowAllPolicy {
+    fn check(&self, _command: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Default executor: tokio process, own process group, group kill on timeout.
+pub struct TokioCommandExecutor {
+    isolation: Arc<dyn IsolationBackend>,
+    max_output_bytes: usize,
+}
+
+impl TokioCommandExecutor {
+    /// Captured stdout and stderr are capped at this many bytes each.
+    pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+
+    /// Build an executor that reports process membership to the given backend.
+    pub fn new(isolation: Arc<dyn IsolationBackend>) -> Self {
+        Self {
+            isolation,
+            max_output_bytes: Self::DEFAULT_MAX_OUTPUT_BYTES,
+        }
+    }
+
+    /// Override the per stream capture cap.
+    pub fn with_max_output_bytes(mut self, bytes: usize) -> Self {
+        self.max_output_bytes = bytes;
+        self
+    }
+}
+
+#[async_trait]
+impl CommandExecutor for TokioCommandExecutor {
+    async fn run(
+        &self,
+        worktree: &Path,
+        command: &str,
+        output_dir: &Path,
+        timeout: Duration,
+    ) -> Result<CommandResult> {
+        let scope = scope_id(output_dir);
+        self.isolation.prepare(&scope)?;
+        tokio::fs::create_dir_all(output_dir).await?;
+
+        let started = Instant::now();
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(command)
+            .current_dir(worktree)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        // Own process group, so a timeout can kill the whole tree.
+        cmd.process_group(0);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| HocketError::Command(format!("failed to spawn sh: {err}")))?;
+        let pid = child.id();
+        if let Some(pid) = pid {
+            if let Err(err) = self.isolation.attach(&scope, pid) {
+                let _ = child.start_kill();
+                return Err(err);
+            }
+        }
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| HocketError::Command("child stdout was not piped".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| HocketError::Command("child stderr was not piped".into()))?;
+        let cap = self.max_output_bytes;
+        let out_task = tokio::spawn(read_capped(stdout, cap));
+        let err_task = tokio::spawn(read_capped(stderr, cap));
+
+        let mut timed_out = false;
+        let status = match tokio::time::timeout(timeout, child.wait()).await {
+            Ok(Ok(status)) => Some(status),
+            Ok(Err(err)) => {
+                self.kill_all(&scope, pid, &mut child).await;
+                return Err(HocketError::Command(format!("failed to wait: {err}")));
+            }
+            Err(_) => {
+                timed_out = true;
+                self.kill_all(&scope, pid, &mut child).await;
+                let _ = child.wait().await;
+                None
+            }
+        };
+
+        let (out_buf, out_truncated) = out_task
+            .await
+            .map_err(|err| HocketError::Command(format!("stdout reader panicked: {err}")))?
+            .map_err(|err| HocketError::Command(format!("stdout read failed: {err}")))?;
+        let (err_buf, err_truncated) = err_task
+            .await
+            .map_err(|err| HocketError::Command(format!("stderr reader panicked: {err}")))?
+            .map_err(|err| HocketError::Command(format!("stderr read failed: {err}")))?;
+
+        let result = CommandResult {
+            command: command.to_string(),
+            exit_code: status.and_then(|status| status.code()),
+            timed_out,
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            stdout: String::from_utf8_lossy(&out_buf).into_owned(),
+            stderr: String::from_utf8_lossy(&err_buf).into_owned(),
+            output_truncated: out_truncated || err_truncated,
+        };
+        append_command_output(output_dir, &result)?;
+        Ok(result)
+    }
+}
+
+impl TokioCommandExecutor {
+    async fn kill_all(&self, scope: &str, pid: Option<u32>, child: &mut tokio::process::Child) {
+        if let Some(pid) = pid {
+            kill_process_group(pid);
+        }
+        let _ = self.isolation.kill(scope);
+        let _ = child.start_kill();
+    }
+}
+
+/// Append one command section to output_dir/stdout.log and stderr.log.
+///
+/// The executor calls this for the process it started; singleflight joiners
+/// call it to persist the shared result into their own output directory.
+pub fn append_command_output(output_dir: &Path, result: &CommandResult) -> Result<()> {
+    std::fs::create_dir_all(output_dir)?;
+    let header = format!(
+        "=== command: {} | exit: {} | timed_out: {} | duration_ms: {} ===\n",
+        result.command,
+        result
+            .exit_code
+            .map_or_else(|| "signal".to_string(), |code| code.to_string()),
+        result.timed_out,
+        result.duration_ms
+    );
+    append_section(&output_dir.join("stdout.log"), &header, &result.stdout)?;
+    append_section(&output_dir.join("stderr.log"), &header, &result.stderr)?;
+    Ok(())
+}
+
+/// Isolation scope id for an output directory: its final component, which the
+/// scheduler sets to the task id.
+pub fn scope_id(output_dir: &Path) -> String {
+    output_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn append_section(path: &Path, header: &str, body: &str) -> Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    file.write_all(header.as_bytes())?;
+    file.write_all(body.as_bytes())?;
+    if !body.is_empty() && !body.ends_with('\n') {
+        file.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
+async fn read_capped<R: AsyncRead + Unpin>(
+    mut reader: R,
+    cap: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        let read = reader.read(&mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        if buf.len() < cap {
+            let room = cap - buf.len();
+            let take = room.min(read);
+            buf.extend_from_slice(&chunk[..take]);
+            if take < read {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
+    Ok((buf, truncated))
+}
+
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    use nix::sys::signal::{killpg, Signal};
+    use nix::unistd::Pid;
+    if let Ok(pid) = i32::try_from(pid) {
+        let _ = killpg(Pid::from_raw(pid), Signal::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_pid: u32) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::isolation::NoopBackend;
+
+    fn executor() -> TokioCommandExecutor {
+        TokioCommandExecutor::new(Arc::new(NoopBackend))
+    }
+
+    #[tokio::test]
+    async fn runs_command_and_persists_output() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let worktree = dir.path().join("wt");
+        let output = dir.path().join("out").join("task-1");
+        std::fs::create_dir_all(&worktree).expect("worktree dir");
+
+        let result = executor()
+            .run(
+                &worktree,
+                "echo hello-hocket; echo oops >&2; pwd",
+                &output,
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("command runs");
+
+        assert_eq!(result.exit_code, Some(0));
+        assert!(!result.timed_out);
+        assert!(result.stdout.contains("hello-hocket"));
+        assert!(result.stderr.contains("oops"));
+        assert!(result.stdout.contains("wt"));
+
+        let stdout_log = std::fs::read_to_string(output.join("stdout.log")).expect("stdout.log");
+        let stderr_log = std::fs::read_to_string(output.join("stderr.log")).expect("stderr.log");
+        assert!(stdout_log.contains("hello-hocket"));
+        assert!(stdout_log.contains("=== command:"));
+        assert!(stderr_log.contains("oops"));
+    }
+
+    #[tokio::test]
+    async fn non_zero_exit_is_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let worktree = dir.path().join("wt");
+        std::fs::create_dir_all(&worktree).expect("worktree dir");
+        let result = executor()
+            .run(
+                &worktree,
+                "exit 3",
+                &dir.path().join("out"),
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("command runs");
+        assert_eq!(result.exit_code, Some(3));
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_the_process_group() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let worktree = dir.path().join("wt");
+        std::fs::create_dir_all(&worktree).expect("worktree dir");
+        let marker = dir.path().join("marker");
+
+        let result = executor()
+            .run(
+                &worktree,
+                &format!("sleep 5 & sleep 5; touch {}", marker.display()),
+                &dir.path().join("out"),
+                Duration::from_millis(200),
+            )
+            .await
+            .expect("command runs");
+
+        assert!(result.timed_out);
+        assert_eq!(result.exit_code, None);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!marker.exists(), "the command must not have finished");
+    }
+
+    #[tokio::test]
+    async fn output_is_capped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let worktree = dir.path().join("wt");
+        std::fs::create_dir_all(&worktree).expect("worktree dir");
+        let executor = TokioCommandExecutor::new(Arc::new(NoopBackend)).with_max_output_bytes(16);
+        let result = executor
+            .run(
+                &worktree,
+                "printf '0123456789abcdefghijklmnopqrstuvwxyz'",
+                &dir.path().join("out"),
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("command runs");
+        assert_eq!(result.stdout.len(), 16);
+        assert!(result.output_truncated);
+    }
+
+    #[test]
+    fn scope_id_uses_final_component() {
+        assert_eq!(scope_id(Path::new("/tmp/outputs/task-9")), "task-9");
+        assert_eq!(scope_id(Path::new("/")), "unknown");
+    }
+
+    #[test]
+    fn policy_allows_everything_by_default() {
+        assert!(AllowAllPolicy.check("rm -rf /").is_ok());
+    }
+}
