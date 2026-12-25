@@ -142,3 +142,64 @@ pub fn now_ms() -> u64 {
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_spec_has_safe_defaults_and_validates() {
+        let spec = TaskSpec::new("/repo", " HEAD ");
+        assert_eq!(spec.repo, PathBuf::from("/repo"));
+        assert!(spec.commands.is_empty());
+        assert!(spec.llm_provider.is_empty());
+        assert_eq!(spec.llm_wait_ms, 0);
+        assert!(!spec.keep_worktree);
+        assert!(spec.validate().is_ok());
+    }
+
+    #[test]
+    fn validation_rejects_empty_repo() {
+        let mut spec = TaskSpec::new("/repo", "HEAD");
+        spec.repo = PathBuf::new();
+        assert!(matches!(
+            spec.validate(),
+            Err(HocketError::InvalidSpec(message)) if message == "repo must not be empty"
+        ));
+    }
+
+    #[test]
+    fn validation_rejects_blank_or_option_like_base_refs() {
+        let mut spec = TaskSpec::new("/repo", "  ");
+        assert!(matches!(spec.validate(), Err(HocketError::InvalidSpec(_))));
+        spec.base_ref = "--bad".into();
+        assert!(matches!(spec.validate(), Err(HocketError::InvalidSpec(_))));
+    }
+
+    #[test]
+    fn validation_requires_provider_for_a_waiting_llm_step() {
+        let mut spec = TaskSpec::new("/repo", "HEAD");
+        spec.llm_wait_ms = 1;
+        assert!(matches!(
+            spec.validate(),
+            Err(HocketError::UnknownProvider(provider)) if provider == "<empty>"
+        ));
+        spec.llm_provider = " mock ".into();
+        assert!(spec.validate().is_ok());
+    }
+
+    #[test]
+    fn task_new_initializes_the_admitted_record() {
+        let before = now_ms();
+        let task = Task::new("task-1".into(), TaskSpec::new("/repo", "HEAD"));
+        let after = now_ms();
+        assert_eq!(task.id, "task-1");
+        assert_eq!(task.state, TaskState::Admitted);
+        assert!(task.worktree_path.is_none());
+        assert!(task.output_dir.is_none());
+        assert_eq!(task.leases, LeaseSummary::default());
+        assert!(task.error.is_none());
+        assert!((before..=after).contains(&task.created_at));
+        assert_eq!(task.created_at, task.updated_at);
+    }
+}

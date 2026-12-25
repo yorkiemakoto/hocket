@@ -155,3 +155,172 @@ impl IntoResponse for ApiError {
         response
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use axum::routing::post;
+    use axum::{extract::rejection::JsonRejection, extract::Json, Router};
+    use hocket_core::TaskState;
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    #[derive(Deserialize)]
+    struct NumericQuery {
+        limit: usize,
+    }
+
+    async fn json_endpoint(
+        payload: Result<Json<Value>, JsonRejection>,
+    ) -> Result<Json<Value>, ApiError> {
+        payload.map_err(ApiError::from)
+    }
+
+    async fn query_endpoint(
+        query: Result<axum::extract::Query<NumericQuery>, QueryRejection>,
+    ) -> Result<Json<Value>, ApiError> {
+        query
+            .map(|axum::extract::Query(value)| Json(serde_json::json!(value.limit)))
+            .map_err(ApiError::from)
+    }
+
+    #[test]
+    fn constructors_and_instance_preserve_problem_contract() {
+        let problem = ApiError::bad_request("bad", "detail").with_instance("/v1/test");
+        assert_eq!(problem.status, StatusCode::BAD_REQUEST);
+        assert_eq!(problem.problem.type_uri, "https://hocket.dev/problems/bad");
+        assert_eq!(problem.problem.instance.as_deref(), Some("/v1/test"));
+        assert_eq!(problem.problem.code.as_deref(), Some("bad"));
+        assert_eq!(ApiError::conflict("c", "d").problem.title, "Conflict");
+        assert_eq!(ApiError::not_found("n", "d").problem.title, "Not Found");
+        assert_eq!(
+            ApiError::not_implemented("u", "d").problem.title,
+            "Not Implemented"
+        );
+    }
+
+    #[test]
+    fn every_core_error_family_has_a_stable_http_mapping() {
+        let errors = [
+            (HocketError::UnknownTask("x".into()), StatusCode::NOT_FOUND),
+            (
+                HocketError::NotCancellable {
+                    task: "x".into(),
+                    state: TaskState::Completed,
+                },
+                StatusCode::CONFLICT,
+            ),
+            (
+                HocketError::Conflict {
+                    task: "x".into(),
+                    state: TaskState::Running,
+                    expected: TaskState::Completed,
+                },
+                StatusCode::CONFLICT,
+            ),
+            (
+                HocketError::UnknownProvider("x".into()),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                HocketError::InvalidSpec("x".into()),
+                StatusCode::BAD_REQUEST,
+            ),
+            (HocketError::Policy("x".into()), StatusCode::BAD_REQUEST),
+            (
+                HocketError::Unsupported("x".into()),
+                StatusCode::NOT_IMPLEMENTED,
+            ),
+            (
+                HocketError::Worktree("x".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                HocketError::InvalidTransition {
+                    from: TaskState::Completed,
+                    to: TaskState::Running,
+                },
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                HocketError::Io(std::io::Error::other("x")),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                HocketError::Command("x".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (HocketError::Timeout(1), StatusCode::INTERNAL_SERVER_ERROR),
+            (
+                HocketError::LlmTimeout(1),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                HocketError::Llm("x".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                HocketError::Shared(std::sync::Arc::new(HocketError::Command("x".into()))),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ];
+        for (error, status) in errors {
+            let mapped = ApiError::from(error);
+            assert_eq!(mapped.status, status);
+            assert_eq!(mapped.problem.status, status.as_u16());
+            assert!(mapped.problem.code.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn json_and_query_rejections_become_problem_json() {
+        let json_app = Router::new().route("/", post(json_endpoint));
+        let response = json_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{broken"))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/problem+json"
+        );
+
+        let response = json_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .body(Body::from("{}"))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        let query_app = Router::new().route("/", axum::routing::get(query_endpoint));
+        let response = query_app
+            .oneshot(
+                Request::builder()
+                    .uri("/?limit=bad")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/problem+json"
+        );
+    }
+}

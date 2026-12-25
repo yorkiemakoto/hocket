@@ -93,10 +93,29 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    let base = cli.server.trim_end_matches('/').to_string();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()?;
+    run_with(cli, client).await
+}
+
+async fn run_with(cli: Cli, client: reqwest::Client) -> Result<(), Box<dyn std::error::Error>> {
+    run_with_timing(
+        cli,
+        client,
+        Duration::from_secs(300),
+        Duration::from_millis(100),
+    )
+    .await
+}
+
+async fn run_with_timing(
+    cli: Cli,
+    client: reqwest::Client,
+    wait_timeout: Duration,
+    poll_interval: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let base = cli.server.trim_end_matches('/').to_string();
 
     match cli.command {
         Commands::Submit(args) => {
@@ -121,12 +140,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .and_then(Value::as_str)
                     .ok_or("daemon response did not contain a task id")?
                     .to_string();
-                let deadline = Instant::now() + Duration::from_secs(300);
+                let deadline = Instant::now() + wait_timeout;
                 loop {
                     if Instant::now() >= deadline {
                         return Err("timed out waiting for task".into());
                     }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    tokio::time::sleep(poll_interval).await;
                     let response = client.get(format!("{base}/v1/tasks/{id}")).send().await?;
                     let status = response.status();
                     let text = response.text().await?;
@@ -217,5 +236,374 @@ fn print_json(value: &Value) {
     match serde_json::to_string_pretty(value) {
         Ok(text) => println!("{text}"),
         Err(err) => eprintln!("hocket: failed to render response: {err}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
+
+    struct TestServer {
+        base: String,
+        task: tokio::task::JoinHandle<Vec<String>>,
+    }
+
+    async fn server(responses: &[(u16, &str)]) -> TestServer {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let address = listener.local_addr().expect("local address");
+        let responses = responses
+            .iter()
+            .map(|(status, body)| (*status, (*body).to_string()))
+            .collect::<Vec<_>>();
+        let task = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status, body) in responses {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                loop {
+                    let read = socket.read(&mut buffer).await.expect("read request");
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                requests.push(String::from_utf8_lossy(&request).into_owned());
+                let reason = if status < 400 { "OK" } else { "Error" };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write response");
+            }
+            requests
+        });
+        TestServer {
+            base: format!("http://{address}"),
+            task,
+        }
+    }
+
+    fn client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("client")
+    }
+
+    fn cli(server: &str, command: Commands) -> Cli {
+        Cli {
+            server: server.to_string(),
+            command,
+        }
+    }
+
+    fn temp_repo() -> PathBuf {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("hocket-cli-test-{id}"));
+        std::fs::create_dir_all(&path).expect("temp repo");
+        path
+    }
+
+    #[test]
+    fn clap_parses_every_command_shape() {
+        let cases = [
+            vec![
+                "hocket",
+                "submit",
+                "--repo",
+                "/repo",
+                "--command",
+                "echo hi",
+            ],
+            vec!["hocket", "status", "task-1"],
+            vec![
+                "hocket", "list", "--state", "running", "--limit", "2", "--cursor", "1",
+            ],
+            vec!["hocket", "cancel", "task-1"],
+            vec!["hocket", "metrics"],
+            vec!["hocket", "resume", "task-1"],
+        ];
+        for args in cases {
+            Cli::try_parse_from(args).expect("valid command line");
+        }
+    }
+
+    #[test]
+    fn body_and_daemon_error_helpers_cover_json_and_text() {
+        assert_eq!(parse_body(r#"{"ok":true}"#)["ok"], true);
+        assert_eq!(parse_body("plain text"), Value::String("plain text".into()));
+        assert!(daemon_error(
+            StatusCode::BAD_REQUEST,
+            &serde_json::json!({"detail": "bad"})
+        )
+        .to_string()
+        .contains("bad"));
+        assert!(daemon_error(
+            StatusCode::BAD_REQUEST,
+            &serde_json::json!({"error": "bad"})
+        )
+        .to_string()
+        .contains("bad"));
+        assert!(
+            daemon_error(StatusCode::BAD_REQUEST, &Value::String("bad".into()))
+                .to_string()
+                .contains("bad")
+        );
+        assert!(
+            daemon_error(StatusCode::BAD_REQUEST, &serde_json::json!({}))
+                .to_string()
+                .contains("400 Bad Request")
+        );
+        print_json(&serde_json::json!({"ok": true}));
+    }
+
+    #[tokio::test]
+    async fn all_commands_send_the_expected_request() {
+        let cases = vec![
+            (Commands::Status { id: "a".into() }, "/v1/tasks/a"),
+            (
+                Commands::List {
+                    state: Some("running".into()),
+                    limit: 2,
+                    cursor: Some("3".into()),
+                },
+                "/v1/tasks?limit=2&state=running&cursor=3",
+            ),
+            (Commands::Cancel { id: "a".into() }, "/v1/tasks/a/cancel"),
+            (Commands::Metrics, "/metrics"),
+            (Commands::Resume { id: "a".into() }, "/v1/tasks/a/resume"),
+        ];
+        for (command, path) in cases {
+            let test_server = server(&[(200, "{}")]).await;
+            let expected = format!("{path} HTTP/1.1");
+            run_with(cli(&test_server.base, command), client())
+                .await
+                .expect("command succeeds");
+            let requests = test_server.task.await.expect("server task");
+            assert!(requests[0].contains(&expected), "request: {}", requests[0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_supports_idempotency_and_waits_for_success_or_failure() {
+        let repo = temp_repo();
+        let test_server = server(&[
+            (202, r#"{"id":"task-1","state":"admitted"}"#),
+            (200, r#"{"status":{"state":"completed"}}"#),
+        ])
+        .await;
+        run_with_timing(
+            cli(
+                &test_server.base,
+                Commands::Submit(SubmitArgs {
+                    repo: repo.clone(),
+                    base: "main".into(),
+                    commands: vec!["echo hi".into()],
+                    llm_provider: "mock".into(),
+                    llm_wait_ms: 0,
+                    keep_worktree: true,
+                    idempotency_key: Some("key-1".into()),
+                    wait: true,
+                }),
+            ),
+            client(),
+            Duration::from_secs(2),
+            Duration::ZERO,
+        )
+        .await
+        .expect("submit completes");
+        let requests = test_server.task.await.expect("server task");
+        assert!(requests[0].contains("POST /v1/tasks HTTP/1.1"));
+        assert!(requests[0]
+            .to_ascii_lowercase()
+            .contains("idempotency-key: key-1"));
+        assert!(requests[1].starts_with("GET /v1/tasks/task-1 HTTP/1.1"));
+        let _ = std::fs::remove_dir_all(repo);
+
+        let repo = temp_repo();
+        let failed_server = server(&[
+            (202, r#"{"id":"task-2","state":"admitted"}"#),
+            (200, r#"{"status":{"state":"failed"}}"#),
+        ])
+        .await;
+        let error = run_with(
+            cli(
+                &failed_server.base,
+                Commands::Submit(SubmitArgs {
+                    repo: repo.clone(),
+                    base: "HEAD".into(),
+                    commands: Vec::new(),
+                    llm_provider: "mock".into(),
+                    llm_wait_ms: 0,
+                    keep_worktree: false,
+                    idempotency_key: None,
+                    wait: true,
+                }),
+            ),
+            client(),
+        )
+        .await
+        .expect_err("failed task must be reported");
+        assert!(error.to_string().contains("task ended in failed"));
+        failed_server.task.await.expect("server task");
+        let _ = std::fs::remove_dir_all(repo);
+    }
+
+    #[tokio::test]
+    async fn submit_reports_bad_responses_and_wait_timeout() {
+        let missing_id_repo = temp_repo();
+        let missing_id_server = server(&[(202, "{}")]).await;
+        let error = run_with(
+            cli(
+                &missing_id_server.base,
+                Commands::Submit(SubmitArgs {
+                    repo: missing_id_repo.clone(),
+                    base: "HEAD".into(),
+                    commands: Vec::new(),
+                    llm_provider: "mock".into(),
+                    llm_wait_ms: 0,
+                    keep_worktree: false,
+                    idempotency_key: None,
+                    wait: true,
+                }),
+            ),
+            client(),
+        )
+        .await
+        .expect_err("missing id");
+        assert!(error.to_string().contains("task id"));
+        missing_id_server.task.await.expect("server task");
+        let _ = std::fs::remove_dir_all(missing_id_repo);
+
+        let bad_repo = temp_repo();
+        let bad_server = server(&[(400, r#"{"detail":"rejected"}"#)]).await;
+        let error = run_with(
+            cli(
+                &bad_server.base,
+                Commands::Submit(SubmitArgs {
+                    repo: bad_repo.clone(),
+                    base: "HEAD".into(),
+                    commands: Vec::new(),
+                    llm_provider: "mock".into(),
+                    llm_wait_ms: 0,
+                    keep_worktree: false,
+                    idempotency_key: None,
+                    wait: false,
+                }),
+            ),
+            client(),
+        )
+        .await
+        .expect_err("daemon failure");
+        assert!(error.to_string().contains("rejected"));
+        bad_server.task.await.expect("server task");
+        let _ = std::fs::remove_dir_all(bad_repo);
+
+        let timeout_repo = temp_repo();
+        let timeout_server = server(&[(202, r#"{"id":"task-3"}"#)]).await;
+        let error = run_with_timing(
+            cli(
+                &timeout_server.base,
+                Commands::Submit(SubmitArgs {
+                    repo: timeout_repo.clone(),
+                    base: "HEAD".into(),
+                    commands: Vec::new(),
+                    llm_provider: "mock".into(),
+                    llm_wait_ms: 0,
+                    keep_worktree: false,
+                    idempotency_key: None,
+                    wait: true,
+                }),
+            ),
+            client(),
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .await
+        .expect_err("wait timeout");
+        assert!(error.to_string().contains("timed out"));
+        timeout_server.task.await.expect("server task");
+        let _ = std::fs::remove_dir_all(timeout_repo);
+    }
+
+    #[tokio::test]
+    async fn submit_wait_reports_polling_errors_from_the_daemon() {
+        let repo = temp_repo();
+        let test_server = server(&[
+            (202, r#"{"id":"task-poll-error"}"#),
+            (404, r#"{"detail":"task vanished"}"#),
+        ])
+        .await;
+        let error = run_with_timing(
+            cli(
+                &test_server.base,
+                Commands::Submit(SubmitArgs {
+                    repo: repo.clone(),
+                    base: "HEAD".into(),
+                    commands: Vec::new(),
+                    llm_provider: "mock".into(),
+                    llm_wait_ms: 0,
+                    keep_worktree: false,
+                    idempotency_key: None,
+                    wait: true,
+                }),
+            ),
+            client(),
+            Duration::from_secs(2),
+            Duration::ZERO,
+        )
+        .await
+        .expect_err("polling error must be reported");
+        assert!(error.to_string().contains("task vanished"));
+        test_server.task.await.expect("server task");
+        let _ = std::fs::remove_dir_all(repo);
+    }
+
+    #[test]
+    fn invalid_repo_is_rejected_before_network_io() {
+        let result = tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(run_with(
+                cli(
+                    "http://127.0.0.1:1",
+                    Commands::Submit(SubmitArgs {
+                        repo: PathBuf::from("/path/that/does/not/exist"),
+                        base: "HEAD".into(),
+                        commands: Vec::new(),
+                        llm_provider: "mock".into(),
+                        llm_wait_ms: 0,
+                        keep_worktree: false,
+                        idempotency_key: None,
+                        wait: false,
+                    }),
+                ),
+                client(),
+            ));
+        assert!(result
+            .expect_err("missing repo")
+            .to_string()
+            .contains("cannot resolve"));
+    }
+
+    #[test]
+    fn os_string_import_is_used_by_the_parser_contract() {
+        let values: Vec<OsString> = vec!["hocket".into(), "metrics".into()];
+        let parsed = Cli::try_parse_from(values).expect("parse os strings");
+        assert!(matches!(parsed.command, Commands::Metrics));
+        let _ = io::Result::<()>::Ok(());
     }
 }

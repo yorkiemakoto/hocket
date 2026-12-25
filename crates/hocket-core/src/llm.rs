@@ -272,8 +272,17 @@ mod tests {
             manager.acquire("nope").await,
             Err(HocketError::UnknownProvider(_))
         ));
+        assert!(matches!(
+            manager.try_acquire("nope"),
+            Err(HocketError::UnknownProvider(_))
+        ));
+        assert_eq!(manager.max_streams("nope"), None);
         assert!(!manager.is_configured("nope"));
         assert_eq!(manager.used("nope"), 0);
+        assert_eq!(manager.waiters("nope"), 0);
+        assert_eq!(manager.snapshot(), BTreeMap::new());
+        assert_eq!(manager.totals(), (0, 0));
+        assert_eq!(manager.total_waiters(), 0);
     }
 
     #[tokio::test]
@@ -283,9 +292,11 @@ mod tests {
             Metrics::new(),
         );
         assert!(!manager.is_configured("mock"));
+        assert_eq!(manager.max_streams("mock"), Some(0));
         assert!(manager
             .try_acquire("mock")
             .expect("known provider")
             .is_none());
+        assert_eq!(manager.snapshot()["mock"].max, 0);
     }
 }

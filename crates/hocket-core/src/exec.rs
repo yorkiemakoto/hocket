@@ -339,6 +339,7 @@ fn kill_process_group(_pid: u32) {}
 mod tests {
     use super::*;
     use crate::isolation::NoopBackend;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn executor() -> TokioCommandExecutor {
         TokioCommandExecutor::new(Arc::new(NoopBackend))
@@ -555,6 +556,38 @@ mod tests {
         assert!(result.output_truncated);
     }
 
+    #[tokio::test]
+    async fn read_capped_marks_later_chunks_after_the_cap() {
+        let bytes = vec![b'x'; 16 * 1024];
+        let mut reader: &[u8] = &bytes;
+        let (captured, truncated) = read_capped(&mut reader, 16).await.expect("read");
+        assert_eq!(captured.len(), 16);
+        assert!(truncated);
+    }
+
+    #[test]
+    fn append_output_formats_signal_and_newline_boundaries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        append_command_output(
+            dir.path(),
+            &CommandResult {
+                command: "sleep".into(),
+                exit_code: None,
+                timed_out: true,
+                duration_ms: 4,
+                stdout: "without newline".into(),
+                stderr: String::new(),
+                output_truncated: false,
+            },
+        )
+        .expect("append output");
+        let stdout = std::fs::read_to_string(dir.path().join("stdout.log")).expect("stdout");
+        assert!(stdout.contains("exit: signal"));
+        assert!(stdout.ends_with("without newline\n"));
+        let stderr = std::fs::read_to_string(dir.path().join("stderr.log")).expect("stderr");
+        assert!(stderr.contains("timed_out: true"));
+    }
+
     #[test]
     fn scope_id_uses_final_component() {
         assert_eq!(scope_id(Path::new("/tmp/outputs/task-9")), "task-9");
@@ -564,5 +597,111 @@ mod tests {
     #[test]
     fn policy_allows_everything_by_default() {
         assert!(AllowAllPolicy.check("rm -rf /").is_ok());
+    }
+
+    struct TestIsolation {
+        fail_prepare: AtomicBool,
+        fail_attach: AtomicBool,
+        kills: AtomicUsize,
+    }
+
+    impl TestIsolation {
+        fn new() -> Self {
+            Self {
+                fail_prepare: AtomicBool::new(false),
+                fail_attach: AtomicBool::new(false),
+                kills: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl IsolationBackend for TestIsolation {
+        fn prepare(&self, _scope: &str) -> Result<()> {
+            if self.fail_prepare.load(Ordering::SeqCst) {
+                Err(HocketError::Unsupported("prepare failed".into()))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn attach(&self, _scope: &str, _pid: u32) -> Result<()> {
+            if self.fail_attach.load(Ordering::SeqCst) {
+                Err(HocketError::Unsupported("attach failed".into()))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn kill(&self, _scope: &str) -> Result<()> {
+            self.kills.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn isolation_failures_are_returned_and_timeout_notifies_the_backend() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let isolation = Arc::new(TestIsolation::new());
+        let executor = TokioCommandExecutor::new(isolation.clone());
+        isolation.fail_prepare.store(true, Ordering::SeqCst);
+        let error = executor
+            .run(
+                dir.path(),
+                "true",
+                &dir.path().join("prepare-output"),
+                Duration::from_secs(1),
+            )
+            .await
+            .expect_err("prepare failure");
+        assert!(matches!(error, HocketError::Unsupported(_)));
+
+        isolation.fail_prepare.store(false, Ordering::SeqCst);
+        isolation.fail_attach.store(true, Ordering::SeqCst);
+        let error = executor
+            .run(
+                dir.path(),
+                "sleep 5",
+                &dir.path().join("attach-output"),
+                Duration::from_secs(1),
+            )
+            .await
+            .expect_err("attach failure");
+        assert!(matches!(error, HocketError::Unsupported(_)));
+
+        isolation.fail_attach.store(false, Ordering::SeqCst);
+        let result = executor
+            .run(
+                dir.path(),
+                "sleep 5",
+                &dir.path().join("timeout-output"),
+                Duration::from_millis(20),
+            )
+            .await
+            .expect("timeout is an execution result");
+        assert!(result.timed_out);
+        assert_eq!(isolation.kills.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_missing_working_directory_reports_shell_spawn_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let error = executor()
+            .run(
+                &dir.path().join("does-not-exist"),
+                "hocket-no-such-program",
+                &dir.path().join("output"),
+                Duration::from_secs(1),
+            )
+            .await
+            .expect_err("both direct and shell spawns should fail");
+        assert!(error.to_string().contains("failed to spawn sh"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_process_group_ids_are_ignored() {
+        // A conversion failure exercises the defensive branch without sending
+        // a signal to the current process group.
+        kill_process_group(u32::MAX);
     }
 }

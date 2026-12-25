@@ -463,6 +463,47 @@ async fn method_not_allowed(uri: Uri) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use hocket_core::{
+        AllowAllPolicy, Backends, MockLlmClient, NoopBackend, PlainWorktreeBackend,
+        SchedulerConfig, TokioCommandExecutor,
+    };
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tower::ServiceExt;
+
+    fn scheduler(root: &std::path::Path) -> TaskScheduler {
+        let config = SchedulerConfig {
+            cpu_slots: 0,
+            io_slots: 0,
+            llm_streams: std::collections::HashMap::from([("mock".into(), 1)]),
+            worktrees_root: root.join("worktrees"),
+            outputs_root: root.join("outputs"),
+            command_timeout: Duration::from_secs(1),
+            llm_timeout: Duration::from_secs(1),
+        };
+        let backends = Backends {
+            worktree: Arc::new(PlainWorktreeBackend::new(&config.worktrees_root).expect("backend")),
+            executor: Arc::new(TokioCommandExecutor::new(Arc::new(NoopBackend))),
+            llm: Arc::new(MockLlmClient::new()),
+            policy: Arc::new(AllowAllPolicy),
+        };
+        TaskScheduler::start(config, backends)
+    }
+
+    fn spec() -> TaskSpec {
+        TaskSpec {
+            repo: PathBuf::from("/unused"),
+            base_ref: "HEAD".into(),
+            commands: Vec::new(),
+            llm_provider: "mock".into(),
+            llm_wait_ms: 0,
+            keep_worktree: false,
+        }
+    }
 
     #[test]
     fn error_status_mapping() {
@@ -510,5 +551,515 @@ mod tests {
         ] {
             assert!(paths.contains_key(path), "openapi.json is missing {path}");
         }
+    }
+
+    #[tokio::test]
+    async fn state_helpers_cover_idempotency_pagination_and_log_errors() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let state = AppState::new(scheduler(directory.path()));
+        let task = state.scheduler.submit(spec()).expect("submit");
+
+        assert!(state.submit_task(spec(), Some(" ")).is_err());
+        assert!(state.submit_task(spec(), Some(&"x".repeat(256))).is_err());
+        let (first, _) = state.submit_task(spec(), Some("same")).expect("idempotent");
+        let (replay, _) = state.submit_task(spec(), Some("same")).expect("replay");
+        assert_eq!(first, replay);
+        let mut different = spec();
+        different.commands.push("different".into());
+        let conflict = state
+            .submit_task(different, Some("same"))
+            .expect_err("conflict");
+        assert_eq!(conflict.status, StatusCode::CONFLICT);
+
+        let page = state.list_tasks_page(None, 1, 0);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.next_cursor.as_deref(), Some("1"));
+        assert!(state
+            .list_tasks_page(Some(TaskState::Completed), 50, 0)
+            .items
+            .is_empty());
+        assert!(state.list_tasks_page(None, 50, usize::MAX).items.is_empty());
+
+        assert_eq!(
+            state
+                .read_task_log("missing", "stdout")
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            state
+                .read_task_log(&task, "other")
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            state
+                .read_task_log(&task, "stdout")
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::NOT_FOUND
+        );
+        state.scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn router_covers_success_routes_and_fallback_responses() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let app = router(AppState::new(scheduler(directory.path())));
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/openapi.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/does-not-exist")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("route_not_found"));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/problem+json"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_routes_cover_submission_queries_cancellation_logs_and_rejections() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let state = AppState::new(scheduler(directory.path()));
+        let app = router(state.clone());
+        let body = serde_json::to_vec(&spec()).expect("spec json");
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/tasks")
+                    .header("content-type", "application/json")
+                    .header("idempotency-key", "http-key")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let response_body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let created: CreateTaskResponse = serde_json::from_slice(&response_body).unwrap();
+        assert_eq!(created.state, TaskState::Admitted);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/tasks/{}", created.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/tasks?limit=1&cursor=0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let list: TaskListResponse =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(list.items.len(), 1);
+        assert!(list.next_cursor.is_none());
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/tasks/{}/cancel", created.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/tasks/{}/resume", created.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+
+        let output = directory.path().join("manual-output");
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("stdout.log"), "hello log\n").unwrap();
+        state
+            .scheduler
+            .store()
+            .update(&created.id, |task| task.output_dir = Some(output.clone()))
+            .unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/tasks/{}/logs/stdout", created.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+            "hello log\n"
+        );
+
+        std::fs::write(output.join("stderr.log"), "stderr log\n").unwrap();
+        std::fs::write(output.join("llm.txt"), "llm log\n").unwrap();
+        for (stream, expected) in [("stderr", "stderr log\n"), ("llm", "llm log\n")] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/v1/tasks/{}/logs/{stream}", created.id))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+                expected
+            );
+        }
+
+        let output_file = directory.path().join("output-file");
+        std::fs::write(&output_file, "this is a file").unwrap();
+        state
+            .scheduler
+            .store()
+            .update(&created.id, |task| task.output_dir = Some(output_file))
+            .unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/tasks/{}/logs/stderr", created.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/tasks")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{bad"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/tasks?limit=0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let invalid_key = HeaderValue::from_bytes(b"\xff").unwrap();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/tasks")
+                    .header("content-type", "application/json")
+                    .header("idempotency-key", invalid_key)
+                    .body(Body::from(serde_json::to_vec(&spec()).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        state.scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mcp_mount_and_suspended_tool_resume_are_exposed() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let state = AppState::new(scheduler(directory.path())).with_mcp(true);
+        let app = router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let task = Task::new("suspended-tool".into(), spec());
+        state.scheduler.store().insert(task);
+        state
+            .scheduler
+            .store()
+            .transition("suspended-tool", TaskState::Provisioning)
+            .unwrap();
+        state
+            .scheduler
+            .store()
+            .transition("suspended-tool", TaskState::Running)
+            .unwrap();
+        state
+            .scheduler
+            .store()
+            .transition("suspended-tool", TaskState::SuspendedTool)
+            .unwrap();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/tasks/suspended-tool/resume")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+        state.scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn task_events_skip_other_tasks_and_resynchronize_after_lag() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let state = AppState::new(scheduler(directory.path()));
+        let target = Task::new("event-target".into(), spec());
+        state.scheduler.store().insert(target);
+        state
+            .scheduler
+            .store()
+            .transition("event-target", TaskState::Provisioning)
+            .unwrap();
+        state
+            .scheduler
+            .store()
+            .transition("event-target", TaskState::Running)
+            .unwrap();
+
+        let response = task_events(State(state.clone()), Path("event-target".to_string()))
+            .await
+            .expect("event stream")
+            .into_response();
+        state
+            .scheduler
+            .store()
+            .insert(Task::new("other-event".into(), spec()));
+        state
+            .scheduler
+            .store()
+            .transition("event-target", TaskState::Completed)
+            .unwrap();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("completed"));
+
+        let target = Task::new("lagged-event".into(), spec());
+        state.scheduler.store().insert(target);
+        state
+            .scheduler
+            .store()
+            .transition("lagged-event", TaskState::Provisioning)
+            .unwrap();
+        state
+            .scheduler
+            .store()
+            .transition("lagged-event", TaskState::Running)
+            .unwrap();
+        let response = task_events(State(state.clone()), Path("lagged-event".to_string()))
+            .await
+            .expect("lagged event stream")
+            .into_response();
+        for _ in 0..1100 {
+            state
+                .scheduler
+                .store()
+                .update("lagged-event", |_| {})
+                .unwrap();
+        }
+        state
+            .scheduler
+            .store()
+            .transition("lagged-event", TaskState::Completed)
+            .unwrap();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("completed"));
+        state.scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn serve_listener_accepts_http_requests() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let state = AppState::new(scheduler(directory.path()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(serve_listener(listener, state.clone()));
+        let mut stream = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect");
+        stream
+            .write_all(b"GET /v1/healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("request");
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.expect("response");
+        assert!(String::from_utf8_lossy(&response).contains("200 OK"));
+        server.abort();
+        let _ = server.await;
+        state.scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn serve_reports_a_bind_error() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let state = AppState::new(scheduler(directory.path()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let error = serve(address, state.clone())
+            .await
+            .expect_err("address is already occupied");
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+        drop(listener);
+        state.scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn terminal_task_events_emit_one_event_and_finish() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let state = AppState::new(scheduler(directory.path()));
+        let task = Task::new("terminal-event".into(), spec());
+        state.scheduler.store().insert(task);
+        state
+            .scheduler
+            .store()
+            .transition("terminal-event", TaskState::Provisioning)
+            .unwrap();
+        state
+            .scheduler
+            .store()
+            .transition("terminal-event", TaskState::Running)
+            .unwrap();
+        state
+            .scheduler
+            .store()
+            .transition("terminal-event", TaskState::Completed)
+            .unwrap();
+
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/tasks/terminal-event/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("event: task"));
+        assert!(text.contains("completed"));
+        state.scheduler.shutdown().await;
     }
 }

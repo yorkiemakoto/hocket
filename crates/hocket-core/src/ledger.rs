@@ -467,6 +467,30 @@ mod tests {
         assert_eq!(ledger.snapshot().cpu_slots_total, 2);
     }
 
+    #[tokio::test]
+    async fn direct_cpu_io_acquisition_and_debug_format_are_available() {
+        let ledger = ledger(1, 1);
+        assert_eq!(ledger.cpu_slots_total(), 1);
+        assert_eq!(ledger.io_slots_total(), 1);
+        let cpu = ledger.acquire_cpu().await;
+        assert_eq!(cpu.kind(), LeaseKind::Cpu);
+        let io = ledger.acquire_io().await;
+        assert_eq!(io.kind(), LeaseKind::Io);
+        assert!(format!("{cpu:?}").contains("Cpu"));
+        assert!(format!("{:?}", ledger.inner.cpu).contains("FifoSemaphore"));
+        drop((cpu, io));
+    }
+
+    #[test]
+    fn zero_capacity_pools_reject_nonblocking_acquires() {
+        let ledger = ledger(0, 0);
+        assert!(ledger.try_acquire_cpu().is_none());
+        assert!(ledger.try_acquire_io().is_none());
+        assert!(ledger.try_acquire_compute().is_none());
+        assert_eq!(ledger.cpu_used(), 0);
+        assert_eq!(ledger.io_used(), 0);
+    }
+
     #[test]
     fn compute_pair_is_all_or_nothing() {
         let ledger = ledger(1, 1);
@@ -623,6 +647,29 @@ mod tests {
         drop(held);
         assert_eq!(sem.used(), 0);
         assert!(sem.try_acquire().is_some(), "slot must be reusable");
+    }
+
+    #[tokio::test]
+    async fn queued_waiter_receives_a_released_slot_and_notifier_fires() {
+        let released = Arc::new(Notify::new());
+        let sem = FifoSemaphore::with_notifier(1, Some(released.clone()));
+        let held = sem.acquire().await;
+        let waiter_sem = sem.clone();
+        let waiter = tokio::spawn(async move { waiter_sem.acquire().await });
+        while sem.waiters() == 0 {
+            tokio::task::yield_now().await;
+        }
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(1), released.notified())
+            .await
+            .expect("release notifier");
+        let slot = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter")
+            .expect("waiter task");
+        assert_eq!(sem.used(), 1);
+        drop(slot);
+        assert_eq!(sem.used(), 0);
     }
 
     #[tokio::test]

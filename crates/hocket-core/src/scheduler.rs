@@ -1025,6 +1025,24 @@ mod tests {
             scheduler.resume("missing"),
             Err(HocketError::UnknownTask(_))
         ));
+
+        let suspended = Task::new("suspended-tool".into(), spec(&[], 0));
+        scheduler.store().insert(suspended);
+        scheduler
+            .store()
+            .transition("suspended-tool", TaskState::Provisioning)
+            .expect("provisioning");
+        scheduler
+            .store()
+            .transition("suspended-tool", TaskState::Running)
+            .expect("running");
+        scheduler
+            .store()
+            .transition("suspended-tool", TaskState::SuspendedTool)
+            .expect("suspended tool");
+        scheduler
+            .resume("suspended-tool")
+            .expect("resume validation");
         scheduler.shutdown().await;
     }
 
@@ -1058,6 +1076,122 @@ mod tests {
         let _ = id;
     }
 
+    #[tokio::test]
+    async fn scheduler_defaults_and_accessors_are_consistent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = SchedulerConfig::new(dir.path().join("worktrees"), dir.path().join("outputs"));
+        assert_eq!(config.cpu_slots, 4);
+        assert_eq!(config.io_slots, 2);
+        assert_eq!(config.command_timeout, Duration::from_secs(120));
+        assert_eq!(config.llm_timeout, Duration::from_secs(300));
+
+        let backends = Backends {
+            worktree: Arc::new(PlainWorktreeBackend::new(&config.worktrees_root).expect("backend")),
+            executor: Arc::new(TokioCommandExecutor::new(Arc::new(NoopBackend))),
+            llm: Arc::new(MockLlmClient::new()),
+            policy: Arc::new(AllowAllPolicy),
+        };
+        let scheduler = TaskScheduler::new(config, backends);
+        assert!(scheduler.tasks().is_empty());
+        assert_eq!(scheduler.store().len(), 0);
+        assert_eq!(scheduler.metrics().commands_executed(), 0);
+        scheduler.spawn_admission();
+        scheduler.spawn_admission();
+        assert_eq!(scheduler.config().cpu_slots, 4);
+        scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn policy_and_worktree_errors_fail_tasks_cleanly() {
+        let (scheduler, _dir) = harness(1, 1);
+        let mut backends = Backends {
+            worktree: Arc::new(
+                PlainWorktreeBackend::new(scheduler.config().worktrees_root.clone())
+                    .expect("backend"),
+            ),
+            executor: Arc::new(TokioCommandExecutor::new(Arc::new(NoopBackend))),
+            llm: Arc::new(MockLlmClient::new()),
+            policy: Arc::new(RejectPolicy),
+        };
+        let policy_scheduler = TaskScheduler::start(scheduler.config().clone(), backends.clone());
+        let id = policy_scheduler
+            .submit(spec(&["forbidden"], 0))
+            .expect("submit");
+        let task = policy_scheduler
+            .wait_for_state(&id, TaskState::Failed, Duration::from_secs(5))
+            .await
+            .expect("policy failure");
+        assert!(task
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("rejected"));
+        policy_scheduler.shutdown().await;
+
+        backends.worktree = Arc::new(FailingWorktree);
+        backends.policy = Arc::new(AllowAllPolicy);
+        let worktree_scheduler = TaskScheduler::start(scheduler.config().clone(), backends);
+        let id = worktree_scheduler.submit(spec(&[], 0)).expect("submit");
+        let task = worktree_scheduler
+            .wait_for_state(&id, TaskState::Failed, Duration::from_secs(5))
+            .await
+            .expect("worktree failure");
+        assert!(task
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("worktree"));
+        worktree_scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn keep_worktree_skips_cleanup_and_cancel_logs_cleanup_failures() {
+        let (scheduler, _dir) = harness(1, 1);
+        let mut keep = spec(&[], 0);
+        keep.keep_worktree = true;
+        let id = scheduler.submit(keep).expect("submit");
+        let completed = scheduler
+            .wait_for_state(&id, TaskState::Completed, Duration::from_secs(5))
+            .await
+            .expect("completed");
+        assert!(completed.worktree_path.expect("worktree").exists());
+        scheduler.shutdown().await;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = SchedulerConfig {
+            cpu_slots: 1,
+            io_slots: 1,
+            llm_streams: HashMap::from([("mock".to_string(), 1usize)]),
+            worktrees_root: dir.path().join("worktrees"),
+            outputs_root: dir.path().join("outputs"),
+            command_timeout: Duration::from_secs(30),
+            llm_timeout: Duration::from_secs(30),
+        };
+        let started = Arc::new(tokio::sync::Notify::new());
+        let cancel_scheduler = TaskScheduler::start(
+            config.clone(),
+            Backends {
+                worktree: Arc::new(CreateThenRemoveFails::new(&config.worktrees_root)),
+                executor: Arc::new(BlockedExecutor {
+                    started: started.clone(),
+                }),
+                llm: Arc::new(MockLlmClient::new()),
+                policy: Arc::new(AllowAllPolicy),
+            },
+        );
+        let id = cancel_scheduler
+            .submit(spec(&["blocked"], 0))
+            .expect("submit");
+        cancel_scheduler
+            .wait_for_state(&id, TaskState::Running, Duration::from_secs(5))
+            .await
+            .expect("running");
+        started.notified().await;
+        let cancelled = cancel_scheduler.cancel(&id).await.expect("cancel");
+        assert_eq!(cancelled.state, TaskState::Cancelled);
+        cancel_scheduler.shutdown().await;
+    }
+
     /// A client whose call never returns, so only a timeout can end it.
     #[derive(Default)]
     struct HangingLlm {
@@ -1086,6 +1220,70 @@ mod tests {
     struct GatedExecutor {
         gate: Arc<tokio::sync::Semaphore>,
         runs: Arc<AtomicUsize>,
+    }
+
+    struct RejectPolicy;
+
+    impl CommandPolicy for RejectPolicy {
+        fn check(&self, _command: &str) -> Result<()> {
+            Err(HocketError::Policy("rejected".into()))
+        }
+    }
+
+    struct FailingWorktree;
+
+    impl WorktreeBackend for FailingWorktree {
+        fn create(&self, _repo: &Path, _base_ref: &str, _task_id: &str) -> Result<PathBuf> {
+            Err(HocketError::Worktree("cannot create worktree".into()))
+        }
+
+        fn remove(&self, _path: &Path) -> Result<()> {
+            Err(HocketError::Worktree("cannot remove worktree".into()))
+        }
+    }
+
+    struct CreateThenRemoveFails {
+        root: PathBuf,
+    }
+
+    impl CreateThenRemoveFails {
+        fn new(root: &Path) -> Self {
+            std::fs::create_dir_all(root).expect("worktree root");
+            Self {
+                root: root.to_path_buf(),
+            }
+        }
+    }
+
+    impl WorktreeBackend for CreateThenRemoveFails {
+        fn create(&self, _repo: &Path, _base_ref: &str, task_id: &str) -> Result<PathBuf> {
+            let path = self.root.join(task_id);
+            std::fs::create_dir_all(&path)?;
+            Ok(path)
+        }
+
+        fn remove(&self, _path: &Path) -> Result<()> {
+            Err(HocketError::Worktree("cleanup failed".into()))
+        }
+    }
+
+    struct BlockedExecutor {
+        started: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl CommandExecutor for BlockedExecutor {
+        async fn run(
+            &self,
+            _worktree: &Path,
+            _command: &str,
+            _output_dir: &Path,
+            _timeout: Duration,
+        ) -> Result<CommandResult> {
+            self.started.notify_one();
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
     }
 
     #[async_trait::async_trait]

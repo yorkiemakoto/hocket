@@ -449,3 +449,351 @@ fn tool_definitions() -> Value {
         }
     ])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use axum::routing::post;
+    use axum::Router;
+    use hocket_core::{
+        AllowAllPolicy, Backends, MockLlmClient, NoopBackend, PlainWorktreeBackend,
+        SchedulerConfig, TaskScheduler, TokioCommandExecutor,
+    };
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    fn state() -> (AppState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = SchedulerConfig {
+            cpu_slots: 0,
+            io_slots: 0,
+            llm_streams: std::collections::HashMap::from([("mock".to_string(), 1)]),
+            worktrees_root: dir.path().join("worktrees"),
+            outputs_root: dir.path().join("outputs"),
+            command_timeout: Duration::from_secs(1),
+            llm_timeout: Duration::from_secs(1),
+        };
+        let scheduler = TaskScheduler::start(
+            config.clone(),
+            Backends {
+                worktree: Arc::new(
+                    PlainWorktreeBackend::new(&config.worktrees_root).expect("backend"),
+                ),
+                executor: Arc::new(TokioCommandExecutor::new(Arc::new(NoopBackend))),
+                llm: Arc::new(MockLlmClient::new()),
+                policy: Arc::new(AllowAllPolicy),
+            },
+        );
+        (AppState::new(scheduler), dir)
+    }
+
+    fn request(method: &str, params: Value, id: Value) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+    }
+
+    #[tokio::test]
+    async fn protocol_validation_and_basic_methods_are_covered() {
+        let (state, _dir) = state();
+        assert_eq!(
+            process_message(&state, Value::String("bad".into()))
+                .await
+                .unwrap()["error"]["code"],
+            -32600
+        );
+        assert_eq!(
+            process_message(&state, json!({"jsonrpc": "1.0", "id": 1, "method": "ping"}))
+                .await
+                .unwrap()["error"]["code"],
+            -32600
+        );
+        assert!(
+            process_message(&state, json!({"jsonrpc": "1.0", "method": "ping"}))
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            process_message(&state, json!({"jsonrpc": "2.0", "id": 1}))
+                .await
+                .unwrap()["error"]["code"],
+            -32600
+        );
+        assert!(process_message(&state, json!({"jsonrpc": "2.0"}))
+            .await
+            .is_none());
+        assert!(process_message(
+            &state,
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        )
+        .await
+        .is_none());
+
+        let init = process_message(&state, request("initialize", json!({}), json!(1)))
+            .await
+            .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], PROTOCOL_VERSION);
+        let init = process_message(
+            &state,
+            request("initialize", json!({"protocolVersion": "old"}), json!(2)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "old");
+        assert!(
+            process_message(&state, request("ping", Value::Null, json!(3)))
+                .await
+                .unwrap()["result"]
+                .is_object()
+        );
+        assert_eq!(
+            process_message(&state, request("tools/list", Value::Null, json!(4)))
+                .await
+                .unwrap()["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            6
+        );
+        assert_eq!(
+            process_message(&state, request("unknown", Value::Null, json!(5)))
+                .await
+                .unwrap()["error"]["code"],
+            -32601
+        );
+        assert_eq!(rpc_result(json!(1), json!(true))["result"], true);
+        assert_eq!(
+            rpc_error(json!(1), -1, "error", Some("detail"))["error"]["data"],
+            "detail"
+        );
+        assert!(!tool_text("ok")["isError"].as_bool().unwrap());
+        assert!(tool_error("bad")["isError"].as_bool().unwrap());
+        assert!(tool_ok(&json!({"ok": true}))["content"].is_array());
+        state.scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn handler_covers_parse_batch_and_notification_responses() {
+        let (state, _dir) = state();
+        let app = Router::new()
+            .route("/mcp", post(mcp_handler))
+            .with_state(state.clone());
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{bad"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from("[]"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"}]"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        state.scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tool_calls_validate_arguments_and_execute_supported_tools() {
+        let (state, _dir) = state();
+        let missing_name = call_tool(&state, &json!({}), &json!(1)).await.unwrap_err();
+        assert_eq!(missing_name["error"]["code"], -32602);
+        let non_object = call_tool(&state, &json!({"name": "ping", "arguments": []}), &json!(2))
+            .await
+            .unwrap_err();
+        assert_eq!(non_object["id"], 2);
+        let unknown = call_tool(&state, &json!({"name": "nope", "arguments": {}}), &json!(3))
+            .await
+            .unwrap_err();
+        assert_eq!(unknown["error"]["code"], -32602);
+
+        assert_eq!(
+            submit_task(&state, &json!({})).unwrap_err().status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            submit_task(&state, &json!({"repo": "/unused", "commands": "bad"}))
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            submit_task(&state, &json!({"repo": "/unused", "commands": [1]}))
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            submit_task(&state, &json!({"repo": "/unused", "llm_wait_ms": "bad"}))
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            submit_task(&state, &json!({"repo": "/unused", "keep_worktree": "bad"}))
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        let submitted = submit_task(
+            &state,
+            &json!({"repo": "/unused", "base_ref": "main", "commands": null, "llm_provider": "mock", "llm_wait_ms": null, "keep_worktree": null, "idempotency_key": "mcp-key"}),
+        )
+        .expect("submit");
+        assert_eq!(submitted.spec.base_ref, "main");
+
+        assert_eq!(
+            get_task(&state, &json!({})).unwrap_err().status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            get_task(&state, &json!({"id": "missing"}))
+                .unwrap_err()
+                .status,
+            StatusCode::NOT_FOUND
+        );
+        assert!(get_task(&state, &json!({"id": submitted.id})).is_ok());
+
+        assert_eq!(
+            list_tasks(&state, &json!({"state": "bad"}))
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            list_tasks(&state, &json!({"state": 1})).unwrap_err().status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            list_tasks(&state, &json!({"limit": "bad"}))
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            list_tasks(&state, &json!({"limit": 0})).unwrap_err().status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            list_tasks(&state, &json!({"limit": 201}))
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            list_tasks(&state, &json!({"cursor": "bad"}))
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            list_tasks(&state, &json!({"cursor": 1}))
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(list_tasks(
+            &state,
+            &json!({"state": null, "limit": null, "cursor": null})
+        )
+        .is_ok());
+
+        assert_eq!(
+            cancel_task(&state, &json!({})).await.unwrap_err().status,
+            StatusCode::BAD_REQUEST
+        );
+        let cancelled = cancel_task(&state, &json!({"id": submitted.id}))
+            .await
+            .expect("cancel");
+        assert_eq!(cancelled.status.state, TaskState::Cancelled);
+        assert_eq!(
+            task_log(&state, &json!({})).await.unwrap_err().status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            task_log(&state, &json!({"id": "missing"}))
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            task_log(&state, &json!({"id": cancelled.id, "stream": "bad"}))
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            task_log(&state, &json!({"id": cancelled.id}))
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::NOT_FOUND
+        );
+        let metrics = call_tool(
+            &state,
+            &json!({"name": "hocket_get_metrics", "arguments": {}}),
+            &json!(4),
+        )
+        .await
+        .unwrap();
+        assert!(!metrics["isError"].as_bool().unwrap());
+        state.scheduler.shutdown().await;
+    }
+
+    #[test]
+    fn tool_problem_serializes_problem_details() {
+        let value = tool_problem(ApiError::not_found("missing", "gone"));
+        assert!(value["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("missing"));
+        let _ = Path::new("/unused");
+    }
+}
