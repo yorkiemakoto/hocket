@@ -1,0 +1,35 @@
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scripts:
+    name: scripts and docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+      - name: shellcheck
+        run: shellcheck scripts/bench-tools.sh
+      - name: Python syntax
+        run: |
+          for file in scripts/bench/monty_latency.py scripts/bench/wasi_latency.py scripts/check_readme_links.py; do
+            python3 -c 'import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text())' "$file"
+          done
+      - name: Node syntax
+        run: node --check scripts/bench/pyodide_latency.mjs
+      - name: README links and anchors
+        run: python3 scripts/check_readme_links.py README.md

@@ -25,6 +25,7 @@ freed slots immediately.
 - [Benchmarks](#benchmarks)
 - [Comparison](#comparison)
 - [Testing](#testing)
+- [CI](#ci)
 - [Known limitations](#known-limitations)
 - [Roadmap](#roadmap)
 - [Contributing](#contributing)
@@ -444,6 +445,9 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all
 ```
 
+CI runs the same four gates on every push and pull request, on Linux and macOS;
+see [CI](#ci).
+
 53 tests: 43 unit tests in `hocket-core`, one in `hocketd` and nine integration
 tests. Integration tests in `tests/`:
 
@@ -462,6 +466,20 @@ The two worktree isolation tests need `git`; without a git binary they print
 `SKIPPED` and pass trivially. Every other test runs against test doubles or a
 local process, so `cargo test --all` needs no git, no network access and no
 privileges.
+
+## CI
+
+Four workflows live in `.github/workflows/`:
+
+| Workflow | Trigger | What it runs |
+| --- | --- | --- |
+| `ci.yml` | push to `main`, pull requests | `cargo fmt --all --check`, `cargo clippy --all-targets` with and without `--all-features` under `-D warnings`, and `cargo test --all` on Linux and macOS |
+| `benchmark.yml` | weekly, manual | `hocket-bench` with the competitor toolchains when they install; the report becomes a step summary and an artifact |
+| `audit.yml` | push to `main`, pull requests, weekly | `cargo audit` against the RustSec advisory database |
+| `checks.yml` | push to `main`, pull requests | `shellcheck` on `scripts/bench-tools.sh`, Python and Node syntax checks, and `scripts/check_readme_links.py` on the README |
+
+Benchmarks never gate a change: a slow machine, or a toolchain that fails to
+download, changes the numbers rather than the exit code.
 
 ## Known limitations
 
@@ -505,8 +523,8 @@ Not committed work, in the order the benchmarks and the code point at:
 
 ## Contributing
 
-Issues and pull requests are welcome. There is no CI yet, so run the four gates
-in [Testing](#testing) before opening a pull request. Keep OS side effects
+Issues and pull requests are welcome. Run the four gates in [Testing](#testing) before opening a pull request;
+[CI](#ci) runs them again, plus `cargo audit` and the script and README checks. Keep OS side effects
 behind the existing traits so tests stay hermetic, and prefer a small focused
 change over a refactor. New behaviour comes with a test: a unit test in
 `hocket-core` for kernel logic, an integration test in `tests/` for anything

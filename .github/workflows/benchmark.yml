@@ -1,0 +1,50 @@
+name: Benchmark
+
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Suite mode
+        type: choice
+        options: [quick, full]
+        default: quick
+      toolchains:
+        description: Install the competitor toolchains (Monty, WASI, Pyodide)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: hocket-bench
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install the competitor toolchains
+        if: ${{ github.event_name == 'schedule' || inputs.toolchains }}
+        continue-on-error: true
+        run: scripts/bench-tools.sh
+      - name: Build the suite
+        run: cargo build -p hocket-bench --release --locked
+      - name: Run the suite
+        run: |
+          mkdir -p target/bench
+          if [ '${{ inputs.mode }}' = 'full' ]; then
+            ./target/release/hocket-bench > target/bench/report.md
+          else
+            ./target/release/hocket-bench --quick > target/bench/report.md
+          fi
+      - name: Publish the report
+        run: cat target/bench/report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hocket-bench-report
+          path: target/bench/report.md
+          if-no-files-found: error
