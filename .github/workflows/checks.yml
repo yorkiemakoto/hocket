@@ -31,5 +31,8 @@ jobs:
           done
       - name: Node syntax
         run: node --check scripts/bench/pyodide_latency.mjs
-      - name: README links and anchors
-        run: python3 scripts/check_readme_links.py README.md
+      - name: Markdown links and anchors
+        run: |
+          for file in README.md CONTRIBUTING.md docs/*.md; do
+            python3 scripts/check_readme_links.py "$file"
+          done

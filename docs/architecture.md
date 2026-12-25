@@ -1,0 +1,112 @@
+# Architecture
+
+One process, no database: `hocketd` (axum) on top of the scheduler in
+`hocket-core`. This page follows a task from `POST /v1/tasks` to a terminal
+state and describes the pieces that make it schedulable. Wire formats are in
+[Reference](reference.md); what each piece costs is in
+[Benchmarks](benchmarks.md).
+
+## Overview
+
+```
+     POST /v1/tasks       GET /v1/tasks/{id}     GET /metrics
+         |                        |                    |
+ +-------v------------------------v--------------------v---------+
+ |  hocketd  (axum, 127.0.0.1:8787, no auth, no database)        |
+ +------------------------------+-------------------------------+
+                                |
+ +------------------------------v-------------------------------+
+ |  TaskScheduler                                               |
+ |    admission loop  ->  task future  ->  state machine         |
+ +------+---------------+---------------+---------------+-------+
+        |               |               |               |
+ ResourceLedger    Singleflight   WorktreeBackend  CommandExecutor
+ cpu + io + llm    in-flight      gix | git-cli     tokio process,
+ FIFO semaphores   dedup          | plain         own process group
+        |                              |                   |
+ LlmQuotaManager              (linked worktree)     IsolationBackend
+ per provider FIFO                                    noop | cgroup
+```
+
+## Task lifecycle
+
+1. `POST /v1/tasks` validates the spec synchronously (empty repo, empty or
+   option-like `base_ref`, unknown provider), stores the task as `Admitted` and
+   queues it.
+2. The admission loop pops FIFO, waits for a free CPU + I/O pair, then spawns
+   the task future.
+3. `Provisioning`: create the worktree and the output directory.
+4. `Running`: run each command through `CommandPolicy`, singleflight and the
+   executor. A non-zero exit or a timeout fails the task.
+5. LLM step (`llm_wait_ms > 0`): move to `SuspendedLlm`, drop the CPU and I/O
+   leases, acquire an LLM stream lease (FIFO), call the client, release the
+   stream, re-acquire CPU and I/O, move back to `Running`.
+6. `Completed`: remove the worktree unless `keep_worktree`, release leases, bump
+   metrics. `Failed`: release every lease and record the error; the worktree is
+   kept for post-mortem. `Cancelled`: reachable from any non-terminal state via
+   `POST /v1/tasks/{id}/cancel`; pending tasks are unqueued, in-flight tasks are
+   aborted and awaited, and the worktree is cleaned unless `keep_worktree`.
+
+Teardown runs while the task still holds its compute leases, so a slow worktree
+removal is visible as a `Running` task that occupies its slots.
+
+## Ledger
+
+`ResourceLedger` owns two FIFO semaphores (CPU, I/O) and the per-provider
+`LlmQuotaManager`. Every acquire returns an RAII `Lease`; dropping it releases
+the slot. A released slot is handed directly to the oldest waiter, so queueing
+is FIFO and cancellation safe: a waiter that disappears before it turns its
+grant into a lease passes the grant on instead of leaking it. `try_acquire`
+fails while waiters exist, which keeps the queue honest.
+
+## Singleflight
+
+The key is `hash(argv + cwd + worktree_state_hash)`, where the state hash is the
+output of `git rev-parse HEAD` plus `git status --porcelain`; if either git call
+fails the key degrades to `hash(argv + cwd)`. Only in-flight calls are
+de-duplicated. A joiner shares the leader's result and persists it into its own
+output directory, so per-task output stays complete.
+
+Because the key contains the cwd, two tasks de-duplicate only when they share a
+workspace path. Per-task worktrees differ by construction, so cross-task
+de-duplication needs a shared workspace; the integration test drives exactly
+that. See [Benchmarks](benchmarks.md) for what the key costs.
+
+## Pluggable backends
+
+| Trait | Implementations |
+| --- | --- |
+| `WorktreeBackend` | `GixBackend` (gix 0.91, feature `worktree-mutation`, preferred), `GitCliBackend` (fallback), `PlainWorktreeBackend` (test double), `FallbackWorktreeBackend` (gix, then git CLI) |
+| `CommandExecutor` | `TokioCommandExecutor`: `sh -c`, own process group, group kill on timeout, output appended to `stdout.log` / `stderr.log` |
+| `IsolationBackend` | `NoopBackend` (default) and a `cgroup` feature skeleton |
+| `LlmClient` | `MockLlmClient` sleeps `llm_wait_ms` and returns a canned completion; a real HTTP client exists only as the `http-llm` feature skeleton and sends nothing |
+| `CommandPolicy` | `AllowAllPolicy` by default; the seam for a `brush-parser` based policy |
+
+## State machine
+
+```
+  Admitted --> Provisioning --> Running --> Completed
+     |             |            |   ^
+     |             |            |   | resume: re-acquire cpu + io
+     |             |            v   |
+     |             |        SuspendedLlm
+     |             |            |
+     +-------------+------------+--> Failed
+
+  Running --> SuspendedTool --> Running        (reserved, see limitations)
+
+  Any non-terminal state --> Cancelled
+```
+
+| From | To |
+| --- | --- |
+| `Admitted` | `Provisioning`, `Cancelled`, `Failed` |
+| `Provisioning` | `Running`, `Cancelled`, `Failed` |
+| `Running` | `SuspendedLlm`, `SuspendedTool`, `Completed`, `Cancelled`, `Failed` |
+| `SuspendedLlm` | `Running`, `Cancelled`, `Failed` |
+| `SuspendedTool` | `Running`, `Cancelled`, `Failed` |
+
+`Completed`, `Failed` and `Cancelled` are terminal. Anything else is rejected
+with `InvalidTransition`.
+
+Back to the [README](../README.md).
