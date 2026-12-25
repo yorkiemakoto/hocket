@@ -111,7 +111,7 @@ async function measure(dir, samples, rounds) {
   emit({
     globals_detail: freshGlobals ? 'a fresh dict per evaluation' : 'shared globals',
     waiting_detail:
-      'one Node process, ' + (process.memoryUsage().rss / 1048576).toFixed(0) + ' MiB resident',
+      '1 Node process, ' + (process.memoryUsage().rss / 1048576).toFixed(0) + ' MiB RSS',
   });
 }
 

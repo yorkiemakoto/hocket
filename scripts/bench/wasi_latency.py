@@ -154,7 +154,7 @@ def measure(args: argparse.Namespace) -> None:
             f"deserialize {deserialize_ms:.1f} ms, instantiate {instantiate_ms:.1f} ms, "
             f"run {run_ms:.1f} ms, teardown {statistics.median(teardown):.1f} ms (not counted)"
         ),
-        waiting_detail="no persistent state: one instance per command",
+        waiting_detail="none: 1 instance per command",
     )
 
 

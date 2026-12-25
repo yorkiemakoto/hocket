@@ -283,7 +283,7 @@ against holding a slot while waiting, invariants under load, FIFO admission,
 footprint per suspended task, and de-duplication.
 
 ```bash
-cargo run -p hocket-bench --release              # full run, about 40 s
+cargo run -p hocket-bench --release              # full run, about 41 s
 cargo run -p hocket-bench --release -- --quick   # about 28 s
 cargo run -p hocket-bench --release -- --only suspend
 ```
@@ -303,64 +303,70 @@ run. Numbers are machine specific; re-run the suite on yours.
 
 | Scenario | Result |
 | --- | --- |
-| New task, gix worktree | 25.0 ms p50 end to end (create 1.4 ms, remove 0.7 ms) |
-| New task, git CLI worktree | 57.0 ms p50 end to end (create 22.5 ms, remove 9.3 ms) |
-| New task, plain directory | 13.1 ms p50 end to end (create 0.04 ms) |
-| One command (`sh -c true`) | 3.4 ms p50, 3.6 ms p95 |
-| Singleflight key, git worktree | 17.9 ms p50, 18.6 ms p95 |
-| Singleflight key, no git | 8.2 ms p50 (two failed spawns, then the fallback key) |
-| Suspend + resume cycle | 0.1 µs p50, 1.1 µs max |
-| 32 tasks, 200 ms model wait, 2 CPU slots | 212 ms suspending vs 3978 ms holding the slot: **18.8x** |
-| 8 tasks, same workload | 203 ms vs 983 ms: 4.9x |
-| 96 tasks, 4 CPU and 2 I/O slots | 72.9 tasks/s, p50 684 ms, p95 1259 ms, peak 3/4 CPU and 2/2 I/O, no leaked lease, FIFO admission |
+| New task, gix worktree | 26.9 ms p50 end to end (create 1.4 ms, remove 0.7 ms) |
+| New task, git CLI worktree | 58.0 ms p50 end to end (create 23.6 ms, remove 9.8 ms) |
+| New task, plain directory | 14.0 ms p50 end to end (create 0.05 ms) |
+| One command (`sh -c true`) | 3.2 ms p50, 3.9 ms p95 |
+| Singleflight key, git worktree | 18.9 ms p50, 20.9 ms p95 |
+| Singleflight key, no git | 8.0 ms p50 (two failed spawns, then the fallback key) |
+| Suspend + resume cycle | 0.2 µs p50, 97.7 µs max |
+| 32 tasks, 200 ms model wait, 2 CPU slots | 207 ms suspending vs 4001 ms holding the slot: **19.35x** |
+| 8 tasks, same workload | 207 ms vs 962 ms: 4.65x |
+| 96 tasks, 4 CPU and 2 I/O slots | 66.0 tasks/s, p50 674 ms, p95 1381 ms, peak 3/4 CPU and 2/2 I/O, no leaked lease, FIFO admission |
 | 8 identical commands, shared workspace | 1 execution, 7 joins (88% hit ratio) |
 | 8 identical commands, separate worktrees | 8 executions, 0 joins |
-| 256 tasks suspended at once | 0 CPU and 0 I/O slots held, 3.8 KiB resident memory per task, 128 tasks per CPU slot |
+| 256 tasks suspended at once | 0 CPU and 0 I/O slots held, 3.6 KiB resident memory per task, 128 tasks per CPU slot |
 
 Three things the numbers say:
 
 - **Suspending is the whole point.** With 2 CPU slots and a 200 ms model wait,
-  32 tasks finish in 212 ms because the slots are only held while a task works.
-  Pinning a slot for the task's lifetime costs 3978 ms. The gap grows with the
+  32 tasks finish in 207 ms because the slots are only held while a task works.
+  Pinning a slot for the task's lifetime costs 4001 ms. The gap grows with the
   number of waiting tasks, not with the work.
 - **The de-duplication key costs more than a cheap command.** Computing it
-  spawns `git rev-parse` and `git status` per command: 17.9 ms against 3.4 ms
-  for `sh -c true`, a 5.2x overhead. Session reuse therefore only wins 1.09x on
-  plain worktrees and 1.17x on gix worktrees for ten trivial commands. Caching
-  the state hash per worktree is the first optimisation the benchmark points at.
+  spawns `git rev-parse` and `git status` per command: 18.9 ms against 3.2 ms
+  for `sh -c true`, a 5.9x overhead. Session reuse wins 1.03x on plain worktrees
+  and 1.53x on gix worktrees for ten trivial commands, and the gix figure moves
+  with worktree creation cost from run to run. Caching the state hash per
+  worktree is the first optimisation the benchmark points at.
 - **Bookkeeping, not git, dominates task start.** A gix worktree is created in
-  1.4 ms, yet a full task takes 25 ms; the rest is the per-command key, the
+  1.4 ms, yet a full task takes 26.9 ms; the rest is the per-command key, the
   process spawn and output persistence.
+
+## Comparison
+
+`hocket-bench --only compare` puts Hocket next to the other ways of running
+agent code. Hocket is a task kernel, not a code sandbox: it runs commands with
+the privileges of the daemon user on the host filesystem, so these rows compare
+start latency, agent-run latency, suspend cost and density, not containment.
+
+### Measured on this host
 
 | Option | New workspace | Ten commands | Suspend + resume | Per waiting worker |
 | --- | --- | --- | --- | --- |
-| Hocket, plain workspace | 14.0 ms | 124 ms | 0.1 µs | one worktree directory, resident within noise |
-| Hocket, gix worktree | 27.0 ms | 227 ms | 0.1 µs | the same |
-| `python3` subprocess, no isolation | 15.5 ms | 155 ms (10 x p50) | not applicable | one process |
-| podman 6.2.1, `nginx:alpine` | 155 ms | 945 ms | not measured | one container per sandbox |
-| OSS Monty 1.7.0, pool idle 1 s | 0.80 ms | 1.3 ms | 0.09 ms | one worker process, 6.3 MiB resident |
-| OSS Monty 1.7.0, pool open, back to back | 0.04 ms | the same | the same | the same |
-| OSS Monty 1.7.0, new pool | 3.7 ms | the same | the same | the same |
-| WASI, wasmtime 48.0.0, CPython 3.15.3 | 10.5 ms | 107 ms | not applicable | no persistent state: one instance per command |
-| Pyodide 0.28.2 on Node v26.13.1 | 543 ms | 2.5 ms | not applicable | one Node process, 237 MiB resident |
-| OSS Monty 1.7.0, pool idle 1 s | 0.97 ms | 1.8 ms | 0.11 ms | one worker process, 6.2 MiB resident |
-| OSS Monty 1.7.0, pool open, back to back | 0.05 ms | the same | the same | the same |
-| OSS Monty 1.7.0, new pool | 3.8 ms | the same | the same | the same |
-| WASI, wasmtime 48.0.0, CPython 3.15.3 | 10.4 ms | 105 ms | not applicable | no persistent state: one instance per command |
-| Pyodide 0.28.2 on Node v26.13.1 | 543 ms | 2.4 ms | not applicable | one Node process, 235 MiB resident |
+| OSS Monty 1.7.0, pool open, back to back | 0.07 ms | 1.5 ms | 0.12 ms | 1 worker, 6.2 MiB RSS |
+| OSS Monty 1.7.0, pool idle 1 s | 0.71 ms | 1.5 ms | 0.12 ms | 1 worker, 6.2 MiB RSS |
+| OSS Monty 1.7.0, new pool | 4.1 ms | 1.5 ms | 0.12 ms | 1 worker, 6.2 MiB RSS |
+| WASI, wasmtime 48.0.0, CPython 3.15.3 on WASI | 14.9 ms | 156 ms | n/a | none: 1 instance per command |
+| `python3` subprocess, no isolation | 15.4 ms | 154 ms (10 x p50) | n/a | 1 process |
+| Hocket, plain workspace | 16.0 ms | 139 ms | 0.1 µs | 1 worktree dir, RSS in noise |
+| Hocket, gix worktree | 31.0 ms | 233 ms | 0.1 µs | 1 worktree dir, RSS in noise |
+| podman 6.2.1 (`nginx:alpine`) | 153 ms | 976 ms | not measured | 1 container per sandbox |
+| Pyodide 0.28.2 on Node v26.13.1 | 585 ms | 3.6 ms | n/a | 1 Node process, 220 MiB RSS |
 
 A Hocket workspace is one task with a single trivial command, and ten commands is
 one task that keeps its workspace. The container row is `podman run --rm <image>
 /bin/true` plus ten `podman exec` calls against a running container, on an
 applehv VM: the same shape as Monty's Docker row, and it lands in the same range
-(155 ms here against their 195 ms).
+(153 ms here against their 195 ms).
 
-The competitor rows follow Monty's definitions, so they can be read against the
-published table below: new workspace is one fresh sandbox plus one trivial
-command, and ten commands is ten commands against a sandbox that already exists.
-Hocket's own ten commands includes creating its workspace, so it is not the same
-shape. Their resident figures are whole-process RSS, shared pages included,
-which is not comparable with Hocket's process delta.
+Rows are ordered by new-workspace latency, cheapest first. The competitor rows
+follow Monty's definitions, so they can be read against the published table
+below: new workspace is one fresh sandbox plus one trivial command, and ten
+commands is ten commands against a sandbox that already exists. Hocket's own ten
+commands includes creating its workspace, so it is not the same shape. Their
+resident figures are whole-process RSS, shared pages included, which is not
+comparable with Hocket's process delta.
 
 How the competitor rows were measured:
 
@@ -368,10 +374,10 @@ How the competitor rows were measured:
   idle row sleeps one second before each checkout and the new pool row creates
   `Monty()` first; ten commands is ten `feed_run` calls on one session; suspend
   plus resume is `session.dump()` plus `load_session()` on a fresh session
-  (0.04 ms dump + 0.06 ms restore, 1024 B state).
+  (0.05 ms dump + 0.07 ms restore, 1024 B state).
 - **WASI / wasmtime**: `python.wasm` precompiled to `.cwasm`, then one instance
-  per command: deserialize 0.9 ms, instantiate 0.1 ms, run 9.6 ms, teardown
-  37.0 ms (not counted).
+  per command: deserialize 1.1 ms, instantiate 0.1 ms, run 15.1 ms, teardown
+  37.7 ms (not counted).
 - **Pyodide**: one child process per new sandbox, timed from spawn to exit, which
   loads Pyodide and evaluates `1 + 1`; ten commands is ten evaluations with a
   fresh dict per evaluation. Monty's published row drives Pyodide under Deno
@@ -379,6 +385,21 @@ How the competitor rows were measured:
 
 `scripts/bench-tools.sh` installs everything those three rows need; without it
 the suite reports what it could not measure instead of guessing.
+
+### Published by others
+
+Monty's own comparison page, measured 2026-09-03 on an Apple M3 Max unless a row
+says otherwise:
+
+| Option | New sandbox | Agent run | Combined |
+| --- | --- | --- | --- |
+| OSS Monty, pool already open | 0.8 ms | 0.4 ms | 1.2 ms |
+| OSS Monty, new pool | 5 ms | 0.4 ms | 5 ms |
+| Agent Sandboxes (Logfire), pre-warmed pool | 24 ms | 125 ms | 150 ms |
+| WASI / wasmtime, precompiled CPython | 16 ms | 180 ms | 200 ms |
+| Docker, running container, `docker exec` | 195 ms | 700 ms | 900 ms |
+| Sandboxing service, existing Daytona sandbox | 1500 ms | 400 ms | 1900 ms |
+| Pyodide, running Deno sandbox | 2700 ms | 35 ms | 2700 ms |
 
 OSS Monty, WASI / wasmtime and Pyodide are measured on this host as well. The
 numbers differ because the versions, the harness and the hardware differ.

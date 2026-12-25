@@ -140,9 +140,9 @@ def measure(args: argparse.Namespace) -> None:
         detail += " (restored session did not answer correctly)"
     emit(suspend_detail=detail)
     if rss_kib is None:
-        emit(waiting_detail="one worker process")
+        emit(waiting_detail="1 worker")
     else:
-        emit(waiting_detail=f"one worker process, {rss_kib / 1024.0:.1f} MiB resident")
+        emit(waiting_detail=f"1 worker, {rss_kib / 1024.0:.1f} MiB RSS")
 
 
 def main() -> int:

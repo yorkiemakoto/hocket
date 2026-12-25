@@ -1528,64 +1528,86 @@ async fn scenario_compare(quick: bool) -> String {
     }
 
     let waiting_cell = match density.rss_per_task_kib {
-        Some(rss) if rss >= 0.5 => format!("{rss:.1} KiB resident, one worktree dir"),
-        Some(_) => "one worktree dir, resident within noise".to_string(),
-        None => "one worktree dir".to_string(),
+        Some(rss) if rss >= 0.5 => format!("{rss:.1} KiB RSS, 1 worktree dir"),
+        Some(_) => "1 worktree dir, RSS in noise".to_string(),
+        None => "1 worktree dir".to_string(),
     };
     let cycle_cell = format!("{:.1} us", us(cycle.p50()));
 
-    let mut rows = vec![vec![
-        "Hocket, plain workspace".to_string(),
-        format!("{:.1} ms", ms(plain_new.p50())),
-        format!("{:.0} ms", ms(plain_ten.p50())),
-        cycle_cell.clone(),
-        waiting_cell.clone(),
-    ]];
-    if let Some(gix_new) = gix_new {
-        rows.push(vec![
-            "Hocket, gix worktree".to_string(),
-            format!("{:.1} ms", ms(gix_new.p50())),
-            gix_ten.map_or_else(
-                || "skipped".to_string(),
-                |ten| format!("{:.0} ms", ms(ten.p50())),
-            ),
+    // (new-workspace p50 in ms, cells): the table is ordered by that latency,
+    // so every cell carries its own value instead of pointing at a neighbour.
+    let mut rows: Vec<(f64, Vec<String>)> = vec![(
+        ms(plain_new.p50()),
+        vec![
+            "Hocket, plain workspace".to_string(),
+            format!("{:.1} ms", ms(plain_new.p50())),
+            format!("{:.0} ms", ms(plain_ten.p50())),
             cycle_cell.clone(),
             waiting_cell.clone(),
-        ]);
+        ],
+    )];
+    if let Some(gix_new) = gix_new {
+        rows.push((
+            ms(gix_new.p50()),
+            vec![
+                "Hocket, gix worktree".to_string(),
+                format!("{:.1} ms", ms(gix_new.p50())),
+                gix_ten.map_or_else(
+                    || "skipped".to_string(),
+                    |ten| format!("{:.0} ms", ms(ten.p50())),
+                ),
+                cycle_cell.clone(),
+                waiting_cell.clone(),
+            ],
+        ));
     }
     if let Some(python) = &python {
-        rows.push(vec![
-            "python3 subprocess, no isolation".to_string(),
-            format!("{:.1} ms", ms(python.p50())),
-            format!("{:.0} ms (10 x p50)", ms(python.p50()) * 10.0),
-            "not applicable".to_string(),
-            "one process".to_string(),
-        ]);
+        rows.push((
+            ms(python.p50()),
+            vec![
+                "python3 subprocess, no isolation".to_string(),
+                format!("{:.1} ms", ms(python.p50())),
+                format!("{:.0} ms (10 x p50)", ms(python.p50()) * 10.0),
+                "n/a".to_string(),
+                "1 process".to_string(),
+            ],
+        ));
     }
     if let Some(container) = &container {
-        rows.push(vec![
-            format!(
-                "{} {} ({}), this host",
-                container.runtime.bin, container.runtime.version, container.runtime.image
-            ),
-            container.run.as_ref().map_or_else(
-                || "not measured".to_string(),
-                |run| format!("{:.0} ms", ms(run.p50())),
-            ),
-            container.ten_exec.as_ref().map_or_else(
-                || "not measured".to_string(),
-                |ten| format!("{:.0} ms", ms(ten.p50())),
-            ),
-            "not measured".to_string(),
-            "one container per sandbox".to_string(),
-        ]);
+        let image = container
+            .runtime
+            .image
+            .strip_prefix("docker.io/library/")
+            .unwrap_or(container.runtime.image.as_str());
+        rows.push((
+            container
+                .run
+                .as_ref()
+                .map_or(f64::INFINITY, |run| ms(run.p50())),
+            vec![
+                format!(
+                    "{} {} ({image})",
+                    container.runtime.bin, container.runtime.version
+                ),
+                container.run.as_ref().map_or_else(
+                    || "not measured".to_string(),
+                    |run| format!("{:.0} ms", ms(run.p50())),
+                ),
+                container.ten_exec.as_ref().map_or_else(
+                    || "not measured".to_string(),
+                    |ten| format!("{:.0} ms", ms(ten.p50())),
+                ),
+                "not measured".to_string(),
+                "1 container per sandbox".to_string(),
+            ],
+        ));
     }
 
     let mut how_lines: Vec<(String, String)> = Vec::new();
     for row in &measured {
         let mut cells = vec![row.label.clone()];
         cells.extend(row.cells.iter().cloned());
-        rows.push(cells);
+        rows.push((row.sort_ms, cells));
         match how_lines.iter_mut().find(|(_, how)| *how == row.how) {
             Some((labels, _)) => {
                 let short = row
@@ -1598,6 +1620,8 @@ async fn scenario_compare(quick: bool) -> String {
             None => how_lines.push((row.label.clone(), row.how.clone())),
         }
     }
+    rows.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let rows: Vec<Vec<String>> = rows.into_iter().map(|(_, cells)| cells).collect();
 
     let mut out = String::new();
     out.push_str("## 7. Comparison with other ways of running agent code\n\n");
@@ -1629,7 +1653,7 @@ async fn scenario_compare(quick: bool) -> String {
     ));
 
     out.push_str(
-        "The competitor rows follow Monty's definitions, so they can be read against the \
+        "Rows are ordered by new-workspace latency, cheapest first. The competitor rows follow Monty's definitions, so they can be read against the \
          published table below: new workspace is one fresh sandbox plus one trivial command, and \
          ten commands is ten commands against a sandbox that already exists. Hocket's own ten \
          commands includes creating its workspace, so it is not the same shape. Their resident \
@@ -1867,6 +1891,7 @@ struct Measured {
     label: String,
     cells: Vec<String>,
     how: String,
+    sort_ms: f64,
 }
 
 /// Where the optional toolchains and their drivers live.
@@ -2020,7 +2045,6 @@ async fn monty_measurements(
     );
 
     let mut rows = Vec::new();
-    let mut first = true;
     for (label, key) in [
         (
             format!("OSS Monty {version}, pool idle 1 s"),
@@ -2038,25 +2062,15 @@ async fn monty_measurements(
         let Some(new_sandbox) = field_samples(&fields, key) else {
             continue;
         };
-        let cells = if first {
-            vec![
+        rows.push(Measured {
+            sort_ms: ms(new_sandbox.p50()),
+            label,
+            cells: vec![
                 ms_cell(Some(&new_sandbox)),
                 ms_cell(agent_run.as_ref()),
                 ms_cell(suspend.as_ref()),
                 waiting.clone(),
-            ]
-        } else {
-            vec![
-                ms_cell(Some(&new_sandbox)),
-                "the same".to_string(),
-                "the same".to_string(),
-                "the same".to_string(),
-            ]
-        };
-        first = false;
-        rows.push(Measured {
-            label,
-            cells,
+            ],
             how: how.clone(),
         });
     }
@@ -2099,6 +2113,7 @@ async fn wasi_measurements(
         .ok_or_else(|| "the driver reported no samples".to_string())?;
     let agent_run = field_samples(&fields, "agent_run_samples_ms");
     Ok(Measured {
+        sort_ms: ms(new_sandbox.p50()),
         label: format!(
             "WASI, {}",
             fields.get("version").cloned().unwrap_or_default()
@@ -2106,7 +2121,7 @@ async fn wasi_measurements(
         cells: vec![
             ms_cell(Some(&new_sandbox)),
             ms_cell(agent_run.as_ref()),
-            "not applicable".to_string(),
+            "n/a".to_string(),
             fields
                 .get("waiting_detail")
                 .cloned()
@@ -2148,6 +2163,7 @@ async fn pyodide_measurements(
         .ok_or_else(|| "the driver reported no samples".to_string())?;
     let agent_run = field_samples(&fields, "agent_run_samples_ms");
     Ok(Measured {
+        sort_ms: ms(new_sandbox.p50()),
         label: fields
             .get("version")
             .cloned()
@@ -2155,7 +2171,7 @@ async fn pyodide_measurements(
         cells: vec![
             ms_cell(Some(&new_sandbox)),
             ms_cell(agent_run.as_ref()),
-            "not applicable".to_string(),
+            "n/a".to_string(),
             fields
                 .get("waiting_detail")
                 .cloned()
