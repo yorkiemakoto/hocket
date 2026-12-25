@@ -3,6 +3,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
 
 use crate::error::{HocketError, Result};
 use crate::model::{now_ms, Task, TaskId, TaskState};
@@ -11,21 +12,27 @@ impl TaskState {
     /// Whether `self -> next` is a legal transition.
     pub fn can_transition_to(self, next: TaskState) -> bool {
         use TaskState::{
-            Admitted, Completed, Failed, Provisioning, Running, SuspendedLlm, SuspendedTool,
+            Admitted, Cancelled, Completed, Failed, Provisioning, Running, SuspendedLlm,
+            SuspendedTool,
         };
         matches!(
             (self, next),
             (Admitted, Provisioning)
+                | (Admitted, Cancelled)
                 | (Admitted, Failed)
                 | (Provisioning, Running)
+                | (Provisioning, Cancelled)
                 | (Provisioning, Failed)
                 | (Running, SuspendedLlm)
                 | (Running, SuspendedTool)
                 | (Running, Completed)
+                | (Running, Cancelled)
                 | (Running, Failed)
                 | (SuspendedLlm, Running)
+                | (SuspendedLlm, Cancelled)
                 | (SuspendedLlm, Failed)
                 | (SuspendedTool, Running)
+                | (SuspendedTool, Cancelled)
                 | (SuspendedTool, Failed)
         )
     }
@@ -42,9 +49,12 @@ impl TaskState {
         }
     }
 
-    /// `Completed` or `Failed`.
+    /// `Completed`, `Failed` or `Cancelled`.
     pub fn is_terminal(self) -> bool {
-        matches!(self, TaskState::Completed | TaskState::Failed)
+        matches!(
+            self,
+            TaskState::Completed | TaskState::Failed | TaskState::Cancelled
+        )
     }
 
     /// `SuspendedLlm` or `SuspendedTool`.
@@ -62,7 +72,23 @@ impl TaskState {
             TaskState::SuspendedTool => "suspended_tool",
             TaskState::Completed => "completed",
             TaskState::Failed => "failed",
+            TaskState::Cancelled => "cancelled",
         }
+    }
+
+    /// Parse the stable snake_case name back into a state.
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "admitted" => TaskState::Admitted,
+            "provisioning" => TaskState::Provisioning,
+            "running" => TaskState::Running,
+            "suspended_llm" => TaskState::SuspendedLlm,
+            "suspended_tool" => TaskState::SuspendedTool,
+            "completed" => TaskState::Completed,
+            "failed" => TaskState::Failed,
+            "cancelled" => TaskState::Cancelled,
+            _ => return None,
+        })
     }
 }
 
@@ -85,14 +111,33 @@ pub struct TaskCounts {
     pub queued: usize,
     /// Successfully finished tasks.
     pub completed: usize,
+    /// Cancelled tasks.
+    pub cancelled: usize,
     /// Failed tasks.
     pub failed: usize,
 }
 
+struct TaskStoreInner {
+    tasks: RwLock<HashMap<TaskId, Task>>,
+    events: broadcast::Sender<Task>,
+}
+
 /// Shared, cloneable task registry.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct TaskStore {
-    inner: Arc<RwLock<HashMap<TaskId, Task>>>,
+    inner: Arc<TaskStoreInner>,
+}
+
+impl Default for TaskStore {
+    fn default() -> Self {
+        let (events, _) = broadcast::channel(1024);
+        Self {
+            inner: Arc::new(TaskStoreInner {
+                tasks: RwLock::new(HashMap::new()),
+                events,
+            }),
+        }
+    }
 }
 
 impl TaskStore {
@@ -101,9 +146,24 @@ impl TaskStore {
         Self::default()
     }
 
+    /// Subscribe to every task mutation. A slow subscriber that lags behind
+    /// receives `Lagged` and should resynchronise from [`TaskStore::get`].
+    pub fn subscribe(&self) -> broadcast::Receiver<Task> {
+        self.inner.events.subscribe()
+    }
+
+    fn publish(&self, task: Task) {
+        let _ = self.inner.events.send(task);
+    }
+
     /// Insert or replace a task.
     pub fn insert(&self, task: Task) {
-        self.write().insert(task.id.clone(), task);
+        let snapshot = {
+            let mut tasks = self.write();
+            tasks.insert(task.id.clone(), task.clone());
+            task
+        };
+        self.publish(snapshot);
     }
 
     /// Read a task snapshot.
@@ -130,39 +190,51 @@ impl TaskStore {
 
     /// Mutate a task in place and bump `updated_at`.
     pub fn update(&self, id: &str, f: impl FnOnce(&mut Task)) -> Result<()> {
-        let mut guard = self.write();
-        let task = guard
-            .get_mut(id)
-            .ok_or_else(|| HocketError::UnknownTask(id.to_string()))?;
-        f(task);
-        task.updated_at = now_ms();
+        let snapshot = {
+            let mut guard = self.write();
+            let task = guard
+                .get_mut(id)
+                .ok_or_else(|| HocketError::UnknownTask(id.to_string()))?;
+            f(task);
+            task.updated_at = now_ms();
+            task.clone()
+        };
+        self.publish(snapshot);
         Ok(())
     }
 
     /// Apply a validated state transition.
     pub fn transition(&self, id: &str, next: TaskState) -> Result<TaskState> {
-        let mut guard = self.write();
-        let task = guard
-            .get_mut(id)
-            .ok_or_else(|| HocketError::UnknownTask(id.to_string()))?;
-        let state = task.state.transition(next)?;
-        task.state = state;
-        task.updated_at = now_ms();
+        let (state, snapshot) = {
+            let mut guard = self.write();
+            let task = guard
+                .get_mut(id)
+                .ok_or_else(|| HocketError::UnknownTask(id.to_string()))?;
+            let state = task.state.transition(next)?;
+            task.state = state;
+            task.updated_at = now_ms();
+            (state, task.clone())
+        };
+        self.publish(snapshot);
         Ok(state)
     }
 
     /// Move a task to `Failed` and record the error. A task that already
     /// reached a terminal state only gets its error recorded.
     pub fn fail(&self, id: &str, error: impl Into<String>) -> Result<()> {
-        let mut guard = self.write();
-        let task = guard
-            .get_mut(id)
-            .ok_or_else(|| HocketError::UnknownTask(id.to_string()))?;
-        task.error = Some(error.into());
-        if !task.state.is_terminal() {
-            task.state = TaskState::Failed;
-        }
-        task.updated_at = now_ms();
+        let snapshot = {
+            let mut guard = self.write();
+            let task = guard
+                .get_mut(id)
+                .ok_or_else(|| HocketError::UnknownTask(id.to_string()))?;
+            task.error = Some(error.into());
+            if !task.state.is_terminal() {
+                task.state = TaskState::Failed;
+            }
+            task.updated_at = now_ms();
+            task.clone()
+        };
+        self.publish(snapshot);
         Ok(())
     }
 
@@ -176,17 +248,22 @@ impl TaskStore {
         for task in guard.values() {
             match task.state {
                 TaskState::Completed => counts.completed += 1,
+                TaskState::Cancelled => counts.cancelled += 1,
                 TaskState::Failed => counts.failed += 1,
                 TaskState::Admitted => counts.queued += 1,
                 state if state.is_suspended() => counts.suspended += 1,
                 _ => {}
             }
         }
-        counts.active = counts.total - counts.completed - counts.failed;
+        counts.active = counts
+            .total
+            .saturating_sub(counts.completed)
+            .saturating_sub(counts.failed)
+            .saturating_sub(counts.cancelled);
         counts
     }
 
-    /// Poll until the task reaches `state`, fails, or the timeout expires.
+    /// Wait until the task reaches `state`, fails, or the timeout expires.
     pub async fn wait_for_state(
         &self,
         id: &str,
@@ -194,6 +271,8 @@ impl TaskStore {
         timeout: Duration,
     ) -> Result<Task> {
         let deadline = Instant::now() + timeout;
+        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        let mut events = self.subscribe();
         loop {
             let task = self
                 .get(id)
@@ -208,21 +287,39 @@ impl TaskStore {
                     expected: state,
                 });
             }
-            if Instant::now() >= deadline {
-                return Err(HocketError::Timeout(
-                    u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-                ));
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(HocketError::Timeout(timeout_ms));
+            };
+            if remaining.is_zero() {
+                return Err(HocketError::Timeout(timeout_ms));
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            match tokio::time::timeout(remaining, events.recv()).await {
+                Ok(Ok(updated)) if updated.id == id => {}
+                Ok(Ok(_)) => {}
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    return Err(HocketError::Io(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "task store event channel closed",
+                    )));
+                }
+                Err(_) => return Err(HocketError::Timeout(timeout_ms)),
+            }
         }
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<TaskId, Task>> {
-        self.inner.read().unwrap_or_else(PoisonError::into_inner)
+        self.inner
+            .tasks
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<TaskId, Task>> {
-        self.inner.write().unwrap_or_else(PoisonError::into_inner)
+        self.inner
+            .tasks
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -240,16 +337,21 @@ mod tests {
         use TaskState::*;
         let legal = [
             (Admitted, Provisioning),
+            (Admitted, Cancelled),
             (Admitted, Failed),
             (Provisioning, Running),
+            (Provisioning, Cancelled),
             (Provisioning, Failed),
             (Running, SuspendedLlm),
             (Running, SuspendedTool),
             (Running, Completed),
+            (Running, Cancelled),
             (Running, Failed),
             (SuspendedLlm, Running),
+            (SuspendedLlm, Cancelled),
             (SuspendedLlm, Failed),
             (SuspendedTool, Running),
+            (SuspendedTool, Cancelled),
             (SuspendedTool, Failed),
         ];
         for (from, to) in legal {
@@ -269,8 +371,12 @@ mod tests {
             (SuspendedLlm, Completed),
             (Completed, Running),
             (Completed, Failed),
+            (Completed, Cancelled),
             (Failed, Running),
             (Failed, Completed),
+            (Failed, Cancelled),
+            (Cancelled, Running),
+            (Cancelled, Completed),
         ];
         for (from, to) in illegal {
             assert!(
@@ -288,6 +394,7 @@ mod tests {
     fn terminal_and_suspended_predicates() {
         assert!(TaskState::Completed.is_terminal());
         assert!(TaskState::Failed.is_terminal());
+        assert!(TaskState::Cancelled.is_terminal());
         assert!(!TaskState::Running.is_terminal());
         assert!(TaskState::SuspendedLlm.is_suspended());
         assert!(TaskState::SuspendedTool.is_suspended());
@@ -317,6 +424,37 @@ mod tests {
         assert_eq!(counts.completed, 1);
         assert_eq!(counts.active, 0);
         assert!(store.transition(&id, TaskState::Running).is_err());
+    }
+
+    #[test]
+    fn store_counts_cancelled_tasks() {
+        let store = TaskStore::new();
+        let id = "t-cancel".to_string();
+        store.insert(Task::new(id.clone(), spec()));
+        store.transition(&id, TaskState::Provisioning).unwrap();
+        store.transition(&id, TaskState::Cancelled).unwrap();
+        let counts = store.counts();
+        assert_eq!(counts.cancelled, 1);
+        assert_eq!(counts.active, 0);
+        assert_eq!(counts.completed, 0);
+        assert_eq!(counts.failed, 0);
+    }
+
+    #[test]
+    fn state_names_round_trip() {
+        for state in [
+            TaskState::Admitted,
+            TaskState::Provisioning,
+            TaskState::Running,
+            TaskState::SuspendedLlm,
+            TaskState::SuspendedTool,
+            TaskState::Completed,
+            TaskState::Failed,
+            TaskState::Cancelled,
+        ] {
+            assert_eq!(TaskState::parse(state.as_str()), Some(state));
+        }
+        assert_eq!(TaskState::parse("nope"), None);
     }
 
     #[test]

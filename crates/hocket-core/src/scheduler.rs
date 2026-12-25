@@ -72,7 +72,7 @@ struct SchedulerInner {
     submit_notify: Notify,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
-    handles: Mutex<Vec<JoinHandle<()>>>,
+    handles: Mutex<HashMap<TaskId, JoinHandle<()>>>,
     admission: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -113,7 +113,7 @@ impl TaskScheduler {
                 submit_notify: Notify::new(),
                 shutdown_tx,
                 shutdown_rx,
-                handles: Mutex::new(Vec::new()),
+                handles: Mutex::new(HashMap::new()),
                 admission: Mutex::new(None),
             }),
         }
@@ -130,13 +130,24 @@ impl TaskScheduler {
 
     /// Start the admission loop if it is not running yet.
     pub fn spawn_admission(&self) {
+        let mut admission = lock(&self.inner.admission);
+        if admission
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+        {
+            return;
+        }
         let handle = tokio::spawn(self.clone().admission_loop());
-        *lock(&self.inner.admission) = Some(handle);
+        *admission = Some(handle);
     }
 
     /// Queue a task and return its id. Never blocks on capacity.
+    ///
+    /// The spec is validated synchronously: an unknown provider, an empty
+    /// repo path or a blank/option-like base_ref is rejected here instead of
+    /// failing later during admission.
     pub fn submit(&self, spec: TaskSpec) -> Result<TaskId> {
-        spec.validate()?;
+        self.check_admission(&spec)?;
         let id = uuid::Uuid::new_v4().to_string();
         self.inner.store.insert(Task::new(id.clone(), spec));
         lock(&self.inner.pending).push_back(id.clone());
@@ -197,6 +208,7 @@ impl TaskScheduler {
             llm_queue_waits: self.inner.metrics.llm_queue_waits(),
             tasks_completed: self.inner.metrics.tasks_completed(),
             tasks_failed: self.inner.metrics.tasks_failed(),
+            tasks_cancelled: self.inner.metrics.tasks_cancelled(),
         }
     }
 
@@ -231,6 +243,62 @@ impl TaskScheduler {
         Ok(())
     }
 
+    /// Cancel an admitted or in-flight task.
+    ///
+    /// Pending tasks are removed from the admission queue. In-flight tasks are
+    /// aborted and awaited so their leases are released before this returns.
+    /// The worktree is removed unless the spec asked to keep it; the output
+    /// directory is retained for post-mortem.
+    pub async fn cancel(&self, id: &str) -> Result<Task> {
+        let task = self
+            .inner
+            .store
+            .get(id)
+            .ok_or_else(|| HocketError::UnknownTask(id.to_string()))?;
+        if task.state.is_terminal() {
+            return Err(HocketError::NotCancellable {
+                task: id.to_string(),
+                state: task.state,
+            });
+        }
+        {
+            let mut pending = lock(&self.inner.pending);
+            pending.retain(|queued| queued != id);
+        }
+        self.inner
+            .store
+            .transition(id, TaskState::Cancelled)
+            .map_err(|_| {
+                let state = self
+                    .inner
+                    .store
+                    .get(id)
+                    .map(|current| current.state)
+                    .unwrap_or(task.state);
+                HocketError::NotCancellable {
+                    task: id.to_string(),
+                    state,
+                }
+            })?;
+        let handle = lock(&self.inner.handles).remove(id);
+        if let Some(handle) = handle {
+            handle.abort();
+            let _ = handle.await;
+        }
+        let _ = self.inner.store.update(id, |task| {
+            task.leases = LeaseSummary::default();
+        });
+        if let Err(err) = self.finish(id, &task.spec).await {
+            tracing::warn!(task = id, error = %err, "cancelled task cleanup failed");
+        }
+        self.inner.metrics.inc_tasks_cancelled();
+        tracing::info!(task = id, "task cancelled");
+        self.inner
+            .store
+            .get(id)
+            .ok_or_else(|| HocketError::UnknownTask(id.to_string()))
+    }
+
     /// Stop admission and abort every in-flight task, releasing all leases.
     pub async fn shutdown(&self) {
         let _ = self.inner.shutdown_tx.send(true);
@@ -240,10 +308,11 @@ impl TaskScheduler {
         }
         let handles: Vec<JoinHandle<()>> = {
             let mut guard = lock(&self.inner.handles);
-            std::mem::take(&mut *guard)
+            guard.drain().map(|(_, handle)| handle).collect()
         };
         for handle in handles {
             handle.abort();
+            let _ = handle.await;
         }
     }
 
@@ -273,14 +342,26 @@ impl TaskScheduler {
             let Some(task) = self.inner.store.get(&id) else {
                 continue;
             };
+            if task.state != TaskState::Admitted {
+                // Cancelled while it was queued or between pop and admission.
+                continue;
+            }
             if let Err(err) = self.check_admission(&task.spec) {
                 self.fail_task(&id, &err.to_string());
                 continue;
             }
 
-            let leases = loop {
+            let leases: Option<(Lease, Lease)> = loop {
+                let still_admitted = self
+                    .inner
+                    .store
+                    .get(&id)
+                    .is_some_and(|current| current.state == TaskState::Admitted);
+                if !still_admitted {
+                    break None;
+                }
                 if let Some(pair) = self.inner.ledger.try_acquire_compute() {
-                    break pair;
+                    break Some(pair);
                 }
                 if self.is_shutdown() {
                     return;
@@ -295,11 +376,14 @@ impl TaskScheduler {
                     }
                 }
             };
+            let Some((cpu, io)) = leases else {
+                continue;
+            };
 
-            let handle = tokio::spawn(self.clone().run_task(id, leases.0, leases.1));
+            let handle = tokio::spawn(self.clone().run_task(id.clone(), cpu, io));
             let mut handles = lock(&self.inner.handles);
-            handles.retain(|handle| !handle.is_finished());
-            handles.push(handle);
+            handles.retain(|_, handle| !handle.is_finished());
+            handles.insert(id, handle);
         }
     }
 
@@ -324,16 +408,24 @@ impl TaskScheduler {
         leases.release_all();
         self.record_leases(&id, &leases);
 
-        match outcome {
-            Ok(()) => match self.inner.store.transition(&id, TaskState::Completed) {
-                Ok(_) => {
-                    self.inner.metrics.inc_tasks_completed();
-                    tracing::info!(task = %id, "task completed");
-                }
+        let cancelled = self
+            .inner
+            .store
+            .get(&id)
+            .is_some_and(|task| task.state == TaskState::Cancelled);
+        if !cancelled {
+            match outcome {
+                Ok(()) => match self.inner.store.transition(&id, TaskState::Completed) {
+                    Ok(_) => {
+                        self.inner.metrics.inc_tasks_completed();
+                        tracing::info!(task = %id, "task completed");
+                    }
+                    Err(err) => self.fail_task(&id, &err.to_string()),
+                },
                 Err(err) => self.fail_task(&id, &err.to_string()),
-            },
-            Err(err) => self.fail_task(&id, &err.to_string()),
+            }
         }
+        lock(&self.inner.handles).remove(&id);
     }
 
     /// Provision, run every command and take the optional LLM step.
@@ -613,16 +705,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_provider_fails_at_admission() {
+    async fn unknown_provider_is_rejected_at_submit() {
         let (scheduler, _dir) = harness(2, 2);
         let mut bad = spec(&[], 50);
         bad.llm_provider = "nope".to_string();
-        let id = scheduler.submit(bad).expect("submit");
-        let task = scheduler
-            .wait_for_state(&id, TaskState::Failed, Duration::from_secs(20))
-            .await
-            .expect("failed");
-        assert!(task.error.as_deref().unwrap_or_default().contains("nope"));
+        let err = scheduler.submit(bad).expect_err("unknown provider");
+        assert!(matches!(err, HocketError::UnknownProvider(_)));
+        assert!(err.to_string().contains("nope"));
         scheduler.shutdown().await;
     }
 
@@ -683,6 +772,45 @@ mod tests {
             .wait_for_state(&second, TaskState::Completed, Duration::from_secs(20))
             .await
             .expect("second completes");
+        scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancel_admitted_task_marks_cancelled() {
+        let (scheduler, _dir) = harness(0, 0);
+        let id = scheduler.submit(spec(&[], 0)).expect("submit");
+        let task = scheduler.cancel(&id).await.expect("cancel");
+        assert_eq!(task.state, TaskState::Cancelled);
+        assert!(!task.leases.cpu);
+        assert!(!task.leases.io);
+        assert!(task.leases.llm_streams.is_empty());
+        assert_eq!(scheduler.metrics_snapshot().tasks_cancelled, 1);
+        assert!(matches!(
+            scheduler.cancel(&id).await,
+            Err(HocketError::NotCancellable { .. })
+        ));
+        scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancel_suspended_task_releases_llm_lease() {
+        let (scheduler, _dir) = harness(1, 1);
+        let id = scheduler.submit(spec(&[], 10_000)).expect("submit");
+        scheduler
+            .wait_for_state(&id, TaskState::SuspendedLlm, Duration::from_secs(20))
+            .await
+            .expect("suspended");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while scheduler.ledger().llm().used("mock") == 0 {
+            assert!(std::time::Instant::now() < deadline, "llm lease never held");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let task = scheduler.cancel(&id).await.expect("cancel");
+        assert_eq!(task.state, TaskState::Cancelled);
+        assert_eq!(scheduler.ledger().llm().used("mock"), 0);
+        assert_eq!(scheduler.ledger().cpu_used(), 0);
+        assert_eq!(scheduler.ledger().io_used(), 0);
+        assert_eq!(scheduler.metrics_snapshot().tasks_cancelled, 1);
         scheduler.shutdown().await;
     }
 

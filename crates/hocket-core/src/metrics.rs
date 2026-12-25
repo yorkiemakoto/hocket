@@ -20,6 +20,7 @@ struct Counters {
     llm_queue_waits: AtomicU64,
     tasks_completed: AtomicU64,
     tasks_failed: AtomicU64,
+    tasks_cancelled: AtomicU64,
 }
 
 impl Metrics {
@@ -60,6 +61,11 @@ impl Metrics {
         self.inner.tasks_failed.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// A task was cancelled.
+    pub fn inc_tasks_cancelled(&self) {
+        self.inner.tasks_cancelled.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Number of duplicate calls that joined a leader.
     pub fn singleflight_hits(&self) -> u64 {
         self.inner.singleflight_hits.load(Ordering::Relaxed)
@@ -88,6 +94,11 @@ impl Metrics {
     /// Number of failed tasks.
     pub fn tasks_failed(&self) -> u64 {
         self.inner.tasks_failed.load(Ordering::Relaxed)
+    }
+
+    /// Number of cancelled tasks.
+    pub fn tasks_cancelled(&self) -> u64 {
+        self.inner.tasks_cancelled.load(Ordering::Relaxed)
     }
 }
 
@@ -128,6 +139,8 @@ pub struct MetricsSnapshot {
     pub tasks_completed: u64,
     /// Failed tasks.
     pub tasks_failed: u64,
+    /// Cancelled tasks.
+    pub tasks_cancelled: u64,
 }
 
 #[cfg(test)]
