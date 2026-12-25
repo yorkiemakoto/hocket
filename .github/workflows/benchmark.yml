@@ -31,6 +31,27 @@ jobs:
         if: ${{ github.event_name == 'schedule' || inputs.toolchains }}
         continue-on-error: true
         run: scripts/bench-tools.sh
+      - name: Prepare a container runtime for the comparison row
+        if: ${{ github.event_name == 'schedule' || inputs.toolchains }}
+        continue-on-error: true
+        run: |
+          # hocket-bench measures a container runtime only when one of its
+          # candidate images is already local, and it prefers podman over
+          # docker. Pull the first candidate with every runtime on the runner,
+          # and drop the image again from any runtime that cannot run it, so
+          # the suite falls through to one that can.
+          image=docker.io/library/alpine:latest
+          for bin in podman docker; do
+            command -v "$bin" >/dev/null 2>&1 || continue
+            if ! "$bin" pull "$image"; then
+              echo "$bin: pull failed, the comparison table may omit the container row"
+              continue
+            fi
+            if ! "$bin" run --rm "$image" /bin/true; then
+              echo "$bin: cannot run the image, removing it so the suite skips this runtime"
+              "$bin" rmi -f "$image" || true
+            fi
+          done
       - name: Build the suite
         run: cargo build -p hocket-bench --release --locked
       - name: Run the suite
