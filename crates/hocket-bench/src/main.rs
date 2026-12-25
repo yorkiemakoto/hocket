@@ -1435,7 +1435,7 @@ const TRADE_OFFS: [(&str, &str, &str, &str, &str); 7] = [
         "browser WASM, not built for server isolation",
         "virtual filesystem",
         "none",
-        "one Deno process",
+        "one JavaScript runtime process",
     ),
     (
         "Sandboxing service (Daytona, E2B, Modal)",
@@ -1507,6 +1507,25 @@ async fn scenario_compare(quick: bool) -> String {
     assert_eq!(density.suspended, waiting, "every task must be parked");
     let python = python_subprocess_latency(n).await;
     let container = container_measurements(container_n, rounds).await;
+    let tools = bench_tools();
+    let mut measured: Vec<Measured> = Vec::new();
+    let mut unavailable: Vec<String> = Vec::new();
+    let monty_idle = if quick { 2 } else { 3 };
+    let monty_pool = if quick { 3 } else { 5 };
+    let wasi_n = if quick { 5 } else { 10 };
+    let pyodide_n = if quick { 3 } else { 6 };
+    match monty_measurements(&tools, n, monty_idle, monty_pool, rounds).await {
+        Ok(rows) => measured.extend(rows),
+        Err(reason) => unavailable.push(format!("OSS Monty ({reason})")),
+    }
+    match wasi_measurements(&tools, wasi_n, rounds).await {
+        Ok(row) => measured.push(row),
+        Err(reason) => unavailable.push(format!("WASI / wasmtime ({reason})")),
+    }
+    match pyodide_measurements(&tools, pyodide_n, rounds).await {
+        Ok(row) => measured.push(row),
+        Err(reason) => unavailable.push(format!("Pyodide ({reason})")),
+    }
 
     let waiting_cell = match density.rss_per_task_kib {
         Some(rss) if rss >= 0.5 => format!("{rss:.1} KiB resident, one worktree dir"),
@@ -1562,6 +1581,24 @@ async fn scenario_compare(quick: bool) -> String {
         ]);
     }
 
+    let mut how_lines: Vec<(String, String)> = Vec::new();
+    for row in &measured {
+        let mut cells = vec![row.label.clone()];
+        cells.extend(row.cells.iter().cloned());
+        rows.push(cells);
+        match how_lines.iter_mut().find(|(_, how)| *how == row.how) {
+            Some((labels, _)) => {
+                let short = row
+                    .label
+                    .split_once(", ")
+                    .map_or(row.label.as_str(), |(_, rest)| rest);
+                labels.push_str("; ");
+                labels.push_str(short);
+            }
+            None => how_lines.push((row.label.clone(), row.how.clone())),
+        }
+    }
+
     let mut out = String::new();
     out.push_str("## 7. Comparison with other ways of running agent code\n\n");
     out.push_str(
@@ -1591,6 +1628,27 @@ async fn scenario_compare(quick: bool) -> String {
          that reuses freed memory reads close to zero.\n\n"
     ));
 
+    out.push_str(
+        "The competitor rows follow Monty's definitions, so they can be read against the \
+         published table below: new workspace is one fresh sandbox plus one trivial command, and \
+         ten commands is ten commands against a sandbox that already exists. Hocket's own ten \
+         commands includes creating its workspace, so it is not the same shape. Their resident \
+         figures are whole-process RSS, shared pages included, which is not comparable with \
+         Hocket's process delta.\n\n",
+    );
+    if !how_lines.is_empty() {
+        out.push_str("How the competitor rows were measured:\n\n");
+        for (label, how) in &how_lines {
+            out.push_str(&format!("- **{label}**: {how}\n"));
+        }
+        out.push('\n');
+    }
+    if !unavailable.is_empty() {
+        out.push_str(&format!(
+            "Not measured on this host: {}. Run scripts/bench-tools.sh to install them.\n\n",
+            unavailable.join(", ")
+        ));
+    }
     out.push_str("### Published by Pydantic Monty\n\n");
     out.push_str(
         "Monty's own comparison page, measured 2026-09-03 on an Apple M3 Max unless a row says \
@@ -1621,6 +1679,10 @@ async fn scenario_compare(quick: bool) -> String {
         &published,
     ));
 
+    out.push_str(
+        "\nOSS Monty, WASI / wasmtime and Pyodide are measured on this host as well. The numbers \
+         differ because the versions, the harness and the hardware differ.\n",
+    );
     out.push_str("\n### Published hosted sandbox cold starts\n\n");
     out.push_str(
         "Median time from the create call to the first command result, 1,200 starts per \
@@ -1800,6 +1862,313 @@ async fn hocket_density(root: &Path, repo: &Path, tasks: usize) -> Density {
         rss_per_task_kib,
     }
 }
+/// One competitor toolchain, measured on this host.
+struct Measured {
+    label: String,
+    cells: Vec<String>,
+    how: String,
+}
+
+/// Where the optional toolchains and their drivers live.
+struct BenchTools {
+    tools: PathBuf,
+    scripts: PathBuf,
+}
+
+fn bench_tools() -> BenchTools {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tools = match std::env::var("HOCKET_BENCH_TOOLS") {
+        Ok(dir) => PathBuf::from(dir),
+        Err(_) => {
+            let local = PathBuf::from("target/bench-tools");
+            if local.join("venv/bin/python").exists() {
+                local
+            } else {
+                let from_manifest = manifest.join("../../target/bench-tools");
+                if from_manifest.join("venv/bin/python").exists() {
+                    from_manifest
+                } else {
+                    local
+                }
+            }
+        }
+    };
+    let scripts = match std::env::var("HOCKET_BENCH_SCRIPTS") {
+        Ok(dir) => PathBuf::from(dir),
+        Err(_) => {
+            let from_manifest = manifest.join("../../scripts/bench");
+            if from_manifest.join("monty_latency.py").exists() {
+                from_manifest
+            } else {
+                PathBuf::from("scripts/bench")
+            }
+        }
+    };
+    BenchTools { tools, scripts }
+}
+
+/// The key=value lines a driver prints.
+fn driver_fields(text: &str) -> HashMap<String, String> {
+    text.lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
+        .collect()
+}
+
+/// Comma separated milliseconds, in the suite's own statistics.
+fn field_samples(fields: &HashMap<String, String>, key: &str) -> Option<Stats> {
+    let raw = fields.get(key)?;
+    let samples: Vec<Duration> = raw
+        .split(',')
+        .filter_map(|part| part.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| Duration::from_secs_f64(value / 1000.0))
+        .collect();
+    if samples.is_empty() {
+        None
+    } else {
+        Some(Stats::new(samples))
+    }
+}
+
+/// A median in the units the table uses; small numbers keep their decimals.
+fn ms_cell(stats: Option<&Stats>) -> String {
+    match stats {
+        Some(stats) => {
+            let value = ms(stats.p50());
+            if value < 1.0 {
+                format!("{value:.2} ms")
+            } else if value < 100.0 {
+                format!("{value:.1} ms")
+            } else {
+                format!("{value:.0} ms")
+            }
+        }
+        None => "not measured".to_string(),
+    }
+}
+
+/// Run one driver; the error carries why the row cannot be shown.
+async fn run_driver(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+) -> std::result::Result<HashMap<String, String>, String> {
+    let output = tokio::time::timeout(
+        timeout,
+        tokio::process::Command::new(program).args(args).output(),
+    )
+    .await
+    .map_err(|_| "the driver timed out".to_string())?
+    .map_err(|error| format!("{program} could not be started: {error}"))?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let fields = driver_fields(&text);
+    if fields.get("status").map(String::as_str) != Some("ok") {
+        return Err(fields
+            .get("reason")
+            .cloned()
+            .unwrap_or_else(|| "the driver reported no measurement".to_string()));
+    }
+    Ok(fields)
+}
+
+/// OSS Monty: a pool that is idle, a pool that is busy, and a pool that is new.
+async fn monty_measurements(
+    tools: &BenchTools,
+    samples: usize,
+    idle: usize,
+    pool: usize,
+    rounds: usize,
+) -> std::result::Result<Vec<Measured>, String> {
+    let program = tools
+        .tools
+        .join("venv/bin/python")
+        .to_string_lossy()
+        .to_string();
+    let args = vec![
+        tools
+            .scripts
+            .join("monty_latency.py")
+            .to_string_lossy()
+            .to_string(),
+        "--samples".to_string(),
+        samples.to_string(),
+        "--idle-samples".to_string(),
+        idle.to_string(),
+        "--pool-samples".to_string(),
+        pool.to_string(),
+        "--rounds".to_string(),
+        rounds.to_string(),
+    ];
+    let fields = run_driver(&program, &args, Duration::from_secs(300)).await?;
+    let version = fields
+        .get("version")
+        .cloned()
+        .unwrap_or_else(|| "unknown version".to_string());
+    let agent_run = field_samples(&fields, "agent_run_samples_ms");
+    let suspend = field_samples(&fields, "suspend_samples_ms");
+    let waiting = fields
+        .get("waiting_detail")
+        .cloned()
+        .unwrap_or_else(|| "not measured".to_string());
+    let how = format!(
+        "pool.checkout() plus feed_run('1 + 1'), and the idle row sleeps one second before \
+         each checkout while the new pool row creates Monty() first; ten commands is ten \
+         feed_run calls on one session; suspend plus resume is session.dump() plus \
+         load_session() on a fresh session ({})",
+        fields.get("suspend_detail").cloned().unwrap_or_default()
+    );
+
+    let mut rows = Vec::new();
+    let mut first = true;
+    for (label, key) in [
+        (
+            format!("OSS Monty {version}, pool idle 1 s"),
+            "idle_sandbox_samples_ms",
+        ),
+        (
+            format!("OSS Monty {version}, pool open, back to back"),
+            "new_sandbox_samples_ms",
+        ),
+        (
+            format!("OSS Monty {version}, new pool"),
+            "new_pool_samples_ms",
+        ),
+    ] {
+        let Some(new_sandbox) = field_samples(&fields, key) else {
+            continue;
+        };
+        let cells = if first {
+            vec![
+                ms_cell(Some(&new_sandbox)),
+                ms_cell(agent_run.as_ref()),
+                ms_cell(suspend.as_ref()),
+                waiting.clone(),
+            ]
+        } else {
+            vec![
+                ms_cell(Some(&new_sandbox)),
+                "the same".to_string(),
+                "the same".to_string(),
+                "the same".to_string(),
+            ]
+        };
+        first = false;
+        rows.push(Measured {
+            label,
+            cells,
+            how: how.clone(),
+        });
+    }
+    if rows.is_empty() {
+        return Err("the driver reported no samples".to_string());
+    }
+    Ok(rows)
+}
+
+/// CPython on WASI, one instance per command.
+async fn wasi_measurements(
+    tools: &BenchTools,
+    samples: usize,
+    rounds: usize,
+) -> std::result::Result<Measured, String> {
+    let program = tools
+        .tools
+        .join("venv/bin/python")
+        .to_string_lossy()
+        .to_string();
+    let args = vec![
+        tools
+            .scripts
+            .join("wasi_latency.py")
+            .to_string_lossy()
+            .to_string(),
+        "--wasm".to_string(),
+        tools
+            .tools
+            .join("cpython-wasi/python.wasm")
+            .to_string_lossy()
+            .to_string(),
+        "--samples".to_string(),
+        samples.to_string(),
+        "--rounds".to_string(),
+        rounds.to_string(),
+    ];
+    let fields = run_driver(&program, &args, Duration::from_secs(600)).await?;
+    let new_sandbox = field_samples(&fields, "new_sandbox_samples_ms")
+        .ok_or_else(|| "the driver reported no samples".to_string())?;
+    let agent_run = field_samples(&fields, "agent_run_samples_ms");
+    Ok(Measured {
+        label: format!(
+            "WASI, {}",
+            fields.get("version").cloned().unwrap_or_default()
+        ),
+        cells: vec![
+            ms_cell(Some(&new_sandbox)),
+            ms_cell(agent_run.as_ref()),
+            "not applicable".to_string(),
+            fields
+                .get("waiting_detail")
+                .cloned()
+                .unwrap_or_else(|| "not measured".to_string()),
+        ],
+        how: format!(
+            "python.wasm precompiled to .cwasm, then one instance per command: {}",
+            fields.get("phases_detail").cloned().unwrap_or_default()
+        ),
+    })
+}
+
+/// Pyodide on Node: a child process per new sandbox, evaluations in one process.
+async fn pyodide_measurements(
+    tools: &BenchTools,
+    samples: usize,
+    rounds: usize,
+) -> std::result::Result<Measured, String> {
+    let program = std::env::var("HOCKET_BENCH_NODE").unwrap_or_else(|_| "node".to_string());
+    let args = vec![
+        tools
+            .scripts
+            .join("pyodide_latency.mjs")
+            .to_string_lossy()
+            .to_string(),
+        "--pyodide".to_string(),
+        tools
+            .tools
+            .join("pyodide/node_modules/pyodide")
+            .to_string_lossy()
+            .to_string(),
+        "--samples".to_string(),
+        samples.to_string(),
+        "--rounds".to_string(),
+        rounds.to_string(),
+    ];
+    let fields = run_driver(&program, &args, Duration::from_secs(600)).await?;
+    let new_sandbox = field_samples(&fields, "new_sandbox_samples_ms")
+        .ok_or_else(|| "the driver reported no samples".to_string())?;
+    let agent_run = field_samples(&fields, "agent_run_samples_ms");
+    Ok(Measured {
+        label: fields
+            .get("version")
+            .cloned()
+            .unwrap_or_else(|| "Pyodide".to_string()),
+        cells: vec![
+            ms_cell(Some(&new_sandbox)),
+            ms_cell(agent_run.as_ref()),
+            "not applicable".to_string(),
+            fields
+                .get("waiting_detail")
+                .cloned()
+                .unwrap_or_else(|| "not measured".to_string()),
+        ],
+        how: format!(
+            "one child process per new sandbox, timed from spawn to exit, which loads Pyodide \
+             and evaluates 1 + 1; ten commands is ten evaluations with {}",
+            fields.get("globals_detail").cloned().unwrap_or_default()
+        ),
+    })
+}
+
 /// A no-isolation baseline: one interpreter start per command.
 async fn python_subprocess_latency(n: usize) -> Option<Stats> {
     let mut samples = Vec::with_capacity(n + 1);
