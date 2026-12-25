@@ -40,13 +40,14 @@ cargo test --all
 CI runs the same four gates on every push and pull request, on Linux; see
 [CI](#ci).
 
-71 tests: 54 unit tests in `hocket-core`, four in `hocketd` and thirteen
+80 tests: 59 unit tests in `hocket-core`, four in `hocketd` and seventeen
 integration tests. Integration tests in `tests/`:
 
 | Test | Asserts |
 | --- | --- |
 | `suspend_releases_cpu_slot` | `cpu_used == 0` and one LLM stream while `SuspendedLlm`; `cpu_used > 0` after resume |
 | `llm_quota_queue` | `max_streams = 2` with three tasks: the third queues, then enters after one release |
+| `llm_step_leases` | a hanging client times out and frees the stream, a client error frees every lease, no lease is held while `llm.txt` is written, and no snapshot disagrees with its lease summary |
 | `worktree_isolation` | files created in two worktrees are mutually invisible (gix and git CLI) |
 | `command_output_persisted` | output is readable through `/v1/tasks/{id}/logs/{stdout,stderr}` and missing logs return a 404 problem |
 | `singleflight_dedup` | two tasks with the same (command, cwd) execute once, hits increase |

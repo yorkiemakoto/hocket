@@ -892,6 +892,7 @@ fn build_rig(config: RigConfig<'_>, llm: Arc<dyn LlmClient>) -> Rig {
             worktrees_root,
             outputs_root,
             command_timeout: Duration::from_secs(30),
+            llm_timeout: Duration::from_secs(30),
         },
         Backends {
             worktree,

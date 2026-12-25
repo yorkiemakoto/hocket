@@ -41,6 +41,9 @@ pub enum HocketError {
     /// A command exceeded its timeout and was killed.
     #[error("command timed out after {0} ms")]
     Timeout(u64),
+    /// An LLM call outlived `SchedulerConfig::llm_timeout` and was cancelled.
+    #[error("llm call timed out after {0} ms")]
+    LlmTimeout(u64),
     /// The LLM client failed.
     #[error("llm error: {0}")]
     Llm(String),

@@ -203,6 +203,28 @@ impl TaskStore {
         Ok(())
     }
 
+    /// Like [`TaskStore::update`], but the closure may fail.
+    ///
+    /// The closure runs against a copy and the result is committed only when it
+    /// returns `Ok`, so a rejected change never publishes a half applied
+    /// snapshot. A state transition and a lease change therefore land in one
+    /// snapshot: no reader can observe a state that disagrees with the leases.
+    pub fn update_with(&self, id: &str, f: impl FnOnce(&mut Task) -> Result<()>) -> Result<()> {
+        let snapshot = {
+            let mut guard = self.write();
+            let task = guard
+                .get_mut(id)
+                .ok_or_else(|| HocketError::UnknownTask(id.to_string()))?;
+            let mut next = task.clone();
+            f(&mut next)?;
+            next.updated_at = now_ms();
+            *task = next.clone();
+            next
+        };
+        self.publish(snapshot);
+        Ok(())
+    }
+
     /// Apply a validated state transition.
     pub fn transition(&self, id: &str, next: TaskState) -> Result<TaskState> {
         let (state, snapshot) = {
@@ -468,6 +490,49 @@ mod tests {
         assert_eq!(task.error.as_deref(), Some("boom"));
         assert_eq!(store.counts().failed, 1);
         assert!(store.get("missing").is_none());
+    }
+
+    #[test]
+    fn update_with_commits_atomically_or_not_at_all() {
+        let store = TaskStore::new();
+        let id = "t-atomic".to_string();
+        store.insert(Task::new(id.clone(), spec()));
+        let mut events = store.subscribe();
+
+        // A rejected change leaves the task untouched and publishes nothing.
+        let err = store
+            .update_with(&id, |task| {
+                task.state = task.state.transition(TaskState::Completed)?;
+                task.leases.cpu = true;
+                Ok(())
+            })
+            .expect_err("Admitted -> Completed is illegal");
+        assert!(matches!(err, HocketError::InvalidTransition { .. }));
+        let task = store.get(&id).expect("task");
+        assert_eq!(task.state, TaskState::Admitted);
+        assert_eq!(task.leases, crate::model::LeaseSummary::default());
+        assert!(
+            events.try_recv().is_err(),
+            "a rejected change publishes no snapshot"
+        );
+
+        // A state change and a lease change land in the same snapshot.
+        store
+            .update_with(&id, |task| {
+                task.state = task.state.transition(TaskState::Provisioning)?;
+                task.leases.cpu = true;
+                task.leases.io = true;
+                Ok(())
+            })
+            .expect("valid transition");
+        let published = events.try_recv().expect("one snapshot");
+        assert_eq!(published.state, TaskState::Provisioning);
+        assert!(published.leases.cpu && published.leases.io);
+        assert_eq!(store.get(&id).expect("task").state, TaskState::Provisioning);
+        assert!(matches!(
+            store.update_with("missing", |_| Ok(())),
+            Err(HocketError::UnknownTask(_))
+        ));
     }
 
     #[tokio::test]

@@ -113,10 +113,12 @@ cancelled, so it includes suspended and queued tasks), `suspended_tasks`,
 | `--io-slots` | `2` | I/O slots shared by all tasks |
 | `--llm-provider NAME=MAX` | `mock=2` when none given | Per provider stream quota, repeatable |
 | `--command-timeout-ms` | `120000` | Per command timeout |
+| `--llm-timeout-ms` | `300000` | Timeout for one LLM call; the simulated `llm_wait_ms` is not part of it |
 | `--worktree-backend` | `auto` | `auto`, `gix`, `git-cli` or `plain` |
 | `--enable-mcp` | off | Mount the stateless MCP endpoint at `/mcp` |
 
-`--cpu-slots`, `--io-slots`, `--command-timeout-ms` must be at least 1 and
+`--cpu-slots`, `--io-slots`, `--command-timeout-ms` and `--llm-timeout-ms`
+must be at least 1 and
 `--llm-provider` names must be non-empty, unique and have a positive count.
 Logging follows `RUST_LOG` through `tracing_subscriber`. `Ctrl-C` and `SIGTERM`
 stop admission, abort in-flight tasks and release every lease.
