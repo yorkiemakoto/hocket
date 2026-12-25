@@ -15,7 +15,7 @@ use hocket_core::{
     IsolationBackend, LlmClient, MockLlmClient, NoopBackend, Result, SchedulerConfig, Task, TaskId,
     TaskScheduler, TaskSpec, TaskState, TokioCommandExecutor, WorktreeBackend, WorktreeKind,
 };
-use hocketd::AppState;
+use hocketd::{AppState, TaskResource};
 
 /// How long tests wait for a state or a condition.
 pub const WAIT: Duration = Duration::from_secs(30);
@@ -459,12 +459,17 @@ impl WorktreeBackend for GatedRemoveWorktree {
 
 /// Start the daemon on an ephemeral port and return its base URL.
 pub async fn spawn_server(scheduler: TaskScheduler) -> (String, tokio::task::JoinHandle<()>) {
+    spawn_server_with_state(AppState::new(scheduler)).await
+}
+
+/// Start the daemon with explicit state (for example MCP enabled).
+pub async fn spawn_server_with_state(state: AppState) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let handle = tokio::spawn(async move {
-        hocketd::serve_listener(listener, AppState { scheduler })
+        hocketd::serve_listener(listener, state)
             .await
             .expect("serve");
     });
@@ -476,23 +481,23 @@ pub fn http_client() -> reqwest::Client {
     reqwest::Client::new()
 }
 
-/// POST /tasks and return the new task id.
+/// POST /v1/tasks and return the new task id.
 pub async fn submit_http(client: &reqwest::Client, base: &str, spec: &TaskSpec) -> TaskId {
     let response = client
-        .post(format!("{base}/tasks"))
+        .post(format!("{base}/v1/tasks"))
         .json(spec)
         .send()
         .await
-        .expect("post /tasks");
-    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+        .expect("post /v1/tasks");
+    assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
     let body: hocketd::CreateTaskResponse = response.json().await.expect("json");
     body.id
 }
 
-/// GET /tasks/{id}.
-pub async fn get_task_http(client: &reqwest::Client, base: &str, id: &str) -> Task {
+/// GET /v1/tasks/{id}.
+pub async fn get_task_http(client: &reqwest::Client, base: &str, id: &str) -> TaskResource {
     client
-        .get(format!("{base}/tasks/{id}"))
+        .get(format!("{base}/v1/tasks/{id}"))
         .send()
         .await
         .expect("get task")
@@ -501,24 +506,24 @@ pub async fn get_task_http(client: &reqwest::Client, base: &str, id: &str) -> Ta
         .expect("json")
 }
 
-/// Poll GET /tasks/{id} until the task reaches a state.
+/// Poll GET /v1/tasks/{id} until the task reaches a state.
 pub async fn wait_for_state_http(
     client: &reqwest::Client,
     base: &str,
     id: &str,
     state: TaskState,
-) -> Task {
+) -> TaskResource {
     let deadline = Instant::now() + WAIT;
     loop {
         let task = get_task_http(client, base, id).await;
-        if task.state == state {
+        if task.status.state == state {
             return task;
         }
         assert!(
-            !task.state.is_terminal(),
+            !task.status.state.is_terminal(),
             "task {id} ended in {} while waiting for {state}: {:?}",
-            task.state,
-            task.error
+            task.status.state,
+            task.status.error
         );
         assert!(
             Instant::now() < deadline,

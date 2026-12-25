@@ -1,0 +1,799 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Hocket API",
+    "version": "0.1.0",
+    "description": "HTTP API for the Hocket single-host agent execution kernel. All business errors use RFC 9457 problem details with `application/problem+json`. Task resources separate immutable `spec` from mutable `status` and expose logs through a resource endpoint rather than host-local paths."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8787"
+    }
+  ],
+  "paths": {
+    "/v1/tasks": {
+      "get": {
+        "summary": "List tasks",
+        "operationId": "listTasks",
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/TaskState"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Opaque cursor from a previous response's next_cursor."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Tasks in creation order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Submit a task",
+        "description": "Validates and queues a task. Returns 202 Accepted with a Location header. Replaying the same Idempotency-Key with the same body returns the original task id and state; reusing it with a different body returns 409.",
+        "operationId": "createTask",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 255
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TaskSpec"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Task accepted",
+            "headers": {
+              "Location": {
+                "description": "URL of the created task resource",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateTaskResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/tasks/{id}": {
+      "get": {
+        "summary": "Get a task",
+        "operationId": "getTask",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Task resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskResource"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/tasks/{id}/cancel": {
+      "post": {
+        "summary": "Cancel a task",
+        "description": "Removes an admitted task from the queue or aborts an in-flight task, awaits lease release, and cleans up the worktree unless keep_worktree was true. Terminal tasks return 409.",
+        "operationId": "cancelTask",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cancelled task resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskResource"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/tasks/{id}/resume": {
+      "post": {
+        "summary": "Resume a task in SuspendedTool (reserved)",
+        "description": "Reserved for tool/human approval. No pipeline step enters SuspendedTool yet, so a SuspendedTool task returns 501 and any other non-terminal state returns 409.",
+        "operationId": "resumeTask",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "404": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/tasks/{id}/events": {
+      "get": {
+        "summary": "Stream task status events (SSE)",
+        "description": "text/event-stream. Each `event: task` carries a JSON TaskResource as `data`; the stream ends after the terminal state is emitted.",
+        "operationId": "streamTaskEvents",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Server-sent event stream of TaskResource snapshots",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/tasks/{id}/logs/{stream}": {
+      "get": {
+        "summary": "Read task logs",
+        "operationId": "getTaskLog",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "stream",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "stdout",
+                "stderr",
+                "llm"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Captured output",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/healthz": {
+      "get": {
+        "summary": "Health check",
+        "operationId": "healthz",
+        "responses": {
+          "200": {
+            "description": "Daemon is serving",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "summary": "Scheduler metrics snapshot",
+        "operationId": "getMetrics",
+        "responses": {
+          "200": {
+            "description": "Metrics snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetricsSnapshot"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "summary": "OpenAPI document",
+        "operationId": "getOpenApi",
+        "responses": {
+          "200": {
+            "description": "This OpenAPI 3.1 document",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/mcp": {
+      "post": {
+        "summary": "Stateless MCP JSON-RPC endpoint (optional)",
+        "description": "Mounted only when the daemon is started with MCP enabled (`--enable-mcp`). Stateless Streamable HTTP JSON-RPC 2.0: supports initialize, ping, tools/list and tools/call with tools hocket_submit_task, hocket_get_task, hocket_list_tasks, hocket_cancel_task, hocket_get_task_logs and hocket_get_metrics. Notifications return 202 Accepted with an empty body.",
+        "operationId": "mcpJsonRpc",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "JSON-RPC response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Notification accepted"
+          },
+          "400": {
+            "description": "Malformed JSON body (JSON-RPC parse error payload)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "TaskState": {
+        "type": "string",
+        "enum": [
+          "admitted",
+          "provisioning",
+          "running",
+          "suspended_llm",
+          "suspended_tool",
+          "completed",
+          "failed",
+          "cancelled"
+        ]
+      },
+      "TaskSpec": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Path to the git repository."
+          },
+          "base_ref": {
+            "type": "string",
+            "default": "HEAD"
+          },
+          "commands": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "llm_provider": {
+            "type": "string",
+            "default": "mock"
+          },
+          "llm_wait_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0
+          },
+          "keep_worktree": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "required": [
+          "repo",
+          "base_ref",
+          "commands",
+          "llm_provider",
+          "llm_wait_ms",
+          "keep_worktree"
+        ],
+        "additionalProperties": false
+      },
+      "LeaseSummary": {
+        "type": "object",
+        "properties": {
+          "cpu": {
+            "type": "boolean"
+          },
+          "io": {
+            "type": "boolean"
+          },
+          "llm_streams": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "cpu",
+          "io",
+          "llm_streams"
+        ]
+      },
+      "TaskStatus": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "$ref": "#/components/schemas/TaskState"
+          },
+          "leases": {
+            "$ref": "#/components/schemas/LeaseSummary"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "state",
+          "leases",
+          "created_at",
+          "updated_at",
+          "error"
+        ]
+      },
+      "TaskResource": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "spec": {
+            "$ref": "#/components/schemas/TaskSpec"
+          },
+          "status": {
+            "$ref": "#/components/schemas/TaskStatus"
+          }
+        },
+        "required": [
+          "id",
+          "spec",
+          "status"
+        ]
+      },
+      "CreateTaskResponse": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/TaskState"
+          }
+        },
+        "required": [
+          "id",
+          "state"
+        ]
+      },
+      "ResumeResponse": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "state"
+        ]
+      },
+      "TaskListResponse": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TaskResource"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ]
+      },
+      "HealthResponse": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "ProblemDetails": {
+        "type": "object",
+        "description": "RFC 9457 problem details",
+        "properties": {
+          "type": {
+            "type": "string",
+            "format": "uri"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "instance": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail"
+        ]
+      },
+      "LlmProviderSnapshot": {
+        "type": "object",
+        "properties": {
+          "used": {
+            "type": "integer"
+          },
+          "max": {
+            "type": "integer"
+          },
+          "waiters": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "used",
+          "max",
+          "waiters"
+        ]
+      },
+      "MetricsSnapshot": {
+        "type": "object",
+        "properties": {
+          "active_tasks": {
+            "type": "integer"
+          },
+          "suspended_tasks": {
+            "type": "integer"
+          },
+          "queued_tasks": {
+            "type": "integer"
+          },
+          "cpu_slots_used": {
+            "type": "integer"
+          },
+          "cpu_slots_total": {
+            "type": "integer"
+          },
+          "io_slots_used": {
+            "type": "integer"
+          },
+          "io_slots_total": {
+            "type": "integer"
+          },
+          "llm_streams_used": {
+            "type": "integer"
+          },
+          "llm_streams_total": {
+            "type": "integer"
+          },
+          "llm_queue_waiters": {
+            "type": "integer"
+          },
+          "llm_providers": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/LlmProviderSnapshot"
+            }
+          },
+          "singleflight_hits": {
+            "type": "integer"
+          },
+          "singleflight_misses": {
+            "type": "integer"
+          },
+          "commands_executed": {
+            "type": "integer"
+          },
+          "llm_queue_waits": {
+            "type": "integer"
+          },
+          "tasks_completed": {
+            "type": "integer"
+          },
+          "tasks_failed": {
+            "type": "integer"
+          },
+          "tasks_cancelled": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "active_tasks",
+          "suspended_tasks",
+          "queued_tasks",
+          "cpu_slots_used",
+          "cpu_slots_total",
+          "io_slots_used",
+          "io_slots_total",
+          "llm_streams_used",
+          "llm_streams_total",
+          "llm_queue_waiters",
+          "llm_providers",
+          "singleflight_hits",
+          "singleflight_misses",
+          "commands_executed",
+          "llm_queue_waits",
+          "tasks_completed",
+          "tasks_failed",
+          "tasks_cancelled"
+        ]
+      }
+    }
+  }
+}

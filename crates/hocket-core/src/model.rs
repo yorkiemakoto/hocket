@@ -40,8 +40,19 @@ impl TaskSpec {
 
     /// Reject specs that can never run.
     pub fn validate(&self) -> Result<()> {
-        if self.base_ref.trim().is_empty() {
-            return Err(HocketError::Worktree("base_ref must not be empty".into()));
+        if self.repo.as_os_str().is_empty() {
+            return Err(HocketError::InvalidSpec("repo must not be empty".into()));
+        }
+        let base_ref = self.base_ref.trim();
+        if base_ref.is_empty() {
+            return Err(HocketError::InvalidSpec(
+                "base_ref must not be empty".into(),
+            ));
+        }
+        if base_ref.starts_with('-') {
+            return Err(HocketError::InvalidSpec(
+                "base_ref must not start with '-'".into(),
+            ));
         }
         if self.llm_wait_ms > 0 && self.llm_provider.trim().is_empty() {
             return Err(HocketError::UnknownProvider("<empty>".into()));
@@ -68,6 +79,8 @@ pub enum TaskState {
     Completed,
     /// Finished with an error.
     Failed,
+    /// Cancelled by the caller before completion.
+    Cancelled,
 }
 
 /// Which leases a task currently holds, mirrored into the task record.

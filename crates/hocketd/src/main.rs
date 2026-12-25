@@ -38,6 +38,9 @@ struct Args {
     /// Worktree backend: auto, gix, git-cli or plain.
     #[arg(long, default_value = "auto")]
     worktree_backend: String,
+    /// Mount the stateless MCP JSON-RPC endpoint at /mcp.
+    #[arg(long)]
+    enable_mcp: bool,
 }
 
 #[tokio::main]
@@ -47,6 +50,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
+    validate_args(&args)?;
     let kind = WorktreeKind::parse(&args.worktree_backend).ok_or_else(|| {
         format!(
             "unknown worktree backend {}: expected auto, gix, git-cli or plain",
@@ -70,16 +74,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         policy: Arc::new(AllowAllPolicy),
     };
     let scheduler = TaskScheduler::start(config, backends);
-    let state = AppState {
-        scheduler: scheduler.clone(),
-    };
+    let state = AppState::new(scheduler.clone()).with_mcp(args.enable_mcp);
 
     let listener = tokio::net::TcpListener::bind(args.addr).await?;
-    tracing::info!(addr = %listener.local_addr()?, "hocketd listening");
-    axum::serve(listener, router(state))
+    tracing::info!(
+        addr = %listener.local_addr()?,
+        mcp = args.enable_mcp,
+        "hocketd listening"
+    );
+    let served = axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown_signal())
-        .await?;
+        .await;
     scheduler.shutdown().await;
+    served?;
+    Ok(())
+}
+
+fn validate_args(args: &Args) -> Result<(), String> {
+    if args.cpu_slots == 0 {
+        return Err("--cpu-slots must be at least 1".to_string());
+    }
+    if args.io_slots == 0 {
+        return Err("--io-slots must be at least 1".to_string());
+    }
+    if args.command_timeout_ms == 0 {
+        return Err("--command-timeout-ms must be at least 1".to_string());
+    }
     Ok(())
 }
 
@@ -92,10 +112,20 @@ fn parse_providers(values: &[String]) -> Result<HashMap<String, usize>, String> 
         let (name, max) = value
             .split_once('=')
             .ok_or_else(|| format!("expected NAME=MAX, got {value}"))?;
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(format!("provider name must not be empty in {value}"));
+        }
         let max: usize = max
+            .trim()
             .parse()
             .map_err(|_| format!("invalid stream count in {value}"))?;
-        map.insert(name.to_string(), max);
+        if max == 0 {
+            return Err(format!("stream count must be at least 1 in {value}"));
+        }
+        if map.insert(name.to_string(), max).is_some() {
+            return Err(format!("duplicate provider in {value}"));
+        }
     }
     Ok(map)
 }
@@ -113,6 +143,38 @@ fn default_isolation() -> Arc<dyn IsolationBackend> {
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
     tracing::info!("shutdown signal received");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn providers_are_validated() {
+        let parsed = parse_providers(&["mock=2".to_string()]).unwrap();
+        assert_eq!(parsed.get("mock"), Some(&2));
+        assert!(parse_providers(&["mock=0".to_string()]).is_err());
+        assert!(parse_providers(&["=2".to_string()]).is_err());
+        assert!(parse_providers(&["mock=2".to_string(), "mock=3".to_string()]).is_err());
+    }
 }

@@ -50,3 +50,11 @@ path = "../../tests/metrics_exposes_suspended_count.rs"
 [[test]]
 name = "http_api"
 path = "../../tests/http_api.rs"
+
+[[test]]
+name = "api_v1"
+path = "../../tests/api_v1.rs"
+
+[[test]]
+name = "mcp_api"
+path = "../../tests/mcp_api.rs"

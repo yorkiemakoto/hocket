@@ -18,12 +18,23 @@ pub enum HocketError {
         state: TaskState,
         expected: TaskState,
     },
+    /// The task cannot be cancelled in its current state.
+    #[error("task {task} cannot be cancelled in state {state}")]
+    NotCancellable {
+        /// Task id.
+        task: String,
+        /// Current state.
+        state: TaskState,
+    },
     /// Filesystem or process I/O failed.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     /// Worktree creation or removal failed.
     #[error("worktree error: {0}")]
     Worktree(String),
+    /// The submitted task spec is invalid.
+    #[error("invalid task spec: {0}")]
+    InvalidSpec(String),
     /// A command could not be started, or exited with a failure.
     #[error("command error: {0}")]
     Command(String),
