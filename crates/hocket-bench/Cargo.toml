@@ -1,0 +1,17 @@
+[package]
+name = "hocket-bench"
+description = "Benchmark suite for the Hocket execution kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "hocket-bench"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = "0.1"
+hocket-core.workspace = true
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }

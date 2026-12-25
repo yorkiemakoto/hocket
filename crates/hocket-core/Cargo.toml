@@ -1,0 +1,26 @@
+[package]
+name = "hocket-core"
+description = "Domain model, ledger, scheduler and pluggable backends for the Hocket execution kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Skeleton cgroup v2 isolation backend (no extra dependencies).
+cgroup = []
+# Skeleton real HTTP LLM client (no request is sent, tests never call it).
+http-llm = []
+
+[dependencies]
+async-trait = "0.1.92"
+gix = { version = "0.91", features = ["worktree-mutation"] }
+nix = { version = "0.32.0", features = ["signal", "process"] }
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.20"
+tokio = { version = "1.53.4", features = ["full"] }
+tracing = "0.1.45"
+uuid = { version = "1.20.0", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

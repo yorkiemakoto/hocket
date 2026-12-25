@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hocket-core",
+    "crates/hocketd",
+    "crates/hocket-cli",
+    "crates/hocket-bench",
+    "crates/hocket-tests",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+hocket-core = { path = "crates/hocket-core", version = "0.1.0" }
+hocketd = { path = "crates/hocketd", version = "0.1.0" }
