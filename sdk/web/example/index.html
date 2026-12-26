@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hocket · Local task</title>
+<style>
+  body { max-width: 38rem; margin: 12vh auto; padding: 0 1.5rem; color: #192e2b; font: 1rem/1.6 system-ui; }
+  h1 { letter-spacing: -.04em; margin-bottom: 0; }
+  h2 { font-size: 1rem; margin-top: 2rem; }
+  button { border: 1px solid #0a6555; color: #0a6555; background: white; font: inherit;
+           padding: .5rem 1.25rem; border-radius: .4rem; cursor: pointer; }
+  #run { background: #0a6555; color: white; }
+  button:disabled { opacity: .45; cursor: default; }
+  pre { background: #f0f6f4; padding: 1rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+<main>
+  <h1>Run a local Hocket task</h1>
+  <p>The task prints a greeting in a temporary Git worktree and waits two seconds for the mock provider.</p>
+  <button id="run">Run task</button>
+  <button id="cancel" disabled>Cancel</button>
+  <h2>Task events</h2>
+  <pre id="events" aria-live="polite">Ready</pre>
+  <h2>Standard output</h2>
+  <pre id="log" aria-live="polite">No output yet</pre>
+</main>
+<script type="module" src="/app.js"></script>
+</html>

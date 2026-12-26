@@ -1,0 +1,27 @@
+{
+  "name": "@hocket/web",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Browser client for the Hocket v1 task API",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "types": "./index.d.ts",
+  "files": ["index.js", "index.d.ts", "example"],
+  "scripts": {
+    "example": "node example/serve.mjs",
+    "test": "node --test test/client.test.js && npm run typecheck",
+    "typecheck": "tsc --strict --noEmit --target es2022 --module nodenext test/consumer.mts",
+    "test:integration": "node --test test/integration.test.js",
+    "test:browser": "node --test test/browser.test.js"
+  },
+  "devDependencies": {
+    "playwright-core": "1.66.1",
+    "typescript": "6.0.3"
+  }
+}
