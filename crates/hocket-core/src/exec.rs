@@ -61,7 +61,7 @@ impl CommandPolicy for AllowAllPolicy {
     }
 }
 
-/// Default executor: tokio process, own process group, group kill on timeout.
+/// Default executor: own process group, killed on timeout or cancellation.
 pub struct TokioCommandExecutor {
     isolation: Arc<dyn IsolationBackend>,
     max_output_bytes: usize,
@@ -113,11 +113,17 @@ impl CommandExecutor for TokioCommandExecutor {
         let pid = child.id();
         if let Some(pid) = pid {
             if let Err(err) = self.isolation.attach(&scope, pid) {
-                let _ = child.start_kill();
+                kill_process_group(pid);
+                let _ = child.kill().await;
                 return Err(err);
             }
         }
 
+        let mut group = ProcessGroup {
+            pid,
+            scope: &scope,
+            isolation: self.isolation.as_ref(),
+        };
         let stdout = child
             .stdout
             .take()
@@ -127,36 +133,33 @@ impl CommandExecutor for TokioCommandExecutor {
             .take()
             .ok_or_else(|| HocketError::Command("child stderr was not piped".into()))?;
         let cap = self.max_output_bytes;
-        let out_task = tokio::spawn(read_capped(stdout, cap));
-        let err_task = tokio::spawn(read_capped(stderr, cap));
-
+        // Poll the pipes here so cancelling the command also drops both
+        // readers. Descendants can keep the pipes open after the shell exits.
         let mut timed_out = false;
-        let status = match tokio::time::timeout(timeout, child.wait()).await {
-            Ok(Ok(status)) => Some(status),
-            Ok(Err(err)) => {
-                self.kill_all(&scope, pid, &mut child).await;
-                return Err(HocketError::Command(format!("failed to wait: {err}")));
+        let (status, (out_buf, out_truncated), (err_buf, err_truncated)) = {
+            let capture = async {
+                tokio::try_join!(
+                    child.wait(),
+                    read_capped(stdout, cap),
+                    read_capped(stderr, cap)
+                )
+            };
+            tokio::pin!(capture);
+            match tokio::time::timeout(timeout, &mut capture).await {
+                Ok(result) => result,
+                Err(_) => {
+                    timed_out = true;
+                    group.kill();
+                    capture.await
+                }
             }
-            Err(_) => {
-                timed_out = true;
-                self.kill_all(&scope, pid, &mut child).await;
-                let _ = child.wait().await;
-                None
-            }
-        };
-
-        let (out_buf, out_truncated) = out_task
-            .await
-            .map_err(|err| HocketError::Command(format!("stdout reader panicked: {err}")))?
-            .map_err(|err| HocketError::Command(format!("stdout read failed: {err}")))?;
-        let (err_buf, err_truncated) = err_task
-            .await
-            .map_err(|err| HocketError::Command(format!("stderr reader panicked: {err}")))?
-            .map_err(|err| HocketError::Command(format!("stderr read failed: {err}")))?;
+        }
+        .map_err(|err| HocketError::Command(format!("failed to capture command: {err}")))?;
+        group.pid = None;
 
         let result = CommandResult {
             command: command.to_string(),
-            exit_code: status.and_then(|status| status.code()),
+            exit_code: if timed_out { None } else { status.code() },
             timed_out,
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             stdout: String::from_utf8_lossy(&out_buf).into_owned(),
@@ -168,13 +171,26 @@ impl CommandExecutor for TokioCommandExecutor {
     }
 }
 
-impl TokioCommandExecutor {
-    async fn kill_all(&self, scope: &str, pid: Option<u32>, child: &mut tokio::process::Child) {
-        if let Some(pid) = pid {
+// Tokio's kill_on_drop covers the direct child only. Keep the group armed
+// until both the child and its output streams have finished.
+struct ProcessGroup<'a> {
+    pid: Option<u32>,
+    scope: &'a str,
+    isolation: &'a dyn IsolationBackend,
+}
+
+impl ProcessGroup<'_> {
+    fn kill(&mut self) {
+        if let Some(pid) = self.pid.take() {
             kill_process_group(pid);
+            let _ = self.isolation.kill(self.scope);
         }
-        let _ = self.isolation.kill(scope);
-        let _ = child.start_kill();
+    }
+}
+
+impl Drop for ProcessGroup<'_> {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 

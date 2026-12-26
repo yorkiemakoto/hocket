@@ -38,6 +38,9 @@ struct Args {
     /// Timeout for one LLM call in milliseconds.
     #[arg(long, default_value_t = 300_000)]
     llm_timeout_ms: u64,
+    /// Cancel each task after this many milliseconds from submission.
+    #[arg(long)]
+    task_timeout_ms: Option<u64>,
     /// Worktree backend: auto, gix, git-cli or plain.
     #[arg(long, default_value = "auto")]
     worktree_backend: String,
@@ -70,6 +73,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         outputs_root: args.outputs_root,
         command_timeout: Duration::from_millis(args.command_timeout_ms),
         llm_timeout: Duration::from_millis(args.llm_timeout_ms),
+        task_timeout: args.task_timeout_ms.map(Duration::from_millis),
     };
     let backends = Backends {
         worktree: build_worktree_backend(kind, &config.worktrees_root)?,
@@ -77,17 +81,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         llm: Arc::new(MockLlmClient::new()) as Arc<dyn LlmClient>,
         policy: Arc::new(AllowAllPolicy),
     };
+    let listener = tokio::net::TcpListener::bind(args.addr).await?;
+    let addr = listener.local_addr()?;
     let scheduler = TaskScheduler::start(config, backends);
     let state = AppState::new(scheduler.clone()).with_mcp(args.enable_mcp);
-
-    let listener = tokio::net::TcpListener::bind(args.addr).await?;
     tracing::info!(
-        addr = %listener.local_addr()?,
+        %addr,
         mcp = args.enable_mcp,
         "hocketd listening"
     );
+    let shutdown = scheduler.clone();
     let served = axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            // SSE connections drain only after their tasks reach a terminal state.
+            shutdown.begin_shutdown();
+        })
         .await;
     scheduler.shutdown().await;
     served?;
@@ -103,6 +112,9 @@ fn validate_args(args: &Args) -> Result<(), String> {
     }
     if args.command_timeout_ms == 0 {
         return Err("--command-timeout-ms must be at least 1".to_string());
+    }
+    if args.task_timeout_ms == Some(0) {
+        return Err("--task-timeout-ms must be at least 1".to_string());
     }
     if args.llm_timeout_ms == 0 {
         return Err("--llm-timeout-ms must be at least 1".to_string());
@@ -202,6 +214,7 @@ mod tests {
             llm_providers: Vec::new(),
             command_timeout_ms: 1,
             llm_timeout_ms: 1,
+            task_timeout_ms: None,
             worktree_backend: "plain".into(),
             enable_mcp: false,
         }
@@ -220,6 +233,9 @@ mod tests {
         assert!(validate_args(&value).is_err());
         value = args();
         value.llm_timeout_ms = 0;
+        assert!(validate_args(&value).is_err());
+        value = args();
+        value.task_timeout_ms = Some(0);
         assert!(validate_args(&value).is_err());
         assert!(validate_args(&args()).is_ok());
     }

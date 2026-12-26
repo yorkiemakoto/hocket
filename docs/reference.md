@@ -12,7 +12,7 @@ served at `GET /openapi.json`.
 
 | Method | Path | Result |
 | --- | --- | --- |
-| `POST` | `/v1/tasks` | `202` with `Location` header and `{"id", "state"}`; `400` for an invalid spec; `409` on an idempotency-key conflict |
+| `POST` | `/v1/tasks` | `202` with `Location` header and `{"id", "state"}`; `400` for an invalid spec; `409` on an idempotency-key conflict, `503` for new submissions during shutdown |
 | `GET` | `/v1/tasks` | `200` with `{"items": [TaskResource], "next_cursor": ...}`; `state`, `limit` (1-200, default 50) and `cursor` query parameters |
 | `GET` | `/v1/tasks/{id}` | `200` with the task resource; `404` when unknown |
 | `POST` | `/v1/tasks/{id}/cancel` | `200` with the cancelled task resource; `409` when terminal; `404` when unknown |
@@ -114,13 +114,17 @@ cancelled, so it includes suspended and queued tasks), `suspended_tasks`,
 | `--llm-provider NAME=MAX` | `mock=2` when none given | Per provider stream quota, repeatable |
 | `--command-timeout-ms` | `120000` | Per command timeout |
 | `--llm-timeout-ms` | `300000` | Timeout for one LLM call; the simulated `llm_wait_ms` is not part of it |
+| `--task-timeout-ms` | off | Cancel a task after this many milliseconds from submission, including queue and LLM waits |
 | `--worktree-backend` | `auto` | `auto`, `gix`, `git-cli` or `plain` |
 | `--enable-mcp` | off | Mount the stateless MCP endpoint at `/mcp` |
 
-`--cpu-slots`, `--io-slots`, `--command-timeout-ms` and `--llm-timeout-ms`
-must be at least 1 and
+Slot counts and all configured timeouts must be at least 1.
 `--llm-provider` names must be non-empty, unique and have a positive count.
-Logging follows `RUST_LOG` through `tracing_subscriber`. `Ctrl-C` and `SIGTERM`
-stop admission, abort in-flight tasks and release every lease.
+Logging follows `RUST_LOG` through `tracing_subscriber`.
+
+`Ctrl-C` and `SIGTERM` stop admission and cancel queued and running tasks.
+The daemon waits for lease release and worktree cleanup before exiting.
+Cancellation retains outputs and honors `keep_worktree`. See
+[Cancellation and shutdown](architecture.md#cancellation-and-shutdown).
 
 Back to the [README](../README.md).

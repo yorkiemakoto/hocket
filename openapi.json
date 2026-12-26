@@ -131,6 +131,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "The scheduler has stopped accepting new tasks.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         }
       }
@@ -176,7 +186,7 @@
     "/v1/tasks/{id}/cancel": {
       "post": {
         "summary": "Cancel a task",
-        "description": "Removes an admitted task from the queue or aborts an in-flight task, awaits lease release, and cleans up the worktree unless keep_worktree was true. Terminal tasks return 409.",
+        "description": "Cancels a queued or in-flight task. Waits for lease release and worktree cleanup, retaining outputs and any worktree marked keep_worktree. Terminal tasks return 409.",
         "operationId": "cancelTask",
         "parameters": [
           {

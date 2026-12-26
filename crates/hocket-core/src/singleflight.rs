@@ -181,6 +181,7 @@ async fn git_output(cwd: &Path, args: &[&str]) -> Option<String> {
         .arg(cwd)
         .args(args)
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
         .ok()?;

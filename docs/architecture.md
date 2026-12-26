@@ -33,8 +33,9 @@ state and describes the pieces that make it schedulable. Wire formats are in
 1. `POST /v1/tasks` validates the spec synchronously (empty repo, empty or
    option-like `base_ref`, unknown provider), stores the task as `Admitted` and
    queues it.
-2. The admission loop pops FIFO, waits for a free CPU + I/O pair, then spawns
-   the task future.
+2. The admission loop keeps tasks in FIFO order until a CPU + I/O pair is
+   available. It removes the head and registers its worker under one lock,
+   so cancellation can always find the task.
 3. `Provisioning`: create the worktree and the output directory.
 4. `Running`: run each command through `CommandPolicy`, singleflight and the
    executor. A non-zero exit or a timeout fails the task.
@@ -47,11 +48,25 @@ state and describes the pieces that make it schedulable. Wire formats are in
 6. `Completed`: remove the worktree unless `keep_worktree`, release leases, bump
    metrics. `Failed`: release every lease and record the error; the worktree is
    kept for post-mortem. `Cancelled`: reachable from any non-terminal state via
-   `POST /v1/tasks/{id}/cancel`; pending tasks are unqueued, in-flight tasks are
-   aborted and awaited, and the worktree is cleaned unless `keep_worktree`.
+   `POST /v1/tasks/{id}/cancel`, shutdown or a task deadline.
 
-Teardown runs while the task still holds its compute leases, so a slow worktree
-removal is visible as a `Running` task that occupies its slots.
+## Cancellation and shutdown
+
+A queued cancellation removes the task immediately. For an in-flight task,
+the worker stops the command group or drops the LLM wait, releases any stream
+and removes the worktree unless `keep_worktree` is true. The output directory
+is retained. The worker finishes any blocking worktree creation or removal
+already in progress, even if the caller disconnects. Compute leases held
+during teardown are released before the terminal event.
+
+The optional `SchedulerConfig::task_timeout` starts at submission and includes
+queueing. Expiry follows the same cancellation path and sets `status.error`
+to `task deadline exceeded`. Cleanup can extend past the deadline.
+
+On Ctrl-C or SIGTERM the daemon closes admission, cancels queued tasks and
+signals all workers before draining HTTP connections. This lets open event
+streams send their final snapshots and close. Shutdown waits for the workers
+to finish, including when the server returns an error.
 
 ## LLM step
 
@@ -104,7 +119,7 @@ See [Benchmarks](benchmarks.md) for what the key costs.
 | Trait | Implementations |
 | --- | --- |
 | `WorktreeBackend` | `GixBackend` (gix 0.91, feature `worktree-mutation`, preferred), `GitCliBackend` (fallback), `PlainWorktreeBackend` (test double), `FallbackWorktreeBackend` (gix, then git CLI) |
-| `CommandExecutor` | `TokioCommandExecutor`: a command with no shell syntax is exec'd directly as argv, anything else runs through `sh -c`; own process group, group kill on timeout, output appended to `stdout.log` / `stderr.log` |
+| `CommandExecutor` | `TokioCommandExecutor`: a command with no shell syntax is exec'd directly as argv, anything else runs through `sh -c`; own process group, group kill on timeout or cancellation, output appended to `stdout.log` / `stderr.log` |
 | `IsolationBackend` | `NoopBackend` (default) and a `cgroup` feature skeleton |
 | `LlmClient` | `MockLlmClient` returns a canned completion (`with_latency` models a slow client); the simulated `llm_wait_ms` is applied by the scheduler; a real HTTP client exists only as the `http-llm` feature skeleton and sends nothing |
 | `CommandPolicy` | `AllowAllPolicy` by default; the seam for a `brush-parser` based policy |

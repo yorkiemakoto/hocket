@@ -891,6 +891,7 @@ fn build_rig(config: RigConfig<'_>, llm: Arc<dyn LlmClient>) -> Rig {
             llm_streams: HashMap::from([("mock".to_string(), config.llm_streams)]),
             worktrees_root,
             outputs_root,
+            task_timeout: None,
             command_timeout: Duration::from_secs(30),
             llm_timeout: Duration::from_secs(30),
         },

@@ -21,7 +21,7 @@ pub struct TaskSpec {
     pub llm_provider: String,
     /// Simulated model latency. `0` skips the LLM step entirely.
     pub llm_wait_ms: u64,
-    /// Keep the worktree after successful completion.
+    /// Keep the worktree after successful completion or cancellation.
     pub keep_worktree: bool,
 }
 
@@ -79,7 +79,7 @@ pub enum TaskState {
     Completed,
     /// Finished with an error.
     Failed,
-    /// Cancelled by the caller before completion.
+    /// Cancelled by the caller, shutdown or the task deadline.
     Cancelled,
 }
 
@@ -113,7 +113,7 @@ pub struct Task {
     pub created_at: u64,
     /// Last state or lease change, milliseconds since the UNIX epoch.
     pub updated_at: u64,
-    /// Failure reason, set when the task failed.
+    /// Failure or cancellation reason, when available.
     pub error: Option<String>,
 }
 
