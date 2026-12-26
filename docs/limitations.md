@@ -35,7 +35,8 @@ it does not do yet, and the order the benchmarks and the code point at next.
   and flagged in `CommandResult::output_truncated`.
 - **A failed task keeps its worktree** for post-mortem; there is no reaper.
 - **Worktree removal uses `Force::DiscardChanges`**, so a successful task with
-  `keep_worktree = false` deletes whatever its commands wrote.
+  `keep_worktree = false` loses changes inside the checkout. Logs remain under
+  the [output root](reference.md#daemon-flags).
 - **Validation does not pin a revision.** Git backends check the repository
   and resolve `base_ref` at submission. They resolve it again when creating
   the worktree. A branch can move in the meantime, and a repository or ref
