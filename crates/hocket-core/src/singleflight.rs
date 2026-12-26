@@ -1,9 +1,8 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::future::Future;
-use std::hash::Hasher;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
@@ -147,17 +146,78 @@ fn remove_if_same<T>(inner: &Inner<T>, key: &str, call: &Arc<Call<T>>) {
     }
 }
 
-/// Hash of the worktree state: the output of git rev-parse HEAD plus
-/// git status --porcelain. Returns None when either git call fails, so callers
-/// can fall back to cwd plus argv.
+/// Hash HEAD and the staged, unstaged and untracked paths and their status.
+/// Fall back to cwd plus argv outside a worktree or if the state is unreadable.
 pub async fn worktree_state_hash(cwd: &Path) -> Option<String> {
-    let head = git_output(cwd, &["rev-parse", "HEAD"]).await?;
-    let status = git_output(cwd, &["status", "--porcelain"]).await?;
+    let cwd = cwd.to_owned();
+    tokio::task::spawn_blocking(move || read_worktree_state(&cwd))
+        .await
+        .ok()?
+}
+
+fn read_worktree_state(cwd: &Path) -> Option<String> {
+    let repo = gix::discover(cwd).ok()?;
+    let head = repo.head_commit().ok()?;
+    let status = repo
+        .status(gix::progress::Discard)
+        .ok()?
+        .head_tree(head.tree_id().ok()?)
+        .into_iter([])
+        .ok()?;
+
+    // gix reports staged and unstaged changes in parallel, possibly for the
+    // same path. Sort compact per-change hashes to ignore delivery order.
+    let mut changes = Vec::new();
+    for item in status {
+        if let Some(hash) = status_entry_hash(&item.ok()?) {
+            changes.push(hash);
+        }
+    }
+    changes.sort_unstable();
     let mut hasher = DefaultHasher::new();
-    hasher.write(head.as_bytes());
-    hasher.write(b"\0");
-    hasher.write(status.as_bytes());
+    head.id.hash(&mut hasher);
+    changes.hash(&mut hasher);
     Some(format!("{:016x}", hasher.finish()))
+}
+
+/// Keep the path and status distinctions of porcelain output without
+/// including volatile index metadata such as file timestamps.
+fn status_entry_hash(item: &gix::status::Item) -> Option<u64> {
+    use gix::diff::index::Change;
+    use gix::status::{
+        index_worktree::Item as Worktree, plumbing::index_as_worktree::EntryStatus, Item,
+    };
+    use std::mem::discriminant;
+
+    let mut hash = DefaultHasher::new();
+    (discriminant(item), item.location()).hash(&mut hash);
+    match item {
+        Item::TreeIndex(change) => {
+            (discriminant(change), change.entry_mode().bits()).hash(&mut hash);
+            if let Change::Rewrite {
+                source_location,
+                copy,
+                ..
+            } = change
+            {
+                (source_location, copy).hash(&mut hash);
+            }
+        }
+        Item::IndexWorktree(change) => {
+            change.summary()?.hash(&mut hash);
+            match change {
+                Worktree::DirectoryContents { entry, .. } => entry.disk_kind.hash(&mut hash),
+                Worktree::Modification {
+                    status: EntryStatus::Conflict { summary, .. },
+                    ..
+                } => {
+                    discriminant(summary).hash(&mut hash);
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(hash.finish())
 }
 
 /// Singleflight key: hash of argv, cwd and the worktree state hash, degrading
@@ -173,22 +233,6 @@ pub fn command_key(command: &str, cwd: &Path, state_hash: Option<&str>) -> Strin
         hasher.write(state.as_bytes());
     }
     format!("{:016x}", hasher.finish())
-}
-
-async fn git_output(cwd: &Path, args: &[&str]) -> Option<String> {
-    let output = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(test)]
@@ -221,32 +265,53 @@ mod tests {
     async fn worktree_state_hash_changes_with_worktree_state() {
         let dir = tempfile::tempdir().expect("tempdir");
         let repo = dir.path();
-        for args in [
-            ["init", "--quiet", "--initial-branch=main"].as_slice(),
-            ["config", "user.email", "test@example.invalid"].as_slice(),
-            ["config", "user.name", "test"].as_slice(),
-        ] {
-            std::process::Command::new("git")
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
                 .args(args)
                 .current_dir(repo)
-                .status()
+                .output()
                 .expect("git command");
-        }
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "--quiet", "--initial-branch=main"]);
+        assert_eq!(worktree_state_hash(repo).await, None, "unborn HEAD");
+        git(&["config", "user.email", "test@example.invalid"]);
+        git(&["config", "user.name", "test"]);
         std::fs::write(repo.join("file"), "one").expect("file");
-        std::process::Command::new("git")
-            .args(["add", "file"])
-            .current_dir(repo)
-            .status()
-            .expect("git add");
-        std::process::Command::new("git")
-            .args(["commit", "--quiet", "-m", "init"])
-            .current_dir(repo)
-            .status()
-            .expect("git commit");
+        std::fs::write(repo.join(".gitignore"), "ignored\n").expect("gitignore");
+        git(&["add", "file", ".gitignore"]);
+        git(&["commit", "--quiet", "-m", "init"]);
         let clean = worktree_state_hash(repo).await.expect("clean hash");
+        git(&["commit", "--quiet", "--allow-empty", "-m", "next"]);
+        let next = worktree_state_hash(repo).await.expect("new HEAD");
+        assert_ne!(clean, next, "same tree, different commit");
+
+        std::fs::write(repo.join("ignored"), "ignored").expect("ignored file");
+        assert_eq!(worktree_state_hash(repo).await.expect("ignored"), next);
+
         std::fs::write(repo.join("file"), "two").expect("change");
         let dirty = worktree_state_hash(repo).await.expect("dirty hash");
-        assert_ne!(clean, dirty);
+        assert_ne!(next, dirty);
+        git(&["add", "file"]);
+        let staged = worktree_state_hash(repo).await.expect("staged hash");
+        assert_ne!(next, staged);
+        assert_ne!(dirty, staged);
+
+        std::fs::write(repo.join("file"), "three").expect("change staged file");
+        let both = worktree_state_hash(repo)
+            .await
+            .expect("staged and unstaged");
+        assert_ne!(staged, both);
+        std::fs::write(repo.join("extra"), "").expect("untracked");
+        let mixed = worktree_state_hash(repo).await.expect("untracked hash");
+        assert_ne!(both, mixed);
+        assert_eq!(worktree_state_hash(repo).await.expect("repeat"), mixed);
+        std::fs::rename(repo.join("extra"), repo.join("other")).expect("rename");
+        assert_ne!(worktree_state_hash(repo).await.expect("renamed"), mixed);
     }
 
     #[tokio::test]

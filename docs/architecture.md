@@ -95,23 +95,19 @@ fails while waiters exist, which keeps the queue honest.
 
 ## Singleflight
 
-The key is `hash(argv + cwd + worktree_state_hash)`, where the state hash is the
-output of `git rev-parse HEAD` plus `git status --porcelain`; if either git call
-fails the key degrades to `hash(argv + cwd)`. Only in-flight calls are
-de-duplicated. A joiner shares the leader's result and persists it into its own
-output directory, so per-task output stays complete.
+Only in-flight commands with the same key share a result. Each joiner saves
+the leader's output in its own output directory.
 
-Because the key contains the cwd, two tasks de-duplicate only when they share a
-workspace path. Per-task worktrees differ by construction, so cross-task
-de-duplication needs a shared workspace; the integration test drives exactly
-that.
+The key includes the command and working directory. A worktree named after
+the task's UUID belongs to that task alone, so the scheduler skips the state
+check and uses `hash(argv + cwd)`.
 
-A join also needs the state hash to tell two calls apart when their workspace
-differs, and that hash costs a git spawn or two per command — more than a
-trivial command itself. A worktree whose directory is named after the task id
-cannot be handed to a second task (ids are UUIDs), so nothing can join it and
-the scheduler skips the hash: its key is `hash(argv + cwd)`. Only a workspace
-that is not named after the task pays for the state hash on every command.
+For a shared workspace, the scheduler uses `gix` on a blocking thread to
+discover the repository and read its state before each command. The key
+includes the HEAD commit and the paths and status of staged, unstaged and
+untracked changes. The scheduler sorts the hashes of these entries because
+`gix` can report them in any order. A plain directory, an unborn HEAD or a
+failed status scan falls back to `hash(argv + cwd)`.
 See [Benchmarks](benchmarks.md) for what the key costs.
 
 ## Pluggable backends

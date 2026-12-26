@@ -15,7 +15,7 @@ http-llm = []
 [dependencies]
 async-trait = "0.1.92"
 futures-util = "0.3"
-gix = { version = "0.91", features = ["worktree-mutation"] }
+gix = { version = "0.91", features = ["worktree-mutation", "sha256"] }
 nix = { version = "0.32.0", features = ["signal", "process"] }
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.20"

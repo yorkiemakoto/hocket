@@ -210,14 +210,14 @@ async fn scenario_run(quick: bool) -> String {
     }
     let per_command = Stats::new(samples);
 
-    // The singleflight key, which the scheduler computes before every command
-    // of a workspace the task does not own: two git spawns on a git worktree,
-    // one failed spawn anywhere else.
+    // Measure the shared-workspace key both with and without a repository.
     let mut samples = Vec::new();
     for _ in 0..iterations {
         let t = Instant::now();
-        let state = worktree_state_hash(&repo).await;
-        let _ = command_key("true", &repo, state.as_deref());
+        let state = worktree_state_hash(&repo)
+            .await
+            .expect("git worktree state");
+        let _ = command_key("true", &repo, Some(&state));
         samples.push(t.elapsed());
     }
     let key_repo = Stats::new(samples);
@@ -226,6 +226,7 @@ async fn scenario_run(quick: bool) -> String {
     for _ in 0..iterations {
         let t = Instant::now();
         let state = worktree_state_hash(&plain).await;
+        assert!(state.is_none());
         let _ = command_key("true", &plain, state.as_deref());
         samples.push(t.elapsed());
     }
@@ -268,10 +269,9 @@ async fn scenario_run(quick: bool) -> String {
     let mut out = String::new();
     out.push_str("## 2. Agent run (Monty: ten REPL commands)\n\n");
     out.push_str(&format!(
-        "Where the time of one command goes ({iterations} runs each). A workspace shared by \
-         two tasks pays for a singleflight key before every command, and for a trivial command \
-         that key costs more than the command it guards; a task that owns its worktree skips \
-         it.\n\n"
+        "Where the time of one command goes ({iterations} runs each). Shared workspaces \
+         check git state in process before each command. A task that owns its worktree \
+         skips the check.\n\n"
     ));
     out.push_str(&table(
         &["measurement", "p50", "p95"],
@@ -287,7 +287,7 @@ async fn scenario_run(quick: bool) -> String {
                 format!("{:.2} ms", ms(key_repo.p95())),
             ],
             vec![
-                "singleflight key with no git (one failed spawn)".to_string(),
+                "singleflight key in a plain directory".to_string(),
                 format!("{:.2} ms", ms(key_fallback.p50())),
                 format!("{:.2} ms", ms(key_fallback.p95())),
             ],

@@ -18,9 +18,10 @@ it does not do yet, and the order the benchmarks and the code point at next.
 - **No shell parsing.** A command with no shell syntax is exec'd directly as
   argv and everything else runs through `sh -c`; `CommandPolicy` allows
   everything until a parser is plugged in.
-- **Singleflight has no TTL** and a shared workspace pays two git spawns per
-  command for its key (see [Benchmarks](benchmarks.md)). Only in-flight calls are
-  de-duplicated, and cross-task de-duplication requires a shared workspace path.
+- **Singleflight has no TTL.** Only in-flight calls in a shared workspace can
+  join. The [state hash](architecture.md#singleflight) tracks HEAD and git
+  status, so further edits to an already modified file can leave the key
+  unchanged.
 - **`SuspendedTool` is reserved.** No pipeline step enters it, so `resume`
   returns `501` for a `SuspendedTool` task (`409` for other states) and nothing
   is released.
@@ -43,8 +44,7 @@ it does not do yet, and the order the benchmarks and the code point at next.
 
 Not committed work, in the order the benchmarks and the code point at:
 
-1. Add a TTL to singleflight, and read the state hash in process (gix) instead
-   of spawning git for a shared workspace.
+1. Add a TTL to singleflight once workspace changes can invalidate cached results.
 2. Real isolation behind `IsolationBackend`: cgroup v2 limits, then namespaces.
 3. A `prompt` field on `TaskSpec` and a real `LlmClient` behind `http-llm`.
 4. `SuspendedTool` with a working `resume`, for tool approvals and human input.
