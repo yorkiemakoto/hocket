@@ -116,7 +116,7 @@ See [Benchmarks](benchmarks.md) for what the key costs.
 | --- | --- |
 | `WorktreeBackend` | `GixBackend` (gix 0.91, feature `worktree-mutation`, preferred), `GitCliBackend` (fallback), `PlainWorktreeBackend` (test double), `FallbackWorktreeBackend` (gix, then git CLI) |
 | `CommandExecutor` | `TokioCommandExecutor`: a command with no shell syntax is exec'd directly as argv, anything else runs through `sh -c`; own process group, group kill on timeout or cancellation, output appended to `stdout.log` / `stderr.log` |
-| `IsolationBackend` | `NoopBackend` (default) and a `cgroup` feature skeleton |
+| `IsolationBackend` | `NoopBackend` (default) and experimental `cgroup` process tracking [without resource limits or task cleanup](limitations.md#known-limitations) |
 | `LlmClient` | `MockLlmClient` returns a canned completion (`with_latency` models a slow client); the simulated `llm_wait_ms` is applied by the scheduler; a real HTTP client exists only as the `http-llm` feature skeleton and sends nothing |
 | `CommandPolicy` | `AllowAllPolicy` by default; the seam for a `brush-parser` based policy |
 
