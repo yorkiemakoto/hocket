@@ -1,6 +1,7 @@
 """Asyncio client for the Hocket v1 API."""
 
 from .admission import Admission, FairQueue
+from .batches import BatchQueue
 from .client import AsyncHocketClient, EventStreamError, HocketError
 from .models import (
     CreateTaskResponse,
@@ -17,6 +18,7 @@ from .models import (
 __all__ = [
     "Admission",
     "AsyncHocketClient",
+    "BatchQueue",
     "CreateTaskResponse",
     "EventStreamError",
     "FairQueue",
