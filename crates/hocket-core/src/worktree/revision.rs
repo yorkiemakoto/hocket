@@ -156,8 +156,9 @@ impl<'a> Source<'a> {
                     self.commit(current.ok_or_else(invalid)?)?.id
                 }
                 Step::Search(pattern, negated) => {
-                    let pattern = MessagePattern::compile(&pattern, self.revision)?;
-                    self.search(current, &pattern, negated, boundary)?
+                    pattern::with_pattern(&pattern, self.revision, |pattern| {
+                        self.search(current, pattern, negated, boundary)
+                    })?
                 }
                 Step::Traverse(kind) => {
                     let mut commit = self.commit(current.ok_or_else(invalid)?)?;

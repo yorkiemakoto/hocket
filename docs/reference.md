@@ -43,8 +43,11 @@ are checked when `llm_wait_ms > 0`.
 For commit-message searches such as `:/fix.*bug` and `HEAD^{/fix.*bug}`,
 use Git's extended regular expression syntax. The pattern sees the subject
 and body together, so `.` can match a newline. On Unix, the gix backend
-uses the system POSIX matcher. On other platforms it uses a Rust regex
-fallback, which can differ for platform-specific expressions.
+uses the system POSIX matcher. Where thread-local locales are available,
+it reads the daemon's character locale from `LC_ALL`, `LC_CTYPE` or `LANG`,
+in that order. For example, `.` matches one character in a UTF-8 locale
+and one byte in the C locale. On non-Unix platforms the Rust regex fallback
+can differ for platform-specific expressions.
 
 Errors are RFC 9457 problem details with
 `content-type: application/problem+json`:

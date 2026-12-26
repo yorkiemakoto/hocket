@@ -280,6 +280,42 @@ async fn message_search_propagates_object_errors_without_panicking() {
     }
 }
 
+async fn assert_rejected_searches(h: &common::Harness, kind: WorktreeKind, revisions: &[&str]) {
+    assert!(!revisions.is_empty());
+    let (base, server) = spawn_server(h.scheduler.clone()).await;
+    let client = http_client();
+    let submit = |spec: &hocket_core::TaskSpec| {
+        client
+            .post(format!("{base}/v1/tasks"))
+            .header("Idempotency-Key", "retry-pattern")
+            .json(spec)
+            .send()
+    };
+    for &rev in revisions {
+        let mut spec = h.spec(&[], 0);
+        spec.base_ref = rev.into();
+        assert!(
+            matches!(
+                h.scheduler.submit(spec.clone()),
+                Err(HocketError::InvalidSpec(_))
+            ),
+            "{kind:?} {rev}"
+        );
+        assert_bad_request(submit(&spec).await.unwrap(), "invalid_spec").await;
+        assert!(h.scheduler.tasks().is_empty());
+        assert_eq!(h.worktrees_root.read_dir().unwrap().count(), 0);
+    }
+    let corrected = h.spec(&[], 0);
+    let retry = submit(&corrected).await.unwrap();
+    assert_eq!(retry.status(), reqwest::StatusCode::ACCEPTED);
+    let retry: CreateTaskResponse = retry.json().await.unwrap();
+    h.wait(&retry.id, TaskState::Completed).await;
+    let replay: CreateTaskResponse = submit(&corrected).await.unwrap().json().await.unwrap();
+    assert_eq!(retry.id, replay.id);
+    assert_eq!(h.scheduler.tasks().len(), 1);
+    server.abort();
+}
+
 #[tokio::test]
 async fn invalid_message_pattern_is_rejected_before_idempotency() {
     if !common::git_available() {
@@ -287,35 +323,91 @@ async fn invalid_message_pattern_is_rejected_before_idempotency() {
     }
     for kind in [WorktreeKind::Gix, WorktreeKind::GitCli, WorktreeKind::Auto] {
         let h = HarnessBuilder::new().worktree_kind(kind).build();
-        let (base, server) = spawn_server(h.scheduler.clone()).await;
-        let client = http_client();
-        let submit = |spec: &hocket_core::TaskSpec| {
-            client
-                .post(format!("{base}/v1/tasks"))
-                .header("Idempotency-Key", "retry-pattern")
-                .json(spec)
-                .send()
-        };
         common::git(&h.repo, &["commit", "--allow-empty", "-m", "fix test"]);
-        for rev in [":/(?i)fix", "HEAD^{/(?i)fix}", ":/["] {
-            let mut spec = h.spec(&[], 0);
-            spec.base_ref = rev.into();
+        assert_rejected_searches(&h, kind, &[":/(?i)fix", "HEAD^{/(?i)fix}", ":/["]).await;
+        h.shutdown().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn message_search_respects_git_locale() {
+    use std::process::Command;
+
+    // Run each locale in a fresh process, including the scheduler's blocking
+    // threads and Git itself. Never change the environment of parallel tests.
+    const CHILD: &str = "HOCKET_TEST_GIT_LOCALE";
+    if std::env::var_os(CHILD).is_none() {
+        if !common::git_available() {
+            return;
+        }
+        for locale in ["C", "C.UTF-8", "en_US.UTF-8"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "message_search_respects_git_locale"])
+                .env(CHILD, "1")
+                .env("LC_ALL", locale)
+                .env("LANG", locale)
+                .output()
+                .unwrap();
             assert!(
-                matches!(
-                    h.scheduler.submit(spec.clone()),
-                    Err(HocketError::InvalidSpec(_))
-                ),
+                output.status.success(),
+                "{locale}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    }
+
+    for kind in [WorktreeKind::Auto, WorktreeKind::Gix, WorktreeKind::GitCli] {
+        let h = HarnessBuilder::new().worktree_kind(kind).build();
+        for (message, version) in [("fix A bug", "old"), ("fix 中 bug", "new")] {
+            std::fs::write(h.repo.join("README.md"), version).unwrap();
+            common::git(&h.repo, &["commit", "-qam", message]);
+        }
+        // Use Git as the oracle even if a requested locale is unavailable.
+        let mut rejected = Vec::new();
+        let mut matches = Vec::new();
+        for rev in [
+            ":/fix . bug",
+            "HEAD^{/fix . bug}",
+            ":/fix [[:alpha:]] bug",
+            ":/fix ... bug",
+            "HEAD^{/fix ... bug}",
+            ":/fix .. bug",
+        ] {
+            let git = Command::new("git")
+                .current_dir(&h.repo)
+                .args(["rev-parse", "--verify", "--quiet", "--end-of-options", rev])
+                .output()
+                .unwrap();
+            if git.status.success() {
+                matches.push((rev, String::from_utf8(git.stdout).unwrap()));
+            } else {
+                assert_eq!(git.status.code(), Some(1), "{rev}");
+                rejected.push(rev);
+            }
+        }
+        assert_rejected_searches(&h, kind, &rejected).await;
+        for (rev, expected) in matches {
+            let mut spec = h.spec_keep(&["cat README.md"], 0);
+            spec.base_ref = rev.into();
+            let id = h.submit_spec(spec);
+            let task = h.wait(&id, TaskState::Completed).await;
+            let actual = common::git(&task.worktree_path.unwrap(), &["rev-parse", "HEAD"]);
+            assert_eq!(actual, expected, "{kind:?} {rev}");
+            let version = common::git(
+                &h.repo,
+                &["show", &format!("{}:README.md", expected.trim())],
+            );
+            let stdout =
+                std::fs::read_to_string(task.output_dir.unwrap().join("stdout.log")).unwrap();
+            assert_eq!(
+                stdout.lines().last(),
+                Some(version.as_str()),
                 "{kind:?} {rev}"
             );
-            assert_bad_request(submit(&spec).await.unwrap(), "invalid_spec").await;
-            assert!(h.scheduler.tasks().is_empty());
-            assert_eq!(h.worktrees_root.read_dir().unwrap().count(), 0);
         }
-        let retry: CreateTaskResponse =
-            submit(&h.spec(&[], 0)).await.unwrap().json().await.unwrap();
-        h.wait(&retry.id, TaskState::Completed).await;
-        assert_eq!(h.scheduler.tasks().len(), 1);
-        server.abort();
         h.shutdown().await;
     }
 }
