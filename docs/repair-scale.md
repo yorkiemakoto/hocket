@@ -1,0 +1,251 @@
+# What happens when every developer submits long and short work?
+
+[Inputs and stopping rules](../scripts/bench/repair/scale/PROTOCOL.md) ·
+[Per-arm and per-developer tables](repair-scale/rounds.md) ·
+[Scale archive](repair-scale/)
+
+The gain here belongs to a shared client queue. Grouping an actual bulk
+submission and rotating its tail let later calls from the **same developer**
+make progress. Bypassing the queue and putting all calls into one fresh
+FIFO per developer both left substantial backlogs. These measurements
+establish neither a daemon guarantee nor a general speed ranking.
+
+## Four mixed producers at 2,048 repairs
+
+![Two releasing paths around 400 ms. Fixed workers above two seconds.](repair-scale/capacity.svg)
+
+Each path used the same two permits, developer keys and batch rotation.
+The primary clock starts at **planned arrival**, before the client queue,
+and ends at successful terminal observation including cleanup. Git 0
+is separate. All timed checks were busy. To pass, each of two complete
+rounds and their raw pool need p95 strictly below one second, at least
+100 busy probes per round and full success. Each round has a shared
+backlog. Fixed has one observation and no two-round verdict.
+
+| Path | Planned p50 / p95 / p99, ms | Actual p95, ms | <1 s | Burst / paced p95, ms | Digest p95, ms | Repairs/s | Last repair, s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| asyncio | 279.686 / 402.473 / 473.739 | 401.983 | 560/560 | 435.828 / 395.898 | 515.030 | 23.121 | 89.169 |
+| Hocket | 273.400 / 403.899 / 489.724 | 402.604 | 560/560 | 481.532 / 388.490 | 498.660 | 22.948 | 89.282 |
+| Fixed, one run | 1328.749 / 2345.919 / 2811.560 | 2343.848 | 98/280 | 2119.971 / 2383.110 | 2424.912 | 4.169 | 491.206 |
+
+Both releasing paths passed. Hocket's planned p95 was 7.653 ms lower
+on seed 1 and 9.307 ms higher on seed 2. Hocket finished sooner for
+272 of 560 matching Git IDs. It had higher burst p95 and lower paced
+p95 in both runs. The shared queue dominated latency. Its p95 was
+352.339 ms for asyncio, 350.439 ms for Hocket and 2294.286 ms for fixed.
+Only Hocket crossed a loopback HTTP boundary. Its dispatch-to-ack p95
+was 0.370 ms. The Python paths recorded local handoff at dispatch.
+Marginal p95s do not add, and these observations cannot attribute the
+small total gap to transport.
+
+The oldest first command still waited **88.701 / 88.792 / 490.843 s**
+in the same order. Every producer finished at least 349 / 351 / 59
+repairs by 64 s. The longest gap through the last completed repair was
+0.425 / 0.496 / 0.801 s. No starvation was observed through completion.
+Two permits bound concurrent starts, leaving the tail of the submitted
+batch in memory. These times do not bound waits under sustained arrivals.
+
+### The original series stopped at 4,096
+
+Hocket completed the first 4,096 repairs in 194.813 s. Its planned p95
+was 432.416 ms. During the matching asyncio run the host crossed the
+[load stop](../scripts/bench/repair/scale/PROTOCOL.md#serial-matrix-and-limits)
+for 30 consecutive samples. The [rejected trial](repair-scale/4096-1-batch-4-async.json.gz)
+has 4,014 correct repairs, 73 queued stages and nine interrupted in flight.
+Its 534/536 timely Git completions and 539.694 ms p95 cannot qualify it.
+All 82 unfinished repairs remain in the denominator. The temporary root
+was removed. Final lease state is unknown. **No 4,096 verdict or 10,000
+run in this series.** No failed observation was replaced.
+
+## Why the source boundary matters
+
+[At 1,024](repair-fair.md), two simulated producers sharing one client
+split repairs and checks into separate queues. Submission 1,025 was
+dispatched second. No batch work took a new permit ahead of any of
+the 1,440 waiting timed checks. In the 48-repair merged-key control,
+all 60 timed checks exceeded a second. The 94.688 ms Hocket p95 applies
+only to that two-source driver. Neither the SDK example nor the default
+daemon was measured at that latency.
+
+At 2,048, one developer sent its own batch and every later check. With
+`FairQueue`, receipt 2,049 went out **4,079th** on both releasing paths,
+after 2,048 reads and 2,030 returning fixes. Timed Git p95 was 112.377 s
+for asyncio and 102.026 s for Hocket. Neither had a single success under
+one second out of 280. With `BatchQueue`, receipt 2,049 went out second
+on both paths. All 280 were under a second on each, with p95 of 121.011
+and 184.150 ms. At four producers, dispatch positions ranged from 7 to
+10. One paired seed and changing host load limit the single-source timing
+comparison. The dispatch order directly documents the backlog.
+
+![At 128 repairs the call ring helped one and four producers. Sixteen overwhelmed it.](repair-scale/boundary.svg)
+
+*Each control is a single observation. All 56 timed Git arrivals count,
+including any idle tail. Source keeps one fresh FIFO per producer.
+Direct uses ordinary backend submission without the shared window.
+Batch rotates actual submissions. With four producers bypassing the
+queue, planned p95 was 2.633 s on asyncio, 2.652 s on Hocket and
+30.047 s on fixed. No other process was submitting work to these backends.*
+
+## Try it
+
+Use the [Python SDK](../sdk/python/README.md#rotate-through-calls-from-the-same-producer)
+with a committed repository and a local daemon using the default Git backend.
+The example submits two real bulk calls, then a one-off from each producer.
+It prints acceptance order and terminal state.
+
+```sh
+python sdk/python/examples/batch_submit.py /path/to/repo
+```
+
+The optional [BatchQueue](../sdk/python/src/hocket/batches.py) gives each
+active submission a turn within its developer's queue. Use
+`put_batch_nowait(source, tasks)` for a finite batch of independent work,
+`put_nowait(source, task)` for a single call and the same source with
+`continuation=True` for follow-ups. The whole batch enters at once and
+counts toward `qsize()`. The queue selects one item from a call and moves
+the remaining items behind other ready calls. The first item of a new
+call can still wait for all calls ahead of it. Splitting a batch into
+thousands of individual calls defeats this grouping.
+
+The underlying [FairQueue](../sdk/python/src/hocket/admission.py) shares a
+two-start window according to observed permit time by developer. Among
+ties it chooses the source with fewer active permits then rotates. It
+alternates fresh work and continuations within the selected developer.
+A permit returns on observed compute suspension or completion. The
+Python fixed pool holds it through its timer and inline fix. The daemon
+is unchanged and has no knowledge of these keys. Unrelated clients do not
+share this ordering. No command contents, probe IDs, duration estimates
+or future arrivals inform the decision.
+
+## Reproduce and verify
+
+The [measurement revision](https://github.com/yorkiemakoto/hocket/commit/3632ec3dab56e7fdb6e1491be5caf1d28980798d)
+froze the ladder. The [key comparison](https://github.com/yorkiemakoto/hocket/commit/f6eb80256f5e6df731228584bf4a0a01e7648a89)
+and [contention follow-up](https://github.com/yorkiemakoto/hocket/commit/756fb65fa1b389db194924a6497b6a9ea741c77c)
+were frozen separately before their respective trials. Use this branch's
+verifier to read the archives without importing any scheduler or rerunning
+commands. Python 3.9+ and its standard library suffice.
+
+```sh
+dir=scripts/bench/repair/scale
+python3 -B "$dir/verify.py" docs/repair-scale --check
+python3 -B "$dir/test_scale.py"
+python3 -B sdk/python/tests/test_batches.py
+python3 -B scripts/bench/repair/fair/verify.py docs/repair-fair --check
+python3 -B scripts/bench/repair/audit.py docs/repair-replay --check
+```
+
+For fresh measurements use the [offline prerequisites](repair-replay.md#quick-start)
+and a new output directory each time. Use a private local loopback interface,
+at least 1,200 file descriptors and at least 10 GiB free on the temporary
+volume. The shell script builds the release daemon from cached dependencies
+with Cargo's frozen mode. On this machine `/usr/bin/python3` supplies the
+3.9.6 payload. Substitute your real path to a 3.12.16 driver. No keys or
+provider service are needed. Do not run the arms or studies concurrently.
+
+```sh
+dir=scripts/bench/repair/scale
+export PYTHON_DRIVER=/path/to/python3.12
+"$dir/bench.sh" /tmp/scale-smoke
+"$dir/bench.sh" /tmp/scale-full --through 10000
+"$PYTHON_DRIVER" -E -s -B "$dir/mapping.py" /tmp/scale-keys
+"$PYTHON_DRIVER" -E -s -B "$dir/remedy.py" /tmp/scale-contention
+python3 -B "$dir/verify.py" /tmp/scale-keys --write
+python3 -B "$dir/verify.py" /tmp/scale-contention --write
+```
+
+Use `--through 2048` or `--through 4096` instead of 10000 for a shorter
+ladder. Each includes the preceding controls and stages. The smoke series
+runs nine N=16 arms without an acceptance claim. A pre-arm host stop
+preserves the existing prefix. After the host recovers, run the same
+Python driver directly on `series.py`, `mapping.py` or `remedy.py` with
+the original arguments, paths and `--continue-after-host-stop`. A failed
+arm cannot be resumed or overwritten. Do not use partial results as
+successful runs.
+
+### What the benchmark covers
+
+Four simulated developers each own a contiguous quarter of the initial
+repairs in the primary series. Each calls the shared submitter once for
+its bulk work at planned time zero, then supplies both Git comparisons and
+file-digest checks. The producer streams are generated independently and
+merged on one client event loop. They represent logical callers rather
+than four real users, machines or independently authenticated connections.
+Git 0 is received after all N repairs and before the first dispatch.
+Git 1–40 arrive every 100 ms, then one every 250 ms through 64, 128 or
+320 s respectively. Add a digest 50 ms after each fourth timed Git. Each
+arm therefore has 280, 536 or 1,304 timed Git checks plus Git 0 and
+70, 134 or 326 digests. Later arrivals remain on schedule while work is
+pending. Where timing permits, late submissions can arrive together.
+
+Two CPU and two I/O scheduling slots, 16 simulated streams. The fixture,
+payload, output validation and private working copies match the
+[1,024-workflow study](repair-fair.md). The driver uses the v2 warm
+winner, Python 3.12.16 native asyncio, and fair direct handoff for the
+Python permits. Hocket uses the same client policy followed by stock
+loopback POSTs, event streams and the plain backend. The benchmark uses
+standard-library transports and local directories. The SDK example
+uses HTTPX and the Git backend. Their wall times are not interchangeable.
+
+All three paths run the same read, regression and fix commands, with
+two deterministic canned answers. The driver resamples the frozen 3,072
+arithmetic-request timing intervals as successive seeded permutations
+of the entire population. IDs, fixture cases, requested delays and arrival
+times match within a round. Larger sizes reuse intervals and share
+prefixes with smaller sizes. The workload cannot measure coding quality,
+network latency, real provider concurrency or behavior across different
+repositories. There were **zero paid requests and zero live model calls**.
+
+### Reading the evidence
+
+- The [serial manifest](repair-scale/series.json) lists each case as
+  arm, N, seed, policy and number of producers. The mapping study appends
+  a key map. Process boundaries are Unix nanoseconds. Driver, payload,
+  daemon digest, platform, load and free bytes are recorded with the run.
+- Each gzip contains a JSON object. Zip `keys` to each stage in `rows`
+  and `sample_keys` to each snapshot. See the [v2 data dictionary](repair-fair.md#read-the-archive).
+  `source` denotes the original producer. `submitted_no` is one-based
+  receipt order. Sort by `permit_no` to recover actual dispatch order.
+  Inline fixes and unissued items have no separate permit. In the direct
+  control this is the FIFO selection order before local execution or
+  the serialized POST. Stage times use monotonic µs. Clock origins and
+  all outer admission waits are included. SSE observations can lag real
+  transitions. The archive does not isolate pure operating-system time.
+- One-minute host load must be at most 8 before each trial on the shared
+  12-CPU Apple M6. Stop at sampled RSS of 512 MiB for driver plus daemon,
+  free disk at or below 8 GiB or 30 consecutive high-load samples over 18.
+  Activity is sampled roughly every 200 ms and health every second.
+  Command descendants are excluded from RSS. Peaks can be missed. These
+  are scheduling quotas without CPU affinity or physical RAM partitions.
+- Source fairness uses completed repairs by the last Git due time T.
+  Jain's index is the square of the total divided by the source count
+  times the sum of squared source counts. It is undefined when all counts
+  are zero. Values near one can coexist with long waits. The tables also
+  give actual permit prefixes and last permit number, worst first wait,
+  outstanding work, last fix and per-source short-command p95. Comparable
+  counts do not prove equal occupied service time or a hard wait bound.
+- The verifier checks planned IDs and waits, receipt and dispatch order,
+  lane FIFO, microsecond ordering of reinserted batch tails, overlapping
+  permits, exports, coverage and resource guards. Microsecond events
+  cannot certify the exact nanosecond service charges. Sorting permit
+  numbers shows the choices actually made. `--check` verifies archive
+  integrity even for documented negative results. On the original stopped
+  series, plain verification without flags reports the rejection and
+  exits nonzero.
+
+## Smallest possible later live check
+
+This branch runs offline only. A separate, explicitly approved integration
+check could use one synthetic workflow per path, serially, at most one
+stream and **three requests total**, with no retries, tools or reasoning
+mode. Enforce at most 512 billed input tokens including framing and 32
+billed output tokens per request. The ceiling is 1,536 input plus 96
+output tokens. At verified maximum uncached rates I and O per million
+tokens, the token reserve would be `(1536 × I + 96 × O) / 1000000`
+plus any minimum charges, fees and taxes. No price, available credit,
+model version, provider caps, counting rules, credentials or remaining
+cumulative authorization was checked here. Never assume the previous
+budget has reset. Require verified remaining authorization and funds for
+the entire worst case, enforced token limits and separate permission to
+transmit the public fixture. Otherwise send nothing. Three calls would
+test the adapter and response validation only.
