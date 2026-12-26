@@ -39,7 +39,7 @@ WATCH = {8: 60, 128: 120, 1024: 300}
 def installed():
     path = Path(hocket.__file__).resolve().parent
     dist = metadata.distribution("hocket-sdk")
-    require(sys.prefix != sys.base_prefix and path.is_relative_to(Path(sys.prefix))
+    require(sys.prefix != sys.base_prefix and path.is_relative_to(Path(sys.prefix).resolve())
             and path == Path(dist.locate_file("hocket")).resolve(), "install the SDK in a venv")
     files = {}
     for src in sorted((ROOT/"sdk/python/src/hocket").glob("*.py")):
