@@ -76,7 +76,11 @@ impl Provider {
         let plan = Plan::read(pair, |name| {
             std::env::var_os(name).map(|s| s.to_string_lossy().into_owned())
         })?;
-        println!("Preflight {plan:?} (nano-CNY)");
+        // The private approval, budget and shared account settings stay local.
+        println!(
+            "Preflight requests={} streams={}",
+            plan.requests, plan.streams
+        );
         Ok(Self {
             target: Target::Official(plan),
             allowance: Arc::new(Allowance::new(plan.requests)),
@@ -259,6 +263,9 @@ pub enum Reply {
 
 pub struct Fixture {
     pub client: Provider,
+    // Synthetic limits only. Provider::plan stays None for every loopback call.
+    pub pair: Option<Plan>,
+    pub cancel_at_git: bool,
     release: watch::Sender<bool>,
     stop: oneshot::Sender<()>,
     server: JoinHandle<()>,
@@ -306,6 +313,8 @@ impl Fixture {
                 .unwrap()
         });
         Self {
+            pair: None,
+            cancel_at_git: false,
             client: Provider {
                 target: Target::Loopback(addr, reply),
                 // Exercise the same stop gate without constructing a paid plan.
@@ -315,6 +324,12 @@ impl Fixture {
             stop,
             server,
         }
+    }
+
+    pub fn with_pair(mut self, plan: Plan) -> Self {
+        self.client.allowance = Arc::new(Allowance::new(plan.requests));
+        self.pair = Some(plan);
+        self
     }
 
     pub fn open(&self) {

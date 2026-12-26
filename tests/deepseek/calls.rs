@@ -181,10 +181,10 @@ impl Calls {
             "eof_peak": eof_peak, "eof_peak_us": eof_duration,
             "http_429":rows.iter().filter(|r| r.status == Some(429)).count(), "retries":0,
             "usage_count":accounted, "input":known(0), "output":known(1), "cache_hit":known(2), "cache_miss":known(3),
-            "known_estimate_ncny":known_cost, "pair_reserved_ncny":plan.map(|p|p.reserved),
+            "known_estimate_ncny":known_cost,
             "unknown_usage":unknown, "cost_unknown":unknown > 0,
             "total_estimate_ncny":known_cost.filter(|_|complete),
-            "budget_ncny":plan.map(|p|p.budget), "calls":*rows,
+            "calls":*rows,
         })
     }
 

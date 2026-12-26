@@ -4,6 +4,9 @@ The [DeepSeek API measurements](deepseek-live.md) cover a one-slot
 command chain and paired batches using two CPU and two I/O slots.
 The report includes the client request intervals, Git timings and token
 counts. The local fixtures and historical timer results below are separate.
+The [higher stream limit follow-up](deepseek-streams.md) has only local
+loopback evidence. Its [audit](deepseek-streams.md#auditing-future-pairs)
+separates workflow latency from HTTP overlap.
 
 In [three offline pairs](#git-after-1024-submissions) on a shared host, Git
 was submission 1,025. Median time to enter the executor was 23.63 seconds
@@ -129,6 +132,10 @@ tests reject CI. Use the matching binary path printed by Cargo. Select
 | --- | --- | --- |
 | Single sample | `WORKFLOW_BINARY --ignored --exact live_deepseek --nocapture` | `HOCKET_DEEPSEEK_OPT_IN=single`, `HOCKET_REQUESTS=1`, one stream |
 | One two-arm tier | `SCALE_BINARY --ignored --exact live_pair --nocapture` | `HOCKET_DEEPSEEK_OPT_IN=pair`, `HOCKET_N` of 32, 128, 256, 512 or 1024, `HOCKET_REQUESTS` exactly twice N, `HOCKET_FIRST` of `hold` or `release`, `HOCKET_STREAMS` from 2 to 16 |
+
+The separate [higher-cap opt-in](deepseek-streams.md#optional-higher-limits)
+requires explicit approval, a cumulative spending check and additional
+host capacity. The ordinary modes never enable it.
 
 The [preflight](../tests/deepseek/limits.rs) also requires the following
 positive integer settings for either mode. There are no default spending

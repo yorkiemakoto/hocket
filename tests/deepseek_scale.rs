@@ -3,6 +3,8 @@
 mod calls;
 mod common;
 mod deepseek;
+#[path = "deepseek/expanded.rs"]
+mod expanded;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -14,19 +16,19 @@ use async_trait::async_trait;
 use calls::Calls;
 use common::HarnessBuilder;
 use deepseek::git::{Repo, CHECK as GIT};
-use deepseek::limits::{Allowance, Plan, TIERS};
+use deepseek::limits::{Allowance, Plan, STANDARD_STREAMS, TIERS};
 use deepseek::provider::{Fixture, Outcome, Provider, Reply};
 use deepseek::{checked_sum, sample, A1, A2};
 use hocket_core::{
     CommandExecutor, CommandResult, HocketError, LlmClient, NoopBackend, ResourceLedger, Result,
     TaskState, TaskStore, TokioCommandExecutor, WorktreeKind,
 };
-use nix::sys::resource::{getrusage, UsageWho};
+use nix::sys::resource::{getrlimit, getrusage, Resource, UsageWho};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 
 const PROVIDER: &str = "deepseek";
-const STREAMS: usize = 16;
+const RSS_LIMIT_KIB: i64 = 256 * 1024;
 const WAIT_MS: u64 = 20;
 
 struct Runtime {
@@ -106,7 +108,7 @@ impl Runtime {
             .fetch_max(self.ledger().llm().used(PROVIDER), Ordering::Relaxed);
         let input = self.inputs.lock().unwrap().remove(id).unwrap();
         if let Some(http) = &self.http {
-            if self.stopped.get().is_some() || rss_kib() >= 256 * 1024 {
+            if self.stopped.get().is_some() || rss_kib() >= RSS_LIMIT_KIB {
                 self.stop("stop or memory limit");
                 return Err(HocketError::Llm("run stopped".into()));
             }
@@ -221,7 +223,7 @@ async fn offline_scale() {
     assert!(matches!(arm.as_str(), "hold" | "release"));
     let repo = Repo::new().unwrap();
     repo.check().await.unwrap();
-    let row = run_arm(n, arm == "hold", STREAMS, None, None, &repo).await;
+    let row = run_arm(n, arm == "hold", STANDARD_STREAMS, None, None, &repo).await;
     println!("SCALE {row}");
     assert!(row["pass"] == true);
 }
@@ -233,6 +235,28 @@ fn rss_kib() -> i64 {
     } else {
         rss
     }
+}
+
+// Each live call uses a fresh socket. Keep spare descriptors for the runtime,
+// command pipes and temporary files. Do not raise process limits on the host.
+fn check_capacity(streams: usize, free_fds: u64, rss: i64) -> Outcome<()> {
+    if free_fds < streams as u64 + 64 || !(0..RSS_LIMIT_KIB).contains(&rss) {
+        return Err("insufficient host capacity");
+    }
+    Ok(())
+}
+
+fn preflight_capacity(streams: usize) -> Outcome<()> {
+    let (soft, _) = getrlimit(Resource::RLIMIT_NOFILE).map_err(|_| "unknown descriptor limit")?;
+    let path = if cfg!(target_os = "linux") {
+        "/proc/self/fd"
+    } else {
+        "/dev/fd"
+    };
+    let used = std::fs::read_dir(path)
+        .and_then(|mut files| files.try_fold(0u64, |n, entry| entry.map(|_| n + 1)))
+        .map_err(|_| "unknown descriptor usage")?;
+    check_capacity(streams, soft.saturating_sub(used), rss_kib())
 }
 
 async fn run_arm(
@@ -298,6 +322,7 @@ async fn run_arm(
     let mut next = 0;
     let mut second = HashMap::new();
     let mut latencies = Vec::new();
+    let mut completed = vec![None; n];
     let mut lagged = 0;
     let mut terminals = 0;
     let mut observe = |task: &hocket_core::Task| {
@@ -324,7 +349,11 @@ async fn run_arm(
                 git_submit = Some(rt.us());
                 git = Some(h.submit(&[GIT], 0));
                 if let Some(fixture) = fixture {
-                    fixture.open();
+                    if fixture.cancel_at_git {
+                        scheduler.cancel(&ids[0]).await.unwrap();
+                    } else {
+                        fixture.open();
+                    }
                 }
                 continue;
             }
@@ -361,7 +390,9 @@ async fn run_arm(
             continue;
         }
         if let Some(i) = second.remove(&t.id) {
-            latencies.push(rt.us() - starts[i]);
+            let end = rt.us();
+            completed[i] = Some(end);
+            latencies.push(end - starts[i]);
             if latencies.len().is_multiple_of(n / 4) {
                 rt.checkpoint("quartile");
             }
@@ -452,6 +483,10 @@ async fn run_arm(
                 .as_u64()
                 .is_some_and(|peak| (2..=streams as u64).contains(&peak))
     });
+    let rss = rss_kib();
+    if streams > STANDARD_STREAMS && rss >= RSS_LIMIT_KIB {
+        rt.stop("stop or memory limit");
+    }
     let pass = latencies.len() == n
         && git_ok
         && leases == 0
@@ -462,11 +497,10 @@ async fn run_arm(
         && rt.active.lock().unwrap().is_empty()
         && rt.intervals.lock().unwrap().len() == n
         && (2..=streams as i32).contains(&peak);
-    let rss = rss_kib();
     let root = h.dir.path().to_owned();
     h.dir.close().unwrap();
     assert!(!root.exists());
-    json!({
+    let mut row = json!({
         "arm":if hold {"hold"} else {"release"}, "n":n, "pass":pass, "stopped":rt.stopped.get(),
         "wait_ms":rt.http.is_none().then_some(WAIT_MS), "stream_cap":streams,
         "peak_waits":peak, "at_peak_us":peak_us,
@@ -479,7 +513,36 @@ async fn run_arm(
         "p50_us":percentile(50), "p95_us":percentile(95), "rss_kib":rss,
         "leases_left":leases, "worktrees_left":residual, "samples":rt.checkpoints,
         "lagged":lagged, "terminal_events":terminals, "timeline_complete":timeline_complete, "http":report,
-    })
+    });
+    if rt.http.is_some() {
+        // Same order as http.calls. Never substitute an A1 or HTTP end for A2.
+        // A stop can leave an A2 unsubmitted or complete during shutdown.
+        let mut outcomes = vec!["unfinished"; n];
+        for (i, id) in ids.iter().enumerate() {
+            if completed[i].is_some() {
+                outcomes[i] = "ok";
+            } else {
+                outcomes[i] = match scheduler.task(id).unwrap().state {
+                    TaskState::Cancelled => "a_cancelled",
+                    TaskState::Failed => "a_failed",
+                    _ => "unfinished",
+                };
+            }
+        }
+        for (id, i) in second {
+            outcomes[i] = match scheduler.task(&id).unwrap().state {
+                TaskState::Cancelled => "a2_cancelled",
+                TaskState::Failed => "a2_failed",
+                TaskState::Completed => "a2_completed_during_drain",
+                _ => "unfinished",
+            };
+        }
+        row["workflows"] = Value::Array((0..n).map(|i| json!({
+            "submitted_us": starts[i], "completed_us": completed[i], "result": outcomes[i]
+        })).collect());
+        row["latency_samples"] = json!(latencies.len());
+    }
+    row
 }
 
 #[cfg(feature = "deepseek-live")]
@@ -501,12 +564,16 @@ async fn run_pair(
     for repo in &repos {
         repo.check().await?;
     }
-    let (n, streams, first, label) = match client.plan() {
-        Some(plan) => (plan.n, plan.streams, plan.hold_first, "PAIR"),
-        None => (8, 4, true, "LOOPBACK"),
+    let (n, streams, first, label) = match (client.plan(), fixture.and_then(|f| f.pair)) {
+        (Some(p), _) => (p.n, p.streams, p.hold_first, "PAIR"),
+        (None, Some(p)) => (p.n, p.streams, p.hold_first, "LOOPBACK"),
+        (None, None) => (8, 4, true, "LOOPBACK"),
     };
     let mut rows = Vec::new();
     for (hold, repo) in [first, !first].into_iter().zip(repos) {
+        if streams > STANDARD_STREAMS {
+            preflight_capacity(streams)?;
+        }
         if let Some(server) = fixture {
             server.reset_gate();
         }

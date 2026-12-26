@@ -230,6 +230,12 @@ The stream queue was empty at each ledger sample.
 
 ## Reproduction and audit
 
+The original records include per-arm p50 and p95 but lack the individual
+workflow latencies needed to recompute them. The HTTP intervals below
+support a separate overlap check. See the [follow-up audit](deepseek-streams.md#auditing-future-pairs)
+for the new workflow records and the [dated rate lookup](deepseek-streams.md#rate-reference)
+for an independent token cost estimate. No higher-cap API runs were added.
+
 The measured [test revision](https://github.com/yorkiemakoto/hocket/tree/f388a0e4e0686203ae60a5d3a346a823af242cba/tests)
 ran locally on macOS 27.0 arm64, Apple M6, 12 logical CPUs, 32 GiB RAM,
 Rust 1.100.0 in the test profile and Git 2.54.0. The worktree backend
