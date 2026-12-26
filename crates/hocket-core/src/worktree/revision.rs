@@ -2,13 +2,31 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use std::io::ErrorKind;
 
-use gix::revision::plumbing::spec::{self, parse::delegate::Traversal};
+use gix::revision::plumbing::spec::parse::delegate::Traversal;
 use gix::{Commit, ObjectId, Repository};
 
 use super::{invalid_repo, invalid_revision, HocketError, Result};
 
 mod navigation;
 use navigation::{Navigation, Step};
+
+// libc does not expose the POSIX regex API on every Unix target (notably
+// illumos and Solaris). Default to the Rust matcher outside known bindings.
+#[cfg_attr(
+    not(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "l4re",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "aix",
+        target_os = "nto",
+    )),
+    path = "revision/pattern_fallback.rs"
+)]
 mod pattern;
 use pattern::MessagePattern;
 
@@ -124,8 +142,7 @@ impl<'a> Source<'a> {
 
     fn walk(&self) -> Result<ObjectId> {
         let invalid = || invalid_revision(self.revision);
-        let mut nav = Navigation::default();
-        spec::parse(self.revision.into(), &mut nav).map_err(|_| invalid())?;
+        let nav = Navigation::parse(self.revision).ok_or_else(invalid)?;
         if nav.unsupported {
             return Err(invalid());
         }

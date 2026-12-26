@@ -22,6 +22,7 @@ use futures_util::stream::{self, Stream};
 use hocket_core::scheduler::PreparedSubmission;
 use hocket_core::{HocketError, MetricsSnapshot, Task, TaskScheduler, TaskSpec, TaskState};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 
 pub mod dto;
 pub mod mcp;
@@ -271,9 +272,11 @@ impl<'de> Deserialize<'de> for TaskBody {
 async fn create_task(
     State(state): State<AppState>,
     headers: HeaderMap,
-    payload: Result<Json<TaskBody>, JsonRejection>,
+    payload: Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(TaskBody(spec)) = payload.map_err(ApiError::from)?;
+    // Check the whole document before a field/type error can stop decoding.
+    // RawValue preserves duplicate keys for the subsequent TaskSpec check.
+    let Json(TaskBody(spec)) = Json::from_bytes(payload?.get().as_bytes())?;
     let idempotency_key = match headers.get("idempotency-key") {
         Some(value) => Some(
             value

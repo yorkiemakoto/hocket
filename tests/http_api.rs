@@ -197,8 +197,8 @@ async fn message_search_propagates_object_errors_without_panicking() {
         let h = HarnessBuilder::new().worktree_kind(kind).build();
         let (base, server) = spawn_server(h.scheduler.clone()).await;
         let client = http_client();
-        common::git(&h.repo, &["commit", "--allow-empty", "-m", "alpha"]);
-        common::git(&h.repo, &["commit", "--allow-empty", "-m", "beta"]);
+        common::git(&h.repo, &["commit", "--allow-empty", "-m", "alpha A{2}"]);
+        common::git(&h.repo, &["commit", "--allow-empty", "-m", "beta AA"]);
         let id = common::git(&h.repo, &["rev-parse", "HEAD^"]);
         let (prefix, suffix) = id.trim().split_at(2);
         let shard = h.repo.join(".git/objects").join(prefix);
@@ -246,7 +246,18 @@ async fn message_search_propagates_object_errors_without_panicking() {
                 }
                 _ => {}
             }
-            for revision in [format!("HEAD^{{/{pattern}}}"), format!(":/{pattern}")] {
+            // Dropping the escapes would match AA at the tip and hide a
+            // missing/corrupt parent instead of continuing the search.
+            let escaped = if fault == "no match" {
+                r"B\{2\}"
+            } else {
+                r"A\{2\}"
+            };
+            for revision in [
+                format!("HEAD^{{/{pattern}}}"),
+                format!(":/{pattern}"),
+                format!("HEAD^{{/{escaped}}}"),
+            ] {
                 let mut spec = h.spec(&[], 0);
                 spec.base_ref = revision.clone();
                 let error = h.scheduler.submit(spec.clone()).unwrap_err();
@@ -361,7 +372,13 @@ async fn message_search_respects_git_locale() {
 
     for kind in [WorktreeKind::Auto, WorktreeKind::Gix, WorktreeKind::GitCli] {
         let h = HarnessBuilder::new().worktree_kind(kind).build();
-        for (message, version) in [("fix A bug", "old"), ("fix 中 bug", "new")] {
+        for (message, version) in [
+            (r"fix A bug, count A{2} now, count 中{2} now, C:\A", "old"),
+            (
+                "fix 中 bug, count AA now, count 中中 now, C:A, fix [ token, miss AA",
+                "new",
+            ),
+        ] {
             std::fs::write(h.repo.join("README.md"), version).unwrap();
             common::git(&h.repo, &["commit", "-qam", message]);
         }
@@ -375,6 +392,18 @@ async fn message_search_respects_git_locale() {
             ":/fix ... bug",
             "HEAD^{/fix ... bug}",
             ":/fix .. bug",
+            r"HEAD^{/count A\{2\} now}",
+            r":/count A\{2\} now",
+            r"HEAD^{/count 中\{2\} now}",
+            r":/count 中\{2\} now",
+            r"HEAD^{/count 中{2} now}",
+            r"HEAD^{/C:\\A}",
+            r":/C:\\A",
+            r"HEAD^{/fix [^{}] bug}",
+            r"HEAD^{/miss A\{2\}}",
+            r":/miss A\{2\}",
+            r"HEAD^{/fix \\[ token}",
+            r":/fix \\[ token",
         ] {
             let git = Command::new("git")
                 .current_dir(&h.repo)
@@ -466,6 +495,75 @@ async fn unreadable_git_metadata_is_rejected_before_admission() {
         server.abort();
         harness.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn json_syntax_is_checked_before_the_spec() {
+    let h = HarnessBuilder::new()
+        .without_repo()
+        .worktree_kind(WorktreeKind::Plain)
+        .build();
+    let (base, server) = spawn_server(h.scheduler.clone()).await;
+    let client = http_client();
+    let post = || {
+        client
+            .post(format!("{base}/v1/tasks"))
+            .header("Idempotency-Key", "syntax")
+    };
+    for (body, code) in [
+        ("[", "invalid_json"),
+        (r#"{"typo":"#, "invalid_json"),
+        (r#"{"repo":false,,,"#, "invalid_json"),
+        (r#"{"repo":"a","repo":"#, "invalid_json"),
+        ("[] trailing", "invalid_json"),
+        ("[]", "invalid_spec"),
+        (r#"{"typo":false}"#, "invalid_spec"),
+        (r#"{"repo":false}"#, "invalid_spec"),
+    ] {
+        let response = post()
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_bad_request(response, code).await;
+    }
+    // A fully populated spec with a duplicate key is syntactically valid.
+    let spec = h.spec(&[], 0);
+    let json = serde_json::to_string(&spec).unwrap();
+    let duplicate = json.replacen('{', r#"{"base_ref":"HEAD","#, 1);
+    let response = post()
+        .header("content-type", "application/json")
+        .body(duplicate)
+        .send()
+        .await
+        .unwrap();
+    let problem = assert_bad_request(response, "invalid_spec").await;
+    assert!(problem.detail.contains("duplicate field"), "{problem:?}");
+    let response = post()
+        .header("content-type", "text/plain")
+        .body("[")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    let problem: ProblemDetails = response.json().await.unwrap();
+    assert_eq!(problem.code.as_deref(), Some("unsupported_media_type"));
+    assert!(h.scheduler.tasks().is_empty());
+    let retry: CreateTaskResponse = post()
+        .json(&spec)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    h.wait(&retry.id, TaskState::Completed).await;
+    server.abort();
+    h.shutdown().await;
 }
 
 #[tokio::test]

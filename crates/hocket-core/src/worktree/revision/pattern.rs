@@ -8,21 +8,15 @@ pub(super) fn with_pattern<T>(
     revision: &str,
     search: impl FnOnce(&MessagePattern) -> Result<T>,
 ) -> Result<T> {
-    #[cfg(all(
-        unix,
-        not(any(target_os = "netbsd", target_os = "haiku", target_os = "nto"))
-    ))]
+    #[cfg(not(any(target_os = "netbsd", target_os = "nto")))]
     let _locale = locale::SearchLocale::enter()?;
     let compiled = MessagePattern::compile(pattern, revision)?;
     search(&compiled)
 }
 
-// libc doesn't expose uselocale on NetBSD, Haiku or QNX. Keep the existing
+// libc doesn't expose uselocale on NetBSD or QNX. Keep the existing
 // POSIX matcher there without changing the process-wide locale.
-#[cfg(all(
-    unix,
-    not(any(target_os = "netbsd", target_os = "haiku", target_os = "nto"))
-))]
+#[cfg(not(any(target_os = "netbsd", target_os = "nto")))]
 mod locale {
     use std::{ffi::CStr, io, ptr};
 
@@ -106,7 +100,6 @@ mod locale {
 
 // Git searches the complete message with a POSIX extended regular expression
 // without REG_NEWLINE. In particular, '.' also matches a newline.
-#[cfg(unix)]
 mod posix {
     use std::ffi::CString;
     use std::mem::MaybeUninit;
@@ -164,26 +157,9 @@ mod posix {
     }
 }
 
-#[cfg(unix)]
 pub(super) use posix::MessagePattern;
 
-#[cfg(not(unix))]
-pub(super) struct MessagePattern(regex::bytes::Regex);
-
-#[cfg(not(unix))]
-impl MessagePattern {
-    fn compile(pattern: &str, revision: &str) -> Result<Self> {
-        if pattern.contains("(?") {
-            return Err(invalid_revision(revision));
-        }
-        regex::bytes::RegexBuilder::new(pattern)
-            .dot_matches_new_line(true)
-            .build()
-            .map(Self)
-            .map_err(|_| invalid_revision(revision))
-    }
-
-    pub(super) fn is_match(&self, message: &[u8]) -> Result<bool> {
-        Ok(self.0.is_match(message))
-    }
-}
+// Exercise the portable matcher on POSIX CI hosts too.
+#[cfg(test)]
+#[path = "pattern_fallback.rs"]
+mod fallback;

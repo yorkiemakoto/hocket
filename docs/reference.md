@@ -30,7 +30,10 @@ and state without checking the repository again. Reusing it with a different
 body returns `409`. A rejected submission leaves the key available for retry.
 
 Send a JSON object with exactly the fields in the OpenAPI `TaskSpec` schema.
-Arrays, unknown fields and missing or mistyped fields return `400 invalid_spec`.
+Malformed or truncated JSON returns `400 invalid_json`. In a complete JSON
+document, arrays, duplicate or unknown fields, and missing or mistyped
+fields return `400 invalid_spec`.
+
 The `auto`, `gix` and `git-cli` backends require the readable root of a Git
 working tree, linked worktree or bare repository. The daemon checks the
 canonical path and resolves `base_ref` to one commit. A subdirectory,
@@ -42,12 +45,17 @@ are checked when `llm_wait_ms > 0`.
 
 For commit-message searches such as `:/fix.*bug` and `HEAD^{/fix.*bug}`,
 use Git's extended regular expression syntax. The pattern sees the subject
-and body together, so `.` can match a newline. On Unix, the gix backend
-uses the system POSIX matcher. Where thread-local locales are available,
-it reads the daemon's character locale from `LC_ALL`, `LC_CTYPE` or `LANG`,
+and body together, so `.` can match a newline. Both search forms preserve
+regex escapes. For example, `HEAD^{/A\{2\}}` matches the literal `A{2}`.
+Double each backslash when writing the pattern in a JSON string.
+
+The gix backend uses the system POSIX matcher where the Rust libc bindings
+provide it. With thread-local locale support, the matcher reads the
+daemon's character locale from `LC_ALL`, `LC_CTYPE` or `LANG`,
 in that order. For example, `.` matches one character in a UTF-8 locale
-and one byte in the C locale. On non-Unix platforms the Rust regex fallback
-can differ for platform-specific expressions.
+and one byte in the C locale. Platforms without POSIX regex bindings,
+including illumos, use a Rust regex fallback. Its syntax and handling of
+multibyte characters can differ from the system Git.
 
 Errors are RFC 9457 problem details with
 `content-type: application/problem+json`:

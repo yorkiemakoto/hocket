@@ -17,15 +17,13 @@ async-trait = "0.1.92"
 futures-util = "0.3"
 gix = { version = "0.91", features = ["worktree-mutation", "sha256"] }
 nix = { version = "0.32.0", features = ["signal", "process"] }
+regex = "1"
 same-file = "1.0.6"
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.20"
 tokio = { version = "1.53.4", features = ["full"] }
 tracing = "0.1.45"
 uuid = { version = "1.20.0", features = ["v4", "serde"] }
-
-[target.'cfg(not(unix))'.dependencies]
-regex = "1"
 
 [dev-dependencies]
 tempfile = "3.27.0"
