@@ -575,15 +575,52 @@ fn commit_search_checks_out_the_matching_revision() {
     git(&repo, &["commit", "-am", "alpha"]);
     fs::write(repo.join("README.md"), "latest").unwrap();
     git(&repo, &["commit", "-am", "beta"]);
-    for kind in [WorktreeKind::Auto, WorktreeKind::GitCli] {
+    git(&repo, &["tag", "-a", "release", "-m", "release"]);
+    for kind in [WorktreeKind::Gix, WorktreeKind::Auto, WorktreeKind::GitCli] {
         let backend = build_worktree_backend(kind, &dir.path().join(format!("{kind:?}"))).unwrap();
-        backend.validate_source(&repo, ":/alpha").unwrap();
-        let checkout = backend.create(&repo, ":/alpha", "search").unwrap();
-        assert_eq!(
-            fs::read_to_string(checkout.join("README.md")).unwrap(),
-            "first"
-        );
-        backend.remove(&checkout).unwrap();
+        for rev in [
+            ":/alpha",
+            "HEAD^{/beta}^",
+            "release^{tag}^{/alph[a]}",
+            "HEAD^{/!-beta}",
+        ] {
+            backend.validate_source(&repo, rev).unwrap();
+            let checkout = backend.create_from_root(&repo, rev, "search").unwrap();
+            assert_eq!(
+                fs::read_to_string(checkout.join("README.md")).unwrap(),
+                "first",
+                "{kind:?} {rev}"
+            );
+            backend.remove(&checkout).unwrap();
+        }
+    }
+}
+
+#[test]
+fn shallow_boundary_is_not_a_missing_object() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    git(&repo, &["commit", "--allow-empty", "-m", "tip"]);
+    git(
+        &repo,
+        &["clone", "--no-local", "--depth=1", ".", "../shallow"],
+    );
+    let shallow = dir.path().join("shallow");
+    for kind in [WorktreeKind::Gix, WorktreeKind::Auto, WorktreeKind::GitCli] {
+        let backend = build_worktree_backend(kind, &dir.path().join(format!("{kind:?}"))).unwrap();
+        backend.validate_source(&shallow, "HEAD^{/tip}").unwrap();
+        for rev in ["HEAD^", "HEAD~1", "HEAD^{/init}", ":/init"] {
+            assert!(
+                matches!(
+                    backend.validate_source(&shallow, rev),
+                    Err(HocketError::InvalidSpec(_))
+                ),
+                "{kind:?} {rev}"
+            );
+        }
     }
 }
 

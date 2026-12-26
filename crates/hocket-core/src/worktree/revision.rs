@@ -1,129 +1,234 @@
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashSet};
 use std::io::ErrorKind;
+
+use gix::revision::plumbing::spec::{self, parse::delegate::Traversal};
+use gix::{Commit, ObjectId, Repository};
 
 use super::{invalid_repo, invalid_revision, HocketError, Result};
 
-pub(super) fn resolve(repo: &gix::Repository, revision: &str) -> Result<gix::ObjectId> {
-    let failure = |err: gix::Error| {
-        if err.is_permission_denied() {
-            return invalid_repo(repo.git_dir());
-        }
-        if err.is_resource_exhausted() || err.is_corrupted() || err.can_retry() {
-            return storage_error(revision, err);
-        }
-        // Some gix lookups lose the underlying I/O error. Retry just the
-        // referenced history, never scan the entire repository for damage.
-        if err.is_not_found() || revision.contains('~') {
-            if let Err(cause) = check_history(repo, revision) {
-                return cause;
-            }
-        }
-        invalid_revision(revision)
-    };
-    let spec = repo.rev_parse(revision).map_err(failure)?;
-    let gix::revision::plumbing::Spec::Include(id) = spec.detach() else {
-        return Err(invalid_revision(revision));
-    };
-    repo.find_object(id)
-        .and_then(|object| object.peel_to_commit())
-        .map(|commit| commit.id)
-        .map_err(failure)
-}
+mod navigation;
+use navigation::{Navigation, Step};
 
-fn storage_error(revision: &str, err: gix::Error) -> HocketError {
-    HocketError::Worktree(format!("gix could not resolve base_ref {revision}: {err}"))
-}
-
-// Called only on failure. An unknown name or a parent beyond the end of
-// history is a client error. A ref or parent pointing at a missing object is
-// a repository fault. gix can report both as NotFound, and its first-parent
-// traversal can discard an object error as an out-of-range ancestor.
-fn check_history(repo: &gix::Repository, revision: &str) -> Result<()> {
-    let (anchor, mut suffix) =
-        revision.split_at(revision.find(['^', '~', ':']).unwrap_or(revision.len()));
-    let name = if anchor == "@" { "HEAD" } else { anchor };
-    if name.is_empty() {
-        return Ok(());
+pub(super) fn resolve(repo: &Repository, revision: &str) -> Result<ObjectId> {
+    let source = Source { repo, revision };
+    // gix 0.91's high-level traversal can discard an object read error,
+    // or panic when a message search encounters both an error and no match.
+    // Use its grammar but perform the object reads ourselves.
+    if revision.starts_with(":/") || revision.contains(['^', '~']) {
+        return source.walk();
     }
-    let Ok(id) = repo
-        .find_reference(name)
-        .and_then(|mut r| r.follow_to_object())
-        .or_else(|_| repo.rev_parse_single(name))
-    else {
-        return Ok(());
-    };
-    let mut commit = read_commit(repo, id.detach(), revision)?;
-    let shallow = repo
-        .shallow_commits()
-        .map_err(|err| storage_error(revision, err))?;
-    loop {
-        // Only replay parent selectors. Keep all other syntax, including
-        // searches and ranges, under the revision parser's control.
-        while let Some(rest) = suffix
-            .strip_prefix("^{commit}")
-            .or_else(|| suffix.strip_prefix("^{}"))
-        {
-            suffix = rest;
+    Ok(source.commit(source.anchor(revision)?)?.id)
+}
+
+struct Source<'a> {
+    repo: &'a Repository,
+    revision: &'a str,
+}
+
+impl<'a> Source<'a> {
+    fn anchor(&self, name: &str) -> Result<ObjectId> {
+        let name = if name == "@" { "HEAD" } else { name };
+        // Follow symbolic references before reading objects. This distinguishes
+        // an unknown name or unborn HEAD from a ref with a missing target.
+        if let Some(mut reference) = self.repo.try_find_reference(name).ok().flatten() {
+            return reference
+                .follow_to_object()
+                .map(|id| id.detach())
+                .map_err(|err| self.parse_error(err));
         }
-        let Some(op @ (b'^' | b'~')) = suffix.as_bytes().first().copied() else {
-            return Ok(());
-        };
-        suffix = &suffix[1..];
-        let end = suffix.bytes().take_while(u8::is_ascii_digit).count();
-        if !suffix[end..].is_empty() && !suffix[end..].starts_with(['~', '^', ':']) {
-            return Ok(());
+        let spec = self
+            .repo
+            .rev_parse(name)
+            .map_err(|err| self.parse_error(err))?;
+        match spec.detach() {
+            gix::revision::plumbing::Spec::Include(id) => Ok(id),
+            _ => Err(invalid_revision(self.revision)),
         }
-        let count = match &suffix[..end] {
-            "" => 1,
-            num => num
-                .parse::<usize>()
-                .map_err(|_| invalid_revision(revision))?,
-        };
-        suffix = &suffix[end..];
-        if count == 0 {
-            continue;
-        }
-        let (steps, parent) = if op == b'~' {
-            (count, 0)
+    }
+
+    fn parse_error(&self, err: gix::Error) -> HocketError {
+        if err.is_corrupted() || err.is_resource_exhausted() || err.can_retry() {
+            self.storage_error(err)
         } else {
-            (1, count - 1)
-        };
-        for _ in 0..steps {
-            if shallow.as_ref().is_some_and(|ids| ids.contains(&commit.id)) {
-                return Ok(());
-            }
-            let Some(next) = commit.parent_ids().nth(parent) else {
-                return Ok(());
-            };
-            commit = read_commit(repo, next.detach(), revision)?;
+            invalid_revision(self.revision)
         }
     }
-}
 
-fn read_commit<'a>(
-    repo: &'a gix::Repository,
-    id: gix::ObjectId,
-    revision: &str,
-) -> Result<gix::Commit<'a>> {
-    let object = repo.find_object(id).map_err(|err| {
-        // The loose-object lookup may treat a non-searchable fan-out
-        // directory as a missing object. Ask the filesystem for the cause.
-        let hex = id.to_string();
-        let path = repo
-            .common_dir()
-            .join("objects")
-            .join(&hex[..2])
-            .join(&hex[2..]);
-        if err.is_permission_denied()
-            || path
+    fn storage_error(&self, err: gix::Error) -> HocketError {
+        if err.is_permission_denied() {
+            invalid_repo(self.repo.git_dir())
+        } else {
+            HocketError::Worktree(format!(
+                "gix could not resolve base_ref {}: {err}",
+                self.revision
+            ))
+        }
+    }
+
+    fn object(&self, id: ObjectId) -> Result<gix::Object<'a>> {
+        self.repo.find_object(id).map_err(|err| {
+            // A non-searchable object directory can look like a missing
+            // object in gix. Recover the actual permission error.
+            let hex = id.to_string();
+            let path = self
+                .repo
+                .common_dir()
+                .join("objects")
+                .join(&hex[..2])
+                .join(&hex[2..]);
+            if path
                 .metadata()
                 .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied)
-        {
-            invalid_repo(repo.git_dir())
-        } else {
-            storage_error(revision, err)
+            {
+                invalid_repo(self.repo.git_dir())
+            } else {
+                self.storage_error(err)
+            }
+        })
+    }
+
+    // Read each target explicitly. A tree or blob cannot be checked out as
+    // a commit, but is a legitimate ref to skip in a global message search.
+    fn peel(&self, mut id: ObjectId) -> Result<Option<Commit<'a>>> {
+        let mut tags = HashSet::new();
+        loop {
+            let object = self.object(id)?;
+            match object.kind {
+                gix::object::Kind::Tag => {
+                    if !tags.insert(id) {
+                        return Err(HocketError::Worktree(format!("cyclic Git tag at {id}")));
+                    }
+                    id = object
+                        .into_tag()
+                        .target_id()
+                        .map_err(|err| self.storage_error(err))?
+                        .detach();
+                }
+                gix::object::Kind::Commit => {
+                    let commit = object.into_commit();
+                    commit.decode().map_err(|err| self.storage_error(err))?;
+                    return Ok(Some(commit));
+                }
+                _ => return Ok(None),
+            }
         }
-    })?;
-    object
-        .peel_to_commit()
-        .map_err(|_| invalid_revision(revision))
+    }
+
+    fn commit(&self, id: ObjectId) -> Result<Commit<'a>> {
+        self.peel(id)?
+            .ok_or_else(|| invalid_revision(self.revision))
+    }
+
+    fn walk(&self) -> Result<ObjectId> {
+        let invalid = || invalid_revision(self.revision);
+        let mut nav = Navigation::default();
+        spec::parse(self.revision.into(), &mut nav).map_err(|_| invalid())?;
+        if nav.unsupported {
+            return Err(invalid());
+        }
+        let mut current = if self.revision.starts_with(":/") {
+            None
+        } else {
+            let name = self.revision.split(['^', '~']).next().ok_or_else(invalid)?;
+            Some(self.anchor(name)?)
+        };
+        let shallow = self
+            .repo
+            .shallow_commits()
+            .map_err(|err| self.storage_error(err))?;
+        let boundary = |id: &ObjectId| shallow.as_ref().is_some_and(|ids| ids.contains(id));
+        for step in nav.steps {
+            current = Some(match step {
+                Step::RequireTag => {
+                    let id = current.ok_or_else(invalid)?;
+                    if self.object(id)?.kind != gix::object::Kind::Tag {
+                        return Err(invalid());
+                    }
+                    id
+                }
+                Step::Peel => self.commit(current.ok_or_else(invalid)?)?.id,
+                Step::Search(pattern, negated) => {
+                    let regex = regex::bytes::Regex::new(&pattern).map_err(|_| invalid())?;
+                    self.search(current, &regex, negated, boundary)?
+                }
+                Step::Traverse(kind) => {
+                    let mut commit = self.commit(current.ok_or_else(invalid)?)?;
+                    let (steps, parent) = match kind {
+                        Traversal::NthAncestor(n) => (n, 0),
+                        Traversal::NthParent(n) => (1, n.saturating_sub(1)),
+                    };
+                    for _ in 0..steps {
+                        if boundary(&commit.id) {
+                            return Err(invalid());
+                        }
+                        let next = commit
+                            .parent_ids()
+                            .nth(parent)
+                            .ok_or_else(invalid)?
+                            .detach();
+                        commit = self.commit(next)?;
+                    }
+                    commit.id
+                }
+            });
+        }
+        Ok(self.commit(current.ok_or_else(invalid)?)?.id)
+    }
+
+    fn search(
+        &self,
+        start: Option<ObjectId>,
+        regex: &regex::bytes::Regex,
+        negated: bool,
+        boundary: impl Fn(&ObjectId) -> bool,
+    ) -> Result<ObjectId> {
+        // Git visits the newest committer time first and preserves insertion
+        // order on ties. Do not inspect parents beyond a match or shallow tip.
+        let mut pending = BinaryHeap::new();
+        let mut seen = HashSet::new();
+        let mut enqueue = |id: ObjectId, queue: &mut BinaryHeap<_>| -> Result<()> {
+            if seen.insert(id) {
+                if let Some(commit) = self.peel(id)? {
+                    let time = commit.time().map_err(|err| self.storage_error(err))?;
+                    queue.push((time.seconds, Reverse(seen.len()), commit.id));
+                }
+            }
+            Ok(())
+        };
+        if let Some(id) = start {
+            enqueue(id, &mut pending)?;
+        } else {
+            let refs = self
+                .repo
+                .references()
+                .map_err(|err| self.storage_error(err))?;
+            for item in refs.all().map_err(|err| self.storage_error(err))? {
+                let id = item
+                    .and_then(|mut r| r.follow_to_object())
+                    .map_err(|err| self.storage_error(err))?;
+                enqueue(id.detach(), &mut pending)?;
+            }
+            if let Some(id) = self
+                .repo
+                .head()
+                .map_err(|err| self.storage_error(err))?
+                .id()
+            {
+                enqueue(id.detach(), &mut pending)?;
+            }
+        }
+        while let Some((_, _, id)) = pending.pop() {
+            let commit = self.commit(id)?;
+            if regex.is_match(commit.message_raw_sloppy()) != negated {
+                return Ok(commit.id);
+            }
+            if !boundary(&id) {
+                for parent in commit.parent_ids() {
+                    enqueue(parent.detach(), &mut pending)?;
+                }
+            }
+        }
+        Err(invalid_revision(self.revision))
+    }
 }

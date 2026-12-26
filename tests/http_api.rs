@@ -129,7 +129,20 @@ async fn corrupt_repository_data_is_not_a_bad_revision() {
         };
         let head = object("HEAD");
         let parent = object("HEAD^");
-        let tip = ["HEAD", "HEAD^{commit}", "@", "main"].as_slice();
+        common::git(&harness.repo, &["tag", "-a", "release", "-m", "release"]);
+        common::git(&harness.repo, &["tag", "tip"]);
+        let tip = [
+            "HEAD",
+            "HEAD^{commit}",
+            "@",
+            "main",
+            "release",
+            "release^{commit}",
+            "tip",
+            ":/second",
+            "HEAD^{/second}",
+        ]
+        .as_slice();
         let first = ["HEAD^", "HEAD~1", "@~", "main~1^{commit}"].as_slice();
         common::git(&harness.repo, &["pack-refs", "--all", "--prune"]);
         for (file, bytes, revisions) in [
@@ -172,6 +185,98 @@ async fn corrupt_repository_data_is_not_a_bad_revision() {
         harness.wait(&repaired.id, TaskState::Completed).await;
         server.abort();
         harness.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn message_search_propagates_object_errors_without_panicking() {
+    if !common::git_available() {
+        return;
+    }
+    for kind in [WorktreeKind::Gix, WorktreeKind::GitCli, WorktreeKind::Auto] {
+        let h = HarnessBuilder::new().worktree_kind(kind).build();
+        let (base, server) = spawn_server(h.scheduler.clone()).await;
+        let client = http_client();
+        common::git(&h.repo, &["commit", "--allow-empty", "-m", "alpha"]);
+        common::git(&h.repo, &["commit", "--allow-empty", "-m", "beta"]);
+        let id = common::git(&h.repo, &["rev-parse", "HEAD^"]);
+        let (prefix, suffix) = id.trim().split_at(2);
+        let shard = h.repo.join(".git/objects").join(prefix);
+        let object = shard.join(suffix);
+        let backup = h.dir.path().join("saved");
+        let submit = |spec: &hocket_core::TaskSpec| {
+            client
+                .post(format!("{base}/v1/tasks"))
+                .header("Idempotency-Key", "search")
+                .json(spec)
+                .send()
+        };
+        for (fault, expected) in [
+            ("no match", 400),
+            ("missing", 500),
+            ("corrupt", 500),
+            ("permission", 400),
+        ] {
+            let pattern = if fault == "no match" {
+                "absent"
+            } else {
+                "alpha"
+            };
+            let original = shard.metadata().unwrap().permissions();
+            match fault {
+                "missing" | "corrupt" => {
+                    std::fs::rename(&object, &backup).unwrap();
+                    if fault == "corrupt" {
+                        std::fs::write(&object, b"broken").unwrap();
+                    }
+                }
+                "permission" => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o000))
+                            .unwrap();
+                        if std::fs::File::open(&object).is_ok() {
+                            std::fs::set_permissions(&shard, original).unwrap();
+                            continue;
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    continue;
+                }
+                _ => {}
+            }
+            for revision in [format!("HEAD^{{/{pattern}}}"), format!(":/{pattern}")] {
+                let mut spec = h.spec(&[], 0);
+                spec.base_ref = revision.clone();
+                let error = h.scheduler.submit(spec.clone()).unwrap_err();
+                let code = match (&error, expected) {
+                    (HocketError::InvalidSpec(_), 400) => "invalid_spec",
+                    (HocketError::Worktree(_), 500) => "worktree_error",
+                    _ => panic!("{kind:?} {fault} {revision}: {error:?}"),
+                };
+                let response = submit(&spec).await.unwrap();
+                assert_eq!(
+                    response.status().as_u16(),
+                    expected,
+                    "{kind:?} {fault} {revision}"
+                );
+                let problem: ProblemDetails = response.json().await.unwrap();
+                assert_eq!(problem.code.as_deref(), Some(code));
+                assert!(h.scheduler.tasks().is_empty());
+            }
+            if fault == "permission" {
+                std::fs::set_permissions(&shard, original).unwrap();
+            } else if backup.exists() {
+                std::fs::rename(&backup, &object).unwrap();
+            }
+        }
+        let mut spec = h.spec(&[], 0);
+        spec.base_ref = "HEAD^{/alpha}".into();
+        let task: CreateTaskResponse = submit(&spec).await.unwrap().json().await.unwrap();
+        h.wait(&task.id, TaskState::Completed).await;
+        server.abort();
+        h.shutdown().await;
     }
 }
 
