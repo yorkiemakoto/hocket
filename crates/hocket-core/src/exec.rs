@@ -1,12 +1,13 @@
-use std::io::Write;
+use std::io;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::Child;
 
 use crate::error::{HocketError, Result};
 use crate::isolation::IsolationBackend;
@@ -16,9 +17,9 @@ use crate::isolation::IsolationBackend;
 pub struct CommandResult {
     /// The command string that was executed.
     pub command: String,
-    /// Exit code, or None when the process was killed by a signal.
+    /// Exit code, or None on a signal or a timeout.
     pub exit_code: Option<i32>,
-    /// Whether the command exceeded its timeout and was killed.
+    /// Whether the command or its output streams exceeded the deadline.
     pub timed_out: bool,
     /// Wall clock duration in milliseconds.
     pub duration_ms: u64,
@@ -33,10 +34,11 @@ pub struct CommandResult {
 /// Runs one command inside a worktree and persists its output.
 #[async_trait]
 pub trait CommandExecutor: Send + Sync {
-    /// Execute the command with the worktree as working directory, appending
-    /// stdout and stderr to output_dir/stdout.log and output_dir/stderr.log.
+    /// Execute in the worktree using the task id as the isolation scope.
+    /// Append stdout and stderr to stdout.log and stderr.log in output_dir.
     async fn run(
         &self,
+        scope: &str,
         worktree: &Path,
         command: &str,
         output_dir: &Path,
@@ -90,13 +92,13 @@ impl TokioCommandExecutor {
 impl CommandExecutor for TokioCommandExecutor {
     async fn run(
         &self,
+        scope: &str,
         worktree: &Path,
         command: &str,
         output_dir: &Path,
         timeout: Duration,
     ) -> Result<CommandResult> {
-        let scope = scope_id(output_dir);
-        self.isolation.prepare(&scope)?;
+        self.isolation.prepare(scope)?;
         tokio::fs::create_dir_all(output_dir).await?;
 
         let started = Instant::now();
@@ -110,87 +112,128 @@ impl CommandExecutor for TokioCommandExecutor {
                 .map_err(|err| HocketError::Command(format!("failed to spawn sh: {err}")))?,
             Err(err) => return Err(HocketError::Command(format!("failed to spawn sh: {err}"))),
         };
-        let pid = child.id();
-        if let Some(pid) = pid {
-            if let Err(err) = self.isolation.attach(&scope, pid) {
+        if let Some(pid) = child.id() {
+            if let Err(err) = self.isolation.attach(scope, pid) {
                 kill_process_group(pid);
                 let _ = child.kill().await;
                 return Err(err);
             }
         }
 
-        let mut group = ProcessGroup {
-            pid,
-            scope: &scope,
-            isolation: self.isolation.as_ref(),
-        };
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| HocketError::Command("child stdout was not piped".into()))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| HocketError::Command("child stderr was not piped".into()))?;
-        let cap = self.max_output_bytes;
-        // Poll the pipes here so cancelling the command also drops both
-        // readers. Descendants can keep the pipes open after the shell exits.
-        let mut timed_out = false;
-        let (status, (out_buf, out_truncated), (err_buf, err_truncated)) = {
-            let capture = async {
-                tokio::try_join!(
-                    child.wait(),
-                    read_capped(stdout, cap),
-                    read_capped(stderr, cap)
-                )
-            };
-            tokio::pin!(capture);
-            match tokio::time::timeout(timeout, &mut capture).await {
-                Ok(result) => result,
-                Err(_) => {
-                    timed_out = true;
-                    group.kill();
-                    capture.await
-                }
-            }
-        }
-        .map_err(|err| HocketError::Command(format!("failed to capture command: {err}")))?;
-        group.pid = None;
+        let group = ProcessGroup::new(child, scope, self.isolation.as_ref());
+        let (status, stdout, stderr) = group
+            .capture(
+                timeout.saturating_sub(started.elapsed()),
+                self.max_output_bytes,
+            )
+            .await?;
 
         let result = CommandResult {
             command: command.to_string(),
-            exit_code: if timed_out { None } else { status.code() },
-            timed_out,
+            exit_code: status.and_then(|status| status.code()),
+            timed_out: status.is_none(),
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            stdout: String::from_utf8_lossy(&out_buf).into_owned(),
-            stderr: String::from_utf8_lossy(&err_buf).into_owned(),
-            output_truncated: out_truncated || err_truncated,
+            stdout: String::from_utf8_lossy(&stdout.bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr.bytes).into_owned(),
+            output_truncated: stdout.truncated || stderr.truncated,
         };
-        append_command_output(output_dir, &result)?;
+        append_command_output(output_dir, &result).await?;
         Ok(result)
     }
 }
 
-// Tokio's kill_on_drop covers the direct child only. Keep the group armed
-// until both the child and its output streams have finished.
+// Keep the original group id even after wait() reaps the leader. Descendants
+// may still hold the pipes, and cancellation must still reach them.
 struct ProcessGroup<'a> {
     pid: Option<u32>,
+    child: Option<Child>,
     scope: &'a str,
     isolation: &'a dyn IsolationBackend,
 }
 
-impl ProcessGroup<'_> {
+impl<'a> ProcessGroup<'a> {
+    fn new(child: Child, scope: &'a str, isolation: &'a dyn IsolationBackend) -> Self {
+        Self {
+            pid: child.id(),
+            child: Some(child),
+            scope,
+            isolation,
+        }
+    }
+
+    async fn capture(
+        mut self,
+        timeout: Duration,
+        cap: usize,
+    ) -> Result<(Option<ExitStatus>, CapturedOutput, CapturedOutput)> {
+        let child = self.child.as_mut().expect("child is only taken on drop");
+        // Keep partial output outside the future. At the deadline both readers
+        // are dropped, even if a writer has left the process group.
+        let mut out = CapturedOutput::default();
+        let mut err = CapturedOutput::default();
+        let capture = async {
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| io::Error::other("child stdout was not piped"))?;
+            let stderr = child
+                .stderr
+                .take()
+                .ok_or_else(|| io::Error::other("child stderr was not piped"))?;
+            tokio::try_join!(
+                child.wait(),
+                out.read_capped(stdout, cap),
+                err.read_capped(stderr, cap)
+            )
+        };
+        let status = match tokio::time::timeout(timeout, capture).await {
+            Ok(Ok((status, (), ()))) => {
+                self.pid = None;
+                Some(status)
+            }
+            Ok(Err(error)) => {
+                let _ = self.kill_and_reap().await;
+                return Err(HocketError::Command(format!(
+                    "failed to capture command: {error}"
+                )));
+            }
+            Err(_) => {
+                self.kill_and_reap().await?;
+                None
+            }
+        };
+        Ok((status, out, err))
+    }
+
     fn kill(&mut self) {
         if let Some(pid) = self.pid.take() {
             kill_process_group(pid);
             let _ = self.isolation.kill(self.scope);
         }
     }
+
+    async fn kill_and_reap(&mut self) -> io::Result<()> {
+        self.kill();
+        if let Some(child) = &mut self.child {
+            child.kill().await?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for ProcessGroup<'_> {
     fn drop(&mut self) {
         self.kill();
+        // A cancelled future cannot await the direct child. Signal it now and
+        // hand off only the wait, never the pipe readers.
+        if let Some(mut child) = self.child.take().filter(|child| child.id().is_some()) {
+            let _ = child.start_kill();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    let _ = child.wait().await;
+                });
+            }
+        }
     }
 }
 
@@ -275,8 +318,8 @@ fn spawn(
 ///
 /// The executor calls this for the process it started; singleflight joiners
 /// call it to persist the shared result into their own output directory.
-pub fn append_command_output(output_dir: &Path, result: &CommandResult) -> Result<()> {
-    std::fs::create_dir_all(output_dir)?;
+pub async fn append_command_output(output_dir: &Path, result: &CommandResult) -> Result<()> {
+    tokio::fs::create_dir_all(output_dir).await?;
     let header = format!(
         "=== command: {} | exit: {} | timed_out: {} | duration_ms: {} ===\n",
         result.command,
@@ -286,57 +329,49 @@ pub fn append_command_output(output_dir: &Path, result: &CommandResult) -> Resul
         result.timed_out,
         result.duration_ms
     );
-    append_section(&output_dir.join("stdout.log"), &header, &result.stdout)?;
-    append_section(&output_dir.join("stderr.log"), &header, &result.stderr)?;
+    append_section(&output_dir.join("stdout.log"), &header, &result.stdout).await?;
+    append_section(&output_dir.join("stderr.log"), &header, &result.stderr).await?;
     Ok(())
 }
 
-/// Isolation scope id for an output directory: its final component, which the
-/// scheduler sets to the task id.
-pub fn scope_id(output_dir: &Path) -> String {
-    output_dir
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
-fn append_section(path: &Path, header: &str, body: &str) -> Result<()> {
-    let mut file = std::fs::OpenOptions::new()
+async fn append_section(path: &Path, header: &str, body: &str) -> Result<()> {
+    let mut file = tokio::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(path)?;
-    file.write_all(header.as_bytes())?;
-    file.write_all(body.as_bytes())?;
+        .open(path)
+        .await?;
+    file.write_all(header.as_bytes()).await?;
+    file.write_all(body.as_bytes()).await?;
     if !body.is_empty() && !body.ends_with('\n') {
-        file.write_all(b"\n")?;
+        file.write_all(b"\n").await?;
     }
+    file.flush().await?;
     Ok(())
 }
 
-async fn read_capped<R: AsyncRead + Unpin>(
-    mut reader: R,
-    cap: usize,
-) -> std::io::Result<(Vec<u8>, bool)> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let mut truncated = false;
-    loop {
-        let read = reader.read(&mut chunk).await?;
-        if read == 0 {
-            break;
-        }
-        if buf.len() < cap {
-            let room = cap - buf.len();
-            let take = room.min(read);
-            buf.extend_from_slice(&chunk[..take]);
-            if take < read {
-                truncated = true;
+#[derive(Default)]
+struct CapturedOutput {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+impl CapturedOutput {
+    async fn read_capped(
+        &mut self,
+        mut reader: impl AsyncRead + Unpin,
+        cap: usize,
+    ) -> io::Result<()> {
+        let mut chunk = [0u8; 8192];
+        loop {
+            let read = reader.read(&mut chunk).await?;
+            if read == 0 {
+                return Ok(());
             }
-        } else {
-            truncated = true;
+            let take = (cap - self.bytes.len()).min(read);
+            self.bytes.extend_from_slice(&chunk[..take]);
+            self.truncated |= take < read;
         }
     }
-    Ok((buf, truncated))
 }
 
 #[cfg(unix)]
@@ -355,7 +390,7 @@ fn kill_process_group(_pid: u32) {}
 mod tests {
     use super::*;
     use crate::isolation::NoopBackend;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
     fn executor() -> TokioCommandExecutor {
         TokioCommandExecutor::new(Arc::new(NoopBackend))
@@ -428,6 +463,7 @@ mod tests {
 
         let result = executor()
             .run(
+                "task-1",
                 &worktree,
                 "hocket-no-such-program",
                 &dir.path().join("out"),
@@ -451,6 +487,7 @@ mod tests {
 
         let result = executor()
             .run(
+                "task-1",
                 &worktree,
                 "echo \"a  b\"",
                 &dir.path().join("out"),
@@ -473,6 +510,7 @@ mod tests {
 
         let result = executor()
             .run(
+                "task-1",
                 &worktree,
                 "/bin/echo a  b",
                 &dir.path().join("out"),
@@ -492,6 +530,7 @@ mod tests {
 
         let result = executor()
             .run(
+                "task-1",
                 &worktree,
                 "echo hello-hocket; echo oops >&2; pwd",
                 &output,
@@ -520,6 +559,7 @@ mod tests {
         std::fs::create_dir_all(&worktree).expect("worktree dir");
         let result = executor()
             .run(
+                "task-1",
                 &worktree,
                 "exit 3",
                 &dir.path().join("out"),
@@ -531,26 +571,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timeout_kills_the_process_group() {
+    async fn timeout_kills_background_writers_after_the_shell_exits() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let worktree = dir.path().join("wt");
-        std::fs::create_dir_all(&worktree).expect("worktree dir");
-        let marker = dir.path().join("marker");
-
-        let result = executor()
-            .run(
-                &worktree,
-                &format!("sleep 5 & sleep 5; touch {}", marker.display()),
-                &dir.path().join("out"),
+        let output = dir.path().join("out");
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            executor().run(
+                "task-1",
+                dir.path(),
+                "printf before; printf warning >&2; (sleep 1; touch escaped; sleep 4) &",
+                &output,
                 Duration::from_millis(200),
-            )
-            .await
-            .expect("command runs");
+            ),
+        )
+        .await
+        .expect("must not wait for the background writer")
+        .expect("command runs");
 
         assert!(result.timed_out);
         assert_eq!(result.exit_code, None);
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(!marker.exists(), "the command must not have finished");
+        assert_eq!(result.stdout, "before");
+        assert_eq!(result.stderr, "warning");
+        for (log, body) in [("stdout.log", "before\n"), ("stderr.log", "warning\n")] {
+            let text = std::fs::read_to_string(output.join(log)).expect("log");
+            assert!(text.contains("timed_out: true"));
+            assert!(text.ends_with(body));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!dir.path().join("escaped").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deadline_drops_a_pipe_held_outside_the_process_group() {
+        use std::io::Write;
+        use std::os::fd::OwnedFd;
+
+        // Keep the writer here to model a descendant in a different session.
+        // Killing the command group cannot cause EOF on this pipe.
+        let (reader, mut writer) = io::pipe().expect("pipe");
+        writer.write_all(b"abcdef").expect("write");
+        let mut child = spawn(&None, "printf err >&2", Path::new(".")).expect("spawn");
+        let stdout = std::process::ChildStdout::from(OwnedFd::from(reader));
+        child.stdout = Some(tokio::process::ChildStdout::from_std(stdout).expect("stdout"));
+        let group = ProcessGroup::new(child, "task-1", &NoopBackend);
+        let (status, out, err) = tokio::time::timeout(
+            Duration::from_secs(2),
+            group.capture(Duration::from_millis(200), 3),
+        )
+        .await
+        .expect("the open writer must not extend the deadline")
+        .expect("capture");
+        assert!(status.is_none());
+        assert_eq!(out.bytes, b"abc");
+        assert!(out.truncated);
+        assert_eq!(err.bytes, b"err");
+        assert!(!err.truncated);
+        assert_eq!(
+            writer.write(b"x").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
     }
 
     #[tokio::test]
@@ -561,6 +641,7 @@ mod tests {
         let executor = TokioCommandExecutor::new(Arc::new(NoopBackend)).with_max_output_bytes(16);
         let result = executor
             .run(
+                "task-1",
                 &worktree,
                 "printf '0123456789abcdefghijklmnopqrstuvwxyz'",
                 &dir.path().join("out"),
@@ -575,14 +656,17 @@ mod tests {
     #[tokio::test]
     async fn read_capped_marks_later_chunks_after_the_cap() {
         let bytes = vec![b'x'; 16 * 1024];
-        let mut reader: &[u8] = &bytes;
-        let (captured, truncated) = read_capped(&mut reader, 16).await.expect("read");
-        assert_eq!(captured.len(), 16);
-        assert!(truncated);
+        let mut output = CapturedOutput::default();
+        output
+            .read_capped(bytes.as_slice(), 16)
+            .await
+            .expect("read");
+        assert_eq!(output.bytes.len(), 16);
+        assert!(output.truncated);
     }
 
-    #[test]
-    fn append_output_formats_signal_and_newline_boundaries() {
+    #[tokio::test]
+    async fn append_output_formats_signal_and_newline_boundaries() {
         let dir = tempfile::tempdir().expect("tempdir");
         append_command_output(
             dir.path(),
@@ -596,18 +680,13 @@ mod tests {
                 output_truncated: false,
             },
         )
+        .await
         .expect("append output");
         let stdout = std::fs::read_to_string(dir.path().join("stdout.log")).expect("stdout");
         assert!(stdout.contains("exit: signal"));
         assert!(stdout.ends_with("without newline\n"));
         let stderr = std::fs::read_to_string(dir.path().join("stderr.log")).expect("stderr");
         assert!(stderr.contains("timed_out: true"));
-    }
-
-    #[test]
-    fn scope_id_uses_final_component() {
-        assert_eq!(scope_id(Path::new("/tmp/outputs/task-9")), "task-9");
-        assert_eq!(scope_id(Path::new("/")), "unknown");
     }
 
     #[test]
@@ -618,6 +697,7 @@ mod tests {
     struct TestIsolation {
         fail_prepare: AtomicBool,
         fail_attach: AtomicBool,
+        pid: AtomicU32,
         kills: AtomicUsize,
     }
 
@@ -626,13 +706,15 @@ mod tests {
             Self {
                 fail_prepare: AtomicBool::new(false),
                 fail_attach: AtomicBool::new(false),
+                pid: AtomicU32::new(0),
                 kills: AtomicUsize::new(0),
             }
         }
     }
 
     impl IsolationBackend for TestIsolation {
-        fn prepare(&self, _scope: &str) -> Result<()> {
+        fn prepare(&self, scope: &str) -> Result<()> {
+            assert_eq!(scope, "task-1");
             if self.fail_prepare.load(Ordering::SeqCst) {
                 Err(HocketError::Unsupported("prepare failed".into()))
             } else {
@@ -640,7 +722,9 @@ mod tests {
             }
         }
 
-        fn attach(&self, _scope: &str, _pid: u32) -> Result<()> {
+        fn attach(&self, scope: &str, pid: u32) -> Result<()> {
+            assert_eq!(scope, "task-1");
+            self.pid.store(pid, Ordering::SeqCst);
             if self.fail_attach.load(Ordering::SeqCst) {
                 Err(HocketError::Unsupported("attach failed".into()))
             } else {
@@ -648,10 +732,66 @@ mod tests {
             }
         }
 
-        fn kill(&self, _scope: &str) -> Result<()> {
+        fn kill(&self, scope: &str) -> Result<()> {
+            assert_eq!(scope, "task-1");
             self.kills.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+    }
+
+    #[cfg(unix)]
+    fn reaped(isolation: &TestIsolation) -> bool {
+        use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+        let pid = isolation.pid.load(Ordering::SeqCst);
+        assert_ne!(pid, 0);
+        kill(Pid::from_raw(pid as i32), None) == Err(Errno::ESRCH)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capture_error_reaps_the_child_before_returning() {
+        let isolation = TestIsolation::new();
+        let mut child = spawn(&None, "exec sleep 10", Path::new(".")).expect("spawn");
+        isolation.attach("task-1", child.id().unwrap()).unwrap();
+        child.stderr.take();
+        let group = ProcessGroup::new(child, "task-1", &isolation);
+        let result = group.capture(Duration::from_secs(1), 16).await;
+        assert!(matches!(result, Err(HocketError::Command(_))));
+        assert_eq!(isolation.kills.load(Ordering::SeqCst), 1);
+        assert!(reaped(&isolation));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn aborting_a_command_reaps_the_shell() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let isolation = Arc::new(TestIsolation::new());
+        let executor = TokioCommandExecutor::new(isolation.clone());
+        let path = dir.path().to_owned();
+        let task = tokio::spawn(async move {
+            executor
+                .run(
+                    "task-1",
+                    &path,
+                    "sleep 10 & echo ready > ready; wait",
+                    &path.join("logs"),
+                    Duration::from_secs(30),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !dir.path().join("ready").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert_eq!(isolation.kills.load(Ordering::SeqCst), 1);
+            while !reaped(&isolation) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("shell must be reaped after abort");
     }
 
     #[tokio::test]
@@ -662,6 +802,7 @@ mod tests {
         isolation.fail_prepare.store(true, Ordering::SeqCst);
         let error = executor
             .run(
+                "task-1",
                 dir.path(),
                 "true",
                 &dir.path().join("prepare-output"),
@@ -675,6 +816,7 @@ mod tests {
         isolation.fail_attach.store(true, Ordering::SeqCst);
         let error = executor
             .run(
+                "task-1",
                 dir.path(),
                 "sleep 5",
                 &dir.path().join("attach-output"),
@@ -683,10 +825,13 @@ mod tests {
             .await
             .expect_err("attach failure");
         assert!(matches!(error, HocketError::Unsupported(_)));
+        #[cfg(unix)]
+        assert!(reaped(&isolation));
 
         isolation.fail_attach.store(false, Ordering::SeqCst);
         let result = executor
             .run(
+                "task-1",
                 dir.path(),
                 "sleep 5",
                 &dir.path().join("timeout-output"),
@@ -696,6 +841,8 @@ mod tests {
             .expect("timeout is an execution result");
         assert!(result.timed_out);
         assert_eq!(isolation.kills.load(Ordering::SeqCst), 1);
+        #[cfg(unix)]
+        assert!(reaped(&isolation));
     }
 
     #[tokio::test]
@@ -703,6 +850,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let error = executor()
             .run(
+                "task-1",
                 &dir.path().join("does-not-exist"),
                 "hocket-no-such-program",
                 &dir.path().join("output"),

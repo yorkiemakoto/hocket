@@ -202,7 +202,7 @@ async fn scenario_run(quick: bool) -> String {
     for _ in 0..iterations {
         let t = Instant::now();
         let result = executor
-            .run(&plain, "true", &output, Duration::from_secs(30))
+            .run("bench", &plain, "true", &output, Duration::from_secs(30))
             .await
             .expect("run");
         assert_eq!(result.exit_code, Some(0));
@@ -1134,6 +1134,7 @@ impl GatedExecutor {
 impl CommandExecutor for GatedExecutor {
     async fn run(
         &self,
+        scope: &str,
         worktree: &Path,
         command: &str,
         output_dir: &Path,
@@ -1142,7 +1143,9 @@ impl CommandExecutor for GatedExecutor {
         self.runs.fetch_add(1, Ordering::SeqCst);
         let permit = self.gate.acquire().await.expect("gate");
         permit.forget();
-        self.inner.run(worktree, command, output_dir, timeout).await
+        self.inner
+            .run(scope, worktree, command, output_dir, timeout)
+            .await
     }
 }
 
