@@ -72,7 +72,13 @@ def main():
     for j, case in enumerate(cases(args.mode)):
         name = f"cell-{j+1:02}.json.gz"
         if j < len(meta["order"]):
-            require(meta["order"][j]["case"] == case and (folder/name).is_file(), "invalid prefix")
+            prior = meta["order"][j]
+            require(prior["case"] == case and (folder/name).is_file() ==
+                    (prior["outcome"] != "not-started"), "invalid prefix")
+            continue
+        if case[0].upper() == "G" and "auto_stop" in meta:
+            meta["order"].append(dict(case=case, outcome="not-started"))
+            save("running")
             continue
         require(not (folder/name).exists() and installed() == meta["installed"] and
                 fingerprint() == meta["protocol"] and
@@ -95,6 +101,15 @@ def main():
         data = json.loads(raw)
         info["outcome"] = data["outcome"]
         meta["order"].append(info)
+        # A failed real Git task disqualifies auto. Leave the independently
+        # isolated A/P comparison running in its original order.
+        if (args.mode == "full" and case[0].upper() == "G" and data["outcome"] == "ValueError"
+                and data["removed"] and data["installed"] == meta["installed"]
+                and data.get("diagnostics")):
+            meta["auto_stop"] = name
+            save("running")
+            print("Auto backend rejected", name, data["diagnostics"], flush=True)
+            continue
         if data["outcome"] != "complete" or not data["removed"] or data["installed"] != meta["installed"]:
             save("arm-stop")
             raise SystemExit(f"Stopped {name}: {data['outcome']}")
@@ -103,7 +118,9 @@ def main():
         print(f"{case[1]} repairs validated in {elapsed/1e6:.3f}s, task directories and root removed",
               flush=True)
         save("running")
-    save("finished")
+    save("auto-rejected" if "auto_stop" in meta else "finished")
+    if "auto_stop" in meta:
+        raise SystemExit("Auto backend stopped. Remaining A/P runs recorded.")
     if args.mode == "example":
         print("Read and fix verified. See 0.request, 0.answer, 0.patch, 0.report and case 1.")
 

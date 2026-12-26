@@ -2,6 +2,7 @@
 
 from .admission import Admission, FairQueue
 from .batches import BatchQueue
+from .calls import CallQueue
 from .client import AsyncHocketClient, EventStreamError, HocketError
 from .models import (
     CreateTaskResponse,
@@ -19,6 +20,7 @@ __all__ = [
     "Admission",
     "AsyncHocketClient",
     "BatchQueue",
+    "CallQueue",
     "CreateTaskResponse",
     "EventStreamError",
     "FairQueue",

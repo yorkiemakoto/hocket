@@ -58,6 +58,16 @@ class RepairExecutor:
                     row["notice_us"] = time.time_ns() // 1000 - round(stamp * 1e6)
                     row["clear"] = not compute and not leases["llm_streams"]
                     if state != "completed" or status["error"] or not row["clear"]:
+                        # Keep only known categories. Raw errors may include local paths.
+                        detail = (status["error"] or "").lower()
+                        hints = ("worktree error", "io error", "command error", "timed out",
+                                 "primary failed", "fallback failed", "worktree add",
+                                 "worktree remove", "could not locate", "could not open",
+                                 "no such file", "already exists", "file exists",
+                                 "permission denied", "too many open files", "locked",
+                                 "not a directory", "not empty", "not a git repository",
+                                 "cannot lock", "resource temporarily unavailable")
+                        row["reason"] = [h for h in hints if h in detail] or ["unknown"]
                         raise ValueError("unsuccessful terminal state")
                     break
         row["closed"] = self.now()

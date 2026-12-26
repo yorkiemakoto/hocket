@@ -260,6 +260,9 @@ async def child(case, output, binary, payload):
                       samples=cell.samples, sample_keys=SAMPLES, peak_live=cell.peak_live,
                       audit=cell.audit, installed=installed())
     result["removed"] = not root.exists()
+    if outcome != "complete":
+        result["diagnostics"] = {str(r["receipt"]): r["reason"] for r in cell.rows.values()
+                                 if "reason" in r}
     if hasattr(cell, "origin"):
         result["removed_us"] = cell.us()
     return result
