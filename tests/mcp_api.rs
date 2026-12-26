@@ -100,6 +100,26 @@ async fn mcp_tools_endpoint_when_enabled() {
         );
     }
 
+    // A rejected source uses the same problem document as HTTP, inside MCP.
+    let (_, rejected) = rpc(
+        &client,
+        &base,
+        json!({
+            "jsonrpc": "2.0", "id": 30, "method": "tools/call",
+            "params": {
+                "name": "hocket_submit_task",
+                "arguments": {"repo": harness.repo, "base_ref": "no-such-revision"}
+            }
+        }),
+    )
+    .await;
+    let (is_error, text) = tool_result(&rejected);
+    assert!(is_error, "{text}");
+    let problem: ProblemDetails = serde_json::from_str(&text).unwrap();
+    assert_eq!(problem.status, 400);
+    assert_eq!(problem.code.as_deref(), Some("invalid_spec"));
+    assert!(harness.scheduler.tasks().is_empty());
+
     // tools/call submit
     let (_, submitted) = rpc(
         &client,

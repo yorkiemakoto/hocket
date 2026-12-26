@@ -204,7 +204,7 @@ async fn call_tool(state: &AppState, params: &Value, id: &Value) -> Result<Value
     }
 
     match name {
-        "hocket_submit_task" => Ok(match submit_task(state, &arguments) {
+        "hocket_submit_task" => Ok(match submit_task(state, &arguments).await {
             Ok(resource) => tool_ok(&resource),
             Err(err) => tool_problem(err),
         }),
@@ -234,7 +234,7 @@ async fn call_tool(state: &AppState, params: &Value, id: &Value) -> Result<Value
     }
 }
 
-fn submit_task(state: &AppState, arguments: &Value) -> Result<TaskResource, ApiError> {
+async fn submit_task(state: &AppState, arguments: &Value) -> Result<TaskResource, ApiError> {
     let repo = arguments
         .get("repo")
         .and_then(Value::as_str)
@@ -290,7 +290,7 @@ fn submit_task(state: &AppState, arguments: &Value) -> Result<TaskResource, ApiE
         .get("idempotency_key")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let (id, _) = state.submit_task(spec, key.as_deref())?;
+    let (id, _) = state.submit_task(spec, key.as_deref()).await?;
     let task = state
         .scheduler
         .task(&id)
@@ -654,29 +654,33 @@ mod tests {
         assert_eq!(unknown["error"]["code"], -32602);
 
         assert_eq!(
-            submit_task(&state, &json!({})).unwrap_err().status,
+            submit_task(&state, &json!({})).await.unwrap_err().status,
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
             submit_task(&state, &json!({"repo": "/unused", "commands": "bad"}))
+                .await
                 .unwrap_err()
                 .status,
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
             submit_task(&state, &json!({"repo": "/unused", "commands": [1]}))
+                .await
                 .unwrap_err()
                 .status,
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
             submit_task(&state, &json!({"repo": "/unused", "llm_wait_ms": "bad"}))
+                .await
                 .unwrap_err()
                 .status,
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
             submit_task(&state, &json!({"repo": "/unused", "keep_worktree": "bad"}))
+                .await
                 .unwrap_err()
                 .status,
             StatusCode::BAD_REQUEST
@@ -685,7 +689,7 @@ mod tests {
             &state,
             &json!({"repo": "/unused", "base_ref": "main", "commands": null, "llm_provider": "mock", "llm_wait_ms": null, "keep_worktree": null, "idempotency_key": "mcp-key"}),
         )
-        .expect("submit");
+        .await.expect("submit");
         assert_eq!(submitted.spec.base_ref, "main");
 
         assert_eq!(

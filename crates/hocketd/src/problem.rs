@@ -1,6 +1,6 @@
 //! RFC 9457 problem details for API errors.
 
-use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -127,14 +127,29 @@ impl From<HocketError> for ApiError {
 
 impl From<JsonRejection> for ApiError {
     fn from(rejection: JsonRejection) -> Self {
+        // A well-formed body that cannot deserialize into TaskSpec is a
+        // validation failure, just like one rejected by TaskSpec::validate.
+        if matches!(rejection, JsonRejection::JsonDataError(_)) {
+            return Self::bad_request("invalid_spec", rejection.body_text());
+        }
         let status = rejection.status();
         let code = match status {
             StatusCode::UNSUPPORTED_MEDIA_TYPE => "unsupported_media_type",
             StatusCode::PAYLOAD_TOO_LARGE => "payload_too_large",
-            StatusCode::UNPROCESSABLE_ENTITY => "invalid_json",
             _ => "invalid_json",
         };
         Self::new(status, code, "Invalid request body", rejection.body_text())
+    }
+}
+
+impl From<PathRejection> for ApiError {
+    fn from(rejection: PathRejection) -> Self {
+        Self::new(
+            rejection.status(),
+            "invalid_path",
+            "Invalid request path",
+            rejection.body_text(),
+        )
     }
 }
 

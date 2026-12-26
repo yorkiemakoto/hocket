@@ -1,8 +1,155 @@
 mod common;
 
 use common::{get_task_http, http_client, spawn_server, wait_for_state_http, HarnessBuilder};
-use hocket_core::{MetricsSnapshot, TaskState};
+use hocket_core::{HocketError, MetricsSnapshot, TaskState, WorktreeKind};
 use hocketd::{CreateTaskResponse, ProblemDetails, TaskListResponse};
+
+async fn assert_bad_request(response: reqwest::Response, code: &str) -> ProblemDetails {
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/problem+json"
+    );
+    let problem: ProblemDetails = response.json().await.expect("problem details");
+    assert_eq!(problem.status, 400);
+    assert_eq!(problem.code.as_deref(), Some(code));
+    problem
+}
+
+#[tokio::test]
+async fn invalid_sources_never_create_tasks_or_consume_idempotency_keys() {
+    if !common::git_available() {
+        eprintln!("SKIPPED: git is not available");
+        return;
+    }
+    let harness = HarnessBuilder::new().build();
+    let (base, server) = spawn_server(harness.scheduler.clone()).await;
+    let client = http_client();
+    let submit = |spec: &hocket_core::TaskSpec| {
+        client
+            .post(format!("{base}/v1/tasks"))
+            .header("Idempotency-Key", "retry")
+            .json(spec)
+    };
+    let valid = harness.spec(&[], 0);
+    for path in [
+        harness.dir.path().join("missing"),
+        harness.dir.path().to_owned(),
+        harness.repo.join("README.md"),
+    ] {
+        let mut spec = valid.clone();
+        spec.repo = path;
+        let problem = assert_bad_request(submit(&spec).send().await.unwrap(), "invalid_spec").await;
+        assert!(problem.detail.contains("repo"), "{problem:?}");
+    }
+    let mut bad_ref = valid.clone();
+    bad_ref.base_ref = "no-such-revision".into();
+    assert!(matches!(
+        harness.scheduler.submit(bad_ref.clone()),
+        Err(HocketError::InvalidSpec(_))
+    ));
+    let problem = assert_bad_request(submit(&bad_ref).send().await.unwrap(), "invalid_spec").await;
+    assert!(problem.detail.contains("base_ref"), "{problem:?}");
+    assert!(harness.scheduler.tasks().is_empty());
+    assert_eq!(harness.worktrees_root.read_dir().unwrap().count(), 0);
+
+    // Concurrent retries create one task. A later replay needs no live repository.
+    let (first, second) = tokio::join!(submit(&valid).send(), submit(&valid).send());
+    let first: CreateTaskResponse = first.unwrap().json().await.unwrap();
+    let second: CreateTaskResponse = second.unwrap().json().await.unwrap();
+    assert_eq!(first.id, second.id);
+    harness.wait(&first.id, TaskState::Completed).await;
+    std::fs::rename(&harness.repo, harness.dir.path().join("moved")).unwrap();
+    let replay: CreateTaskResponse = submit(&valid).send().await.unwrap().json().await.unwrap();
+    assert_eq!(first.id, replay.id);
+    assert_eq!(harness.scheduler.tasks().len(), 1);
+    server.abort();
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn git_operational_failure_is_a_server_error() {
+    if !common::git_available() {
+        return;
+    }
+    let harness = HarnessBuilder::new()
+        .worktree_kind(WorktreeKind::GitCli)
+        .build();
+    // Keep the repository and commit intact, but make Git itself fail to start up.
+    std::fs::write(harness.repo.join(".git/config"), "[broken\n").unwrap();
+    let (base, server) = spawn_server(harness.scheduler.clone()).await;
+    let response = http_client()
+        .post(format!("{base}/v1/tasks"))
+        .json(&harness.spec(&[], 0))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let problem: ProblemDetails = response.json().await.unwrap();
+    assert_eq!(problem.code.as_deref(), Some("worktree_error"));
+    assert!(harness.scheduler.tasks().is_empty());
+    server.abort();
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn missing_and_mistyped_fields_are_bad_requests() {
+    let harness = HarnessBuilder::new()
+        .without_repo()
+        .worktree_kind(WorktreeKind::Plain)
+        .build();
+    let (base, server) = spawn_server(harness.scheduler.clone()).await;
+    let client = http_client();
+    let mut spec = serde_json::to_value(harness.spec(&[], 0)).unwrap();
+    spec.as_object_mut().unwrap().remove("repo");
+    for value in [None, Some(serde_json::json!(false))] {
+        if let Some(value) = value {
+            spec["repo"] = value;
+        }
+        let response = client
+            .post(format!("{base}/v1/tasks"))
+            .json(&spec)
+            .send()
+            .await
+            .unwrap();
+        let problem = assert_bad_request(response, "invalid_spec").await;
+        assert!(problem.detail.contains("repo"), "{problem:?}");
+    }
+    assert!(harness.scheduler.tasks().is_empty());
+    server.abort();
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_path_encoding_returns_problem_details_on_all_task_routes() {
+    let harness = HarnessBuilder::new()
+        .without_repo()
+        .worktree_kind(WorktreeKind::Plain)
+        .build();
+    let (base, server) = spawn_server(harness.scheduler.clone()).await;
+    let client = http_client();
+    for path in ["%FF", "%FF/events", "%FF/logs/stdout", "id/logs/%FF"] {
+        let response = client
+            .get(format!("{base}/v1/tasks/{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_bad_request(response, "invalid_path").await;
+    }
+    for action in ["cancel", "resume"] {
+        let response = client
+            .post(format!("{base}/v1/tasks/%FF/{action}"))
+            .send()
+            .await
+            .unwrap();
+        assert_bad_request(response, "invalid_path").await;
+    }
+    server.abort();
+    harness.shutdown().await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn submit_query_and_error_paths() {
@@ -98,18 +245,7 @@ async fn submit_query_and_error_paths() {
         .send()
         .await
         .expect("post malformed");
-    assert!(matches!(
-        malformed.status(),
-        reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNPROCESSABLE_ENTITY
-    ));
-    assert_eq!(
-        malformed
-            .headers()
-            .get("content-type")
-            .and_then(|value| value.to_str().ok()),
-        Some("application/problem+json")
-    );
-    let _: ProblemDetails = malformed.json().await.expect("problem json");
+    assert_bad_request(malformed, "invalid_json").await;
 
     // Unknown route and method are JSON problems too.
     let unknown_route = client

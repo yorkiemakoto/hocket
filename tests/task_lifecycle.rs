@@ -69,7 +69,13 @@ async fn shutdown_drains_the_queue_and_cancels_all_lease_holders() {
 async fn closed_scheduler_rejects_new_tasks() {
     let h = plain().build();
     let (base, server) = spawn_server(h.scheduler.clone()).await;
+    let checked = h.scheduler.prepare_submission(h.spec(&[], 0)).unwrap();
+    assert!(h.scheduler.tasks().is_empty());
     h.shutdown().await;
+    assert!(matches!(
+        checked.enqueue(),
+        Err(hocket_core::HocketError::ShuttingDown)
+    ));
     h.scheduler.spawn_admission();
     let spec = h.spec(&[], 0);
     assert!(h.scheduler.submit(spec.clone()).is_err());

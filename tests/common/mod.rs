@@ -29,7 +29,7 @@ pub fn git_available() -> bool {
         .unwrap_or(false)
 }
 
-fn git(repo: &Path, args: &[&str]) {
+pub fn git(repo: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -41,6 +41,7 @@ fn git(repo: &Path, args: &[&str]) {
         "git {args:?} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    String::from_utf8(output.stdout).expect("git stdout")
 }
 
 /// Create a repository with one commit and return its canonical path.
@@ -527,6 +528,10 @@ impl GatedRemoveWorktree {
 }
 
 impl WorktreeBackend for GatedRemoveWorktree {
+    fn validate_source(&self, repo: &Path, base_ref: &str) -> Result<()> {
+        self.inner.validate_source(repo, base_ref)
+    }
+
     fn create(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf> {
         self.inner.create(repo, base_ref, task_id)
     }

@@ -26,7 +26,14 @@ served at `GET /openapi.json`.
 
 `POST /v1/tasks` accepts an optional `Idempotency-Key` header (up to 255
 bytes): replaying the same key with the same body returns the original task id
-and state; reusing it with a different body returns `409`.
+and state without checking the repository again. Reusing it with a different
+body returns `409`. A rejected submission leaves the key available for retry.
+
+The `auto`, `gix` and `git-cli` backends require a readable Git repository
+root and a `base_ref` that resolves to a commit. A missing or unreadable
+repository, an invalid revision, and missing or mistyped required fields
+return `400 invalid_spec` before a task is created. The `plain` test backend
+skips Git checks. Provider quotas are checked when `llm_wait_ms > 0`.
 
 Errors are RFC 9457 problem details with
 `content-type: application/problem+json`:
@@ -44,8 +51,10 @@ Errors are RFC 9457 problem details with
 
 `UnknownTask` maps to `404`, `Conflict` and `NotCancellable` to `409`,
 `UnknownProvider`, `InvalidSpec` and `Policy` to `400`, `Unsupported` to `501`,
-and worktree/internal errors to `500`. Malformed JSON, invalid query strings,
-unknown routes and wrong methods also return problem details.
+and worktree/internal errors to `500`. Malformed JSON returns `400 invalid_json`
+and invalid UTF-8 in path parameters returns `400 invalid_path`. Invalid query
+strings, oversized bodies (`413`), unsupported content types (`415`), unknown
+routes and wrong methods also return problem details.
 
 A task resource separates immutable `spec` from mutable `status`; host-local
 paths are not exposed. Logs are read through the logs endpoint.

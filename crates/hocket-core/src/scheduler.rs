@@ -130,6 +130,20 @@ pub struct TaskScheduler {
     inner: Arc<SchedulerInner>,
 }
 
+/// A checked spec bound to its scheduler. Dropping it has no side effects.
+/// Callers can arbitrate concurrent retries before publishing the task.
+pub struct PreparedSubmission {
+    scheduler: TaskScheduler,
+    spec: TaskSpec,
+}
+
+impl PreparedSubmission {
+    /// Publish and queue the task unless shutdown started during validation.
+    pub fn enqueue(self) -> Result<TaskId> {
+        self.scheduler.enqueue(self.spec)
+    }
+}
+
 impl TaskScheduler {
     /// Build a scheduler without starting the admission loop.
     pub fn new(config: SchedulerConfig, backends: Backends) -> Self {
@@ -178,15 +192,33 @@ impl TaskScheduler {
 
     /// Queue a task and return its id. Never blocks on capacity.
     ///
-    /// The spec is validated synchronously: an unknown provider, an empty
-    /// repo path or a blank/option-like base_ref is rejected here instead of
-    /// failing later during admission.
+    /// Validates the source synchronously. Async servers should run validation
+    /// on a blocking thread.
     pub fn submit(&self, spec: TaskSpec) -> Result<TaskId> {
+        self.prepare_submission(spec)?.enqueue()
+    }
+
+    /// Check the spec and source without holding the queue lock during Git I/O.
+    pub fn prepare_submission(&self, spec: TaskSpec) -> Result<PreparedSubmission> {
+        if lock(&self.inner.lifecycle).closed {
+            return Err(HocketError::ShuttingDown);
+        }
+        self.check_admission(&spec)?;
+        self.inner
+            .backends
+            .worktree
+            .validate_source(&spec.repo, &spec.base_ref)?;
+        Ok(PreparedSubmission {
+            scheduler: self.clone(),
+            spec,
+        })
+    }
+
+    fn enqueue(&self, spec: TaskSpec) -> Result<TaskId> {
         let mut lifecycle = lock(&self.inner.lifecycle);
         if lifecycle.closed {
             return Err(HocketError::ShuttingDown);
         }
-        self.check_admission(&spec)?;
         let deadline = self
             .inner
             .config

@@ -30,10 +30,10 @@ it does not do yet, and the order the benchmarks and the code point at next.
 - **A failed task keeps its worktree** for post-mortem; there is no reaper.
 - **Worktree removal uses `Force::DiscardChanges`**, so a successful task with
   `keep_worktree = false` deletes whatever its commands wrote.
-- **Repository resolution is asynchronous.** `POST /v1/tasks` rejects an empty
-  repo, empty/option-like `base_ref` and unknown providers synchronously, but a
-  missing repository or unresolvable revision fails when the worktree is
-  created and shows up in the task status.
+- **Validation does not pin a revision.** Git backends check the repository
+  and resolve `base_ref` at submission. They resolve it again when creating
+  the worktree. A branch can move in the meantime, and a repository or ref
+  that disappears can still fail the task. Use a commit ID for a fixed revision.
 - **Idempotency is in-memory.** The `Idempotency-Key` table lives in the daemon
   process and is lost on restart, like the task store.
 - **MCP is a stateless tools subset.** `/mcp` implements initialize, ping,

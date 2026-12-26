@@ -1,7 +1,7 @@
 mod common;
 
 use common::HarnessBuilder;
-use hocket_core::{TaskState, WorktreeKind};
+use hocket_core::{build_worktree_backend, HocketError, TaskState, WorktreeKind};
 
 async fn assert_isolation(kind: WorktreeKind) {
     if !common::git_available() {
@@ -44,4 +44,66 @@ async fn worktree_isolation_with_gix() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn worktree_isolation_with_git_cli() {
     assert_isolation(WorktreeKind::GitCli).await;
+}
+
+#[test]
+fn git_backends_require_a_readable_repo_and_a_commit_before_creation() {
+    if !common::git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = common::init_repo(dir.path());
+    let nested = repo.join("subdir");
+    std::fs::create_dir(&nested).unwrap();
+    common::git(&repo, &["tag", "-a", "release", "-m", "test"]);
+    let commit = common::git(&repo, &["rev-parse", "HEAD"]);
+    let tree = common::git(&repo, &["rev-parse", "HEAD^{tree}"]);
+    for kind in [WorktreeKind::Gix, WorktreeKind::GitCli, WorktreeKind::Auto] {
+        let root = dir.path().join(format!("{kind:?}"));
+        let backend = build_worktree_backend(kind, &root).unwrap();
+        for revision in ["HEAD", "main", "release", commit.trim()] {
+            backend.validate_source(&repo, revision).unwrap();
+        }
+        for revision in ["no-such-ref", tree.trim(), "HEAD~1"] {
+            assert!(
+                matches!(
+                    backend.validate_source(&repo, revision),
+                    Err(HocketError::InvalidSpec(_))
+                ),
+                "{kind:?} accepted {revision}"
+            );
+        }
+        for source in [&nested, &dir.path().join("missing"), dir.path()] {
+            assert!(
+                matches!(
+                    backend.validate_source(source, "HEAD"),
+                    Err(HocketError::InvalidSpec(_))
+                ),
+                "{kind:?} accepted {source:?}"
+            );
+        }
+        assert_eq!(root.read_dir().unwrap().count(), 0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_repo_is_invalid_even_if_git_can_search_the_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    if !common::git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = common::init_repo(dir.path());
+    let backend =
+        build_worktree_backend(WorktreeKind::Auto, &dir.path().join("worktrees")).unwrap();
+    let original = repo.metadata().unwrap().permissions();
+    std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o111)).unwrap();
+    let unreadable = repo.read_dir().is_err();
+    let result = backend.validate_source(&repo, "HEAD");
+    std::fs::set_permissions(&repo, original).unwrap();
+    // Privileged test runners can still read a mode 0111 directory.
+    if unreadable {
+        assert!(matches!(result, Err(HocketError::InvalidSpec(_))));
+    }
 }

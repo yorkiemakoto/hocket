@@ -9,6 +9,12 @@ use crate::lock;
 
 /// Creates and removes the isolated worktree of a task.
 pub trait WorktreeBackend: Send + Sync {
+    /// Check the source without creating a worktree. Backends that do not
+    /// consume a repository (e.g. plain directories) need no extra checks.
+    fn validate_source(&self, _repo: &Path, _base_ref: &str) -> Result<()> {
+        Ok(())
+    }
+
     /// Create a worktree for the task and return its path.
     fn create(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf>;
     /// Remove a worktree previously created by this backend.
@@ -59,6 +65,22 @@ fn prepare_root(root: &Path) -> Result<PathBuf> {
     Ok(std::fs::canonicalize(root)?)
 }
 
+fn check_repo_directory(repo: &Path) -> Result<()> {
+    use std::io::ErrorKind;
+    // Opening the directory also checks read access, unlike metadata alone.
+    std::fs::read_dir(repo).map_err(|err| match err.kind() {
+        ErrorKind::NotFound
+        | ErrorKind::PermissionDenied
+        | ErrorKind::NotADirectory
+        | ErrorKind::InvalidInput
+        | ErrorKind::InvalidFilename => {
+            HocketError::InvalidSpec(format!("cannot read repo {}: {err}", repo.display()))
+        }
+        _ => HocketError::Io(err),
+    })?;
+    Ok(())
+}
+
 /// gix based linked worktrees: the preferred backend.
 pub struct GixBackend {
     root: PathBuf,
@@ -73,9 +95,35 @@ impl GixBackend {
             repos: Mutex::new(HashMap::new()),
         })
     }
+
+    fn resolve(repo: &Path, base_ref: &str) -> Result<(gix::Repository, gix::ObjectId)> {
+        fn source_error(context: String, err: gix::Error) -> HocketError {
+            let detail = format!("{context}: {err}");
+            if err.is_resource_exhausted() || err.is_corrupted() || err.can_retry() {
+                HocketError::Worktree(detail)
+            } else {
+                HocketError::InvalidSpec(detail)
+            }
+        }
+        let repository = gix::open(repo).map_err(|err| {
+            source_error(format!("gix could not open repo {}", repo.display()), err)
+        })?;
+        // Peel to a commit so tags and revisions work like git worktree add --detach.
+        let spec = format!("{base_ref}^{{commit}}");
+        let id = repository
+            .rev_parse_single(spec.as_str())
+            .map_err(|err| source_error(format!("gix could not resolve base_ref {base_ref}"), err))?
+            .detach();
+        Ok((repository, id))
+    }
 }
 
 impl WorktreeBackend for GixBackend {
+    fn validate_source(&self, repo: &Path, base_ref: &str) -> Result<()> {
+        check_repo_directory(repo)?;
+        Self::resolve(repo, base_ref).map(|_| ())
+    }
+
     fn create(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf> {
         let destination = self.root.join(task_id);
         if destination.exists() {
@@ -84,15 +132,11 @@ impl WorktreeBackend for GixBackend {
                 destination.display()
             )));
         }
-        let repository = gix::open(repo).map_err(|err| {
-            HocketError::Worktree(format!("gix could not open {}: {err}", repo.display()))
+        let (repository, id) = Self::resolve(repo, base_ref).map_err(|err| match err {
+            HocketError::InvalidSpec(detail) => HocketError::Worktree(detail),
+            other => other,
         })?;
-        // Peel to a commit so tags and revisions work like git worktree add --detach.
-        let spec = format!("{base_ref}^{{commit}}");
-        let id = repository.rev_parse_single(spec.as_str()).map_err(|err| {
-            HocketError::Worktree(format!("gix could not resolve {base_ref}: {err}"))
-        })?;
-        let head = gix::worktree::add::Head::Detached(id.detach());
+        let head = gix::worktree::add::Head::Detached(id);
         let interrupt = AtomicBool::new(false);
         repository
             .add_worktree(&destination, head, gix::progress::Discard, &interrupt)
@@ -150,6 +194,50 @@ impl GitCliBackend {
 }
 
 impl WorktreeBackend for GitCliBackend {
+    fn validate_source(&self, repo: &Path, base_ref: &str) -> Result<()> {
+        check_repo_directory(repo)?;
+        // --show-prefix is empty at the repository root. Do not silently
+        // discover a different repository in a parent of the supplied path.
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args([
+                "rev-parse",
+                "--show-prefix",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+            ])
+            .arg(format!("{base_ref}^{{commit}}"))
+            .output()
+            .map_err(|err| HocketError::Worktree(format!("failed to run git: {err}")))?;
+        let invalid_repo = || {
+            HocketError::InvalidSpec(format!(
+                "cannot open repo {} as a Git repository root",
+                repo.display()
+            ))
+        };
+        match output.status.code() {
+            Some(0) if output.stdout.starts_with(b"\n") => Ok(()),
+            Some(0) => Err(invalid_repo()),
+            Some(1) => Err(HocketError::InvalidSpec(format!(
+                "cannot resolve base_ref {base_ref} to a commit"
+            ))),
+            // A fatal Git exit can also mean an operational failure. Only
+            // classify it as a bad path when the repository layout is absent.
+            Some(128)
+                if gix::discover::is_git(&repo.join(".git")).is_err()
+                    && gix::discover::is_git(repo).is_err() =>
+            {
+                Err(invalid_repo())
+            }
+            _ => Err(HocketError::Worktree(format!(
+                "git rev-parse failed: {}",
+                output.status
+            ))),
+        }
+    }
+
     fn create(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf> {
         let destination = self.root.join(task_id);
         if destination.exists() {
@@ -250,6 +338,12 @@ impl FallbackWorktreeBackend {
 }
 
 impl WorktreeBackend for FallbackWorktreeBackend {
+    fn validate_source(&self, repo: &Path, base_ref: &str) -> Result<()> {
+        self.primary
+            .validate_source(repo, base_ref)
+            .or_else(|_| self.fallback.validate_source(repo, base_ref))
+    }
+
     fn create(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf> {
         match self.primary.create(repo, base_ref, task_id) {
             Ok(path) => Ok(path),
