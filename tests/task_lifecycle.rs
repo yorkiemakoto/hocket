@@ -74,6 +74,7 @@ async fn concurrent_validation_rechecks_idempotency_and_shutdown_before_enqueuei
 
     struct DelayedValidation {
         entered: tokio::sync::mpsc::UnboundedSender<mpsc::Sender<()>>,
+        creates: mpsc::Sender<String>,
         inner: PlainWorktreeBackend,
     }
 
@@ -86,6 +87,7 @@ async fn concurrent_validation_rechecks_idempotency_and_shutdown_before_enqueuei
         }
 
         fn create(&self, repo: &Path, rev: &str, id: &str) -> hocket_core::Result<PathBuf> {
+            self.creates.send(id.to_owned()).unwrap();
             self.inner.create(repo, rev, id)
         }
 
@@ -96,9 +98,11 @@ async fn concurrent_validation_rechecks_idempotency_and_shutdown_before_enqueuei
 
     let root = tempfile::tempdir().unwrap();
     let (entered, mut pending) = tokio::sync::mpsc::unbounded_channel();
+    let (creates, created) = mpsc::channel();
     let h = plain()
         .worktree(Arc::new(DelayedValidation {
             entered,
+            creates,
             inner: PlainWorktreeBackend::new(root.path()).unwrap(),
         }))
         .build();
@@ -143,7 +147,8 @@ async fn concurrent_validation_rechecks_idempotency_and_shutdown_before_enqueuei
         assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
     }
     assert_eq!(h.scheduler.tasks().len(), 1);
-    assert_eq!(root.path().read_dir().unwrap().count(), 0);
+    assert!(!root.path().join(&first.id).exists());
+    assert_eq!(created.try_iter().collect::<Vec<_>>(), [first.id]);
     server.abort();
 }
 

@@ -121,7 +121,10 @@ impl Harness {
         self.scheduler
             .wait_for_state(id, state, WAIT)
             .await
-            .unwrap_or_else(|err| panic!("waiting for {id} to reach {state}: {err}"))
+            .unwrap_or_else(|err| {
+                let cause = self.scheduler.task(id).and_then(|task| task.error);
+                panic!("waiting for {id} to reach {state}: {err} (task error {cause:?})")
+            })
     }
 
     /// Stop the scheduler.
@@ -530,6 +533,10 @@ impl GatedRemoveWorktree {
 impl WorktreeBackend for GatedRemoveWorktree {
     fn validate_source(&self, repo: &Path, base_ref: &str) -> Result<()> {
         self.inner.validate_source(repo, base_ref)
+    }
+
+    fn create_from_root(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf> {
+        self.inner.create_from_root(repo, base_ref, task_id)
     }
 
     fn create(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf> {

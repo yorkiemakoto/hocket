@@ -671,7 +671,7 @@ impl TaskScheduler {
         let repo = spec.repo.clone();
         let base_ref = spec.base_ref.clone();
         let task_id = id.to_string();
-        tokio::task::spawn_blocking(move || backend.create(&repo, &base_ref, &task_id))
+        tokio::task::spawn_blocking(move || backend.create_from_root(&repo, &base_ref, &task_id))
             .await
             .map_err(|err| HocketError::Worktree(format!("worktree task failed: {err}")))?
     }

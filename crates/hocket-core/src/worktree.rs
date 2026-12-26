@@ -1,11 +1,14 @@
-use std::collections::HashMap;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::error::{HocketError, Result};
-use crate::lock;
+
+mod ownership;
+use ownership::{check_checkout, registration, reserve, Reservation, STATE_DIR};
 
 /// Creates and removes the isolated worktree of a task.
 pub trait WorktreeBackend: Send + Sync {
@@ -15,7 +18,14 @@ pub trait WorktreeBackend: Send + Sync {
         Ok(())
     }
 
-    /// Create a worktree for the task and return its path.
+    /// Provision an admitted task. Backends that discover parent repositories
+    /// must ensure the submitted root still names a repository after queueing.
+    fn create_from_root(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf> {
+        self.create(repo, base_ref, task_id)
+    }
+
+    /// Create a worktree for the task and return its path. On error, roll back
+    /// this attempt before returning so another backend can retry safely.
     fn create(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf>;
     /// Remove a worktree previously created by this backend.
     fn remove(&self, path: &Path) -> Result<()>;
@@ -66,7 +76,6 @@ fn prepare_root(root: &Path) -> Result<PathBuf> {
 }
 
 fn check_repo_directory(repo: &Path) -> Result<()> {
-    use std::io::ErrorKind;
     let read_error = |err: std::io::Error| match err.kind() {
         ErrorKind::NotFound
         | ErrorKind::PermissionDenied
@@ -78,7 +87,7 @@ fn check_repo_directory(repo: &Path) -> Result<()> {
         _ => HocketError::Io(err),
     };
     // Opening "." inside the directory requires both read and search access.
-    std::fs::read_dir(repo.join(".")).map_err(read_error)?;
+    fs::read_dir(repo.join(".")).map_err(read_error)?;
 
     // Git may report an inaccessible object database as "not a repository".
     // Check actual access before either backend interprets the repository.
@@ -98,12 +107,12 @@ fn check_repo_directory(repo: &Path) -> Result<()> {
         .map_err(read_error)?
         .unwrap_or(git_dir);
     for name in ["objects", "refs"] {
-        std::fs::read_dir(common.join(name).join(".")).map_err(read_error)?;
+        fs::read_dir(common.join(name).join(".")).map_err(read_error)?;
     }
     for name in ["config", "packed-refs"] {
         let path = common.join(name);
         if path.is_file() {
-            std::fs::File::open(path).map_err(read_error)?;
+            fs::File::open(path).map_err(read_error)?;
         }
     }
     Ok(())
@@ -149,10 +158,63 @@ fn open_gix(repo: &Path) -> gix::Result<gix::Repository> {
     gix::open_opts(repo, options)
 }
 
+// A task owns one immediate child of the canonical root. Check the parent
+// even for missing checkouts, and never follow a replacement symlink.
+fn validate_path(root: &Path, path: &Path) -> Result<()> {
+    if path.parent() != Some(root)
+        || path.file_name().is_none_or(|name| name == STATE_DIR)
+        || root.canonicalize()? != root
+    {
+        return Err(HocketError::Worktree(format!(
+            "{} is not a task directory under {}",
+            path.display(),
+            root.display()
+        )));
+    }
+    match path.symlink_metadata() {
+        Ok(meta) if !meta.is_dir() || path.canonicalize()? != path => Err(HocketError::Worktree(
+            format!("{} is not a directory", path.display()),
+        )),
+        Err(err) if err.kind() != ErrorKind::NotFound => Err(err.into()),
+        _ => Ok(()),
+    }
+}
+
+fn rollback_error(error: HocketError, cleanup: Result<()>) -> HocketError {
+    match cleanup {
+        Ok(()) => error,
+        Err(cleanup) => HocketError::Worktree(format!("{error} (rollback failed: {cleanup})")),
+    }
+}
+
+fn remove_directory(root: &Path, path: &Path) -> Result<()> {
+    validate_path(root, path)?;
+    match fs::remove_dir_all(path) {
+        Err(err) if err.kind() != ErrorKind::NotFound => Err(err.into()),
+        _ => Ok(()),
+    }
+}
+
 /// gix based linked worktrees: the preferred backend.
 pub struct GixBackend {
     root: PathBuf,
-    repos: Mutex<HashMap<PathBuf, PathBuf>>,
+}
+
+// During preparation gix reads every other registration's gitdir file.
+// Do not expose another in-progress write to that scan. Lock the common
+// Git directory so independent Hocket instances share the same lock.
+#[cfg(unix)]
+fn lock_registrations(repo: &gix::Repository) -> Result<fs::File> {
+    let dir = fs::File::open(repo.common_dir())?;
+    dir.lock()?;
+    Ok(dir)
+}
+
+#[cfg(not(unix))]
+fn lock_registrations(_: &gix::Repository) -> Result<std::sync::MutexGuard<'static, ()>> {
+    // Directory file locks are not portable. Coordinate in-process instead.
+    static REGISTRATIONS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    Ok(crate::lock(&REGISTRATIONS))
 }
 
 impl GixBackend {
@@ -160,7 +222,6 @@ impl GixBackend {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
         Ok(Self {
             root: prepare_root(&root.into())?,
-            repos: Mutex::new(HashMap::new()),
         })
     }
 
@@ -201,6 +262,34 @@ impl GixBackend {
             .id;
         Ok((repository, id))
     }
+
+    fn prune(&self, repo: &gix::Repository, destination: &Path) -> Result<()> {
+        let worktrees = repo
+            .worktrees()
+            .map_err(|err| HocketError::Worktree(format!("gix could not list worktrees: {err}")))?;
+        for worktree in worktrees {
+            // is_prunable also covers unreadable links. Only reclaim unlocked
+            // registrations for missing checkouts directly under our own root.
+            if !worktree.is_prunable() {
+                continue;
+            }
+            let Ok(base) = worktree.base() else { continue };
+            if base.file_name() != destination.file_name()
+                || base.parent().and_then(|p| p.canonicalize().ok()).as_ref() != Some(&self.root)
+                || !base
+                    .symlink_metadata()
+                    .is_err_and(|err| err.kind() == ErrorKind::NotFound)
+            {
+                continue;
+            }
+            worktree
+                .remove(gix::worktree::remove::Force::Never, gix::progress::Discard)
+                .map_err(|err| {
+                    HocketError::Worktree(format!("gix could not prune {}: {err}", base.display()))
+                })?;
+        }
+        Ok(())
+    }
 }
 
 impl WorktreeBackend for GixBackend {
@@ -210,13 +299,6 @@ impl WorktreeBackend for GixBackend {
     }
 
     fn create(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf> {
-        let destination = self.root.join(task_id);
-        if destination.exists() {
-            return Err(HocketError::Worktree(format!(
-                "{} already exists",
-                destination.display()
-            )));
-        }
         let (repository, id) = Self::resolve(repo, base_ref).map_err(|err| match err {
             HocketError::InvalidSpec(detail) => {
                 HocketError::Worktree(format!("gix could not open source: {detail}"))
@@ -224,32 +306,63 @@ impl WorktreeBackend for GixBackend {
             other => other,
         })?;
         let head = gix::worktree::add::Head::Detached(id);
+        let mut reservation = reserve(&self.root, task_id)?;
+        let destination = reservation.path.clone();
         let interrupt = AtomicBool::new(false);
-        repository
-            .add_worktree(&destination, head, gix::progress::Discard, &interrupt)
-            .map_err(|err| {
-                HocketError::Worktree(format!(
-                    "gix could not add worktree {}: {err}",
-                    destination.display()
-                ))
-            })?;
-        lock(&self.repos).insert(destination.clone(), repo.to_path_buf());
+        let (checkout, prepared) = {
+            let _guard = lock_registrations(&repository)?;
+            self.prune(&repository, &destination)?;
+            let checkout = reservation.create_directory()?;
+            let prepared = repository.prepare_add_worktree(&destination, head, &interrupt);
+            (checkout, prepared)
+        };
+        // Check out files in parallel once the registration is complete.
+        if let Err(err) = prepared.and_then(|p| p.checkout(gix::progress::Discard, &interrupt)) {
+            let error = HocketError::Worktree(format!(
+                "gix could not add worktree {}: {err}",
+                destination.display()
+            ));
+            // gix rolls back its own files but leaves the caller's directory.
+            let cleanup = check_checkout(&destination, &checkout)
+                .and_then(|()| remove_directory(&self.root, &destination))
+                .and_then(|()| self.prune(&repository, &destination));
+            return Err(rollback_error(error, cleanup));
+        }
+        if let Err(err) =
+            registration(&destination).and_then(|admin| reservation.record(&admin, &checkout))
+        {
+            check_checkout(&destination, &checkout)?;
+            let cleanup = repository
+                .remove_worktree(
+                    &destination,
+                    gix::worktree::remove::Force::DiscardChanges,
+                    gix::progress::Discard,
+                )
+                .map_err(|e| HocketError::Worktree(e.to_string()));
+            return Err(rollback_error(err, cleanup));
+        }
         Ok(destination)
     }
 
     fn remove(&self, path: &Path) -> Result<()> {
-        let recorded = lock(&self.repos).get(path).cloned();
-        let repository = match recorded {
-            Some(repo) => open_gix(&repo).map_err(|err| {
-                HocketError::Worktree(format!("gix could not open {}: {err}", repo.display()))
-            })?,
-            None => open_gix(path).map_err(|err| {
-                HocketError::Worktree(format!("gix could not open {}: {err}", path.display()))
-            })?,
-        };
-        repository
-            .remove_worktree(
-                path,
+        let reservation = Reservation::acquire(&self.root, path)?;
+        let git_dir = registration(path)?;
+        reservation.verify(&git_dir)?;
+        let repository = open_gix(&git_dir).map_err(|err| {
+            HocketError::Worktree(format!("gix could not open {}: {err}", path.display()))
+        })?;
+        let target = repository.prepare_remove_worktree(path).map_err(|err| {
+            HocketError::Worktree(format!("gix could not locate {}: {err}", path.display()))
+        })?;
+        // gix also accepts suffix and case-insensitive matches.
+        if target.base().canonicalize()? != path {
+            return Err(HocketError::Worktree(format!(
+                "registered checkout does not match {}",
+                path.display()
+            )));
+        }
+        target
+            .remove(
                 gix::worktree::remove::Force::DiscardChanges,
                 gix::progress::Discard,
             )
@@ -259,7 +372,7 @@ impl WorktreeBackend for GixBackend {
                     path.display()
                 ))
             })?;
-        lock(&self.repos).remove(path);
+        reservation.removed();
         Ok(())
     }
 }
@@ -267,7 +380,6 @@ impl WorktreeBackend for GixBackend {
 /// git CLI based linked worktrees: the fallback when gix cannot be used.
 pub struct GitCliBackend {
     root: PathBuf,
-    repos: Mutex<HashMap<PathBuf, PathBuf>>,
 }
 
 impl GitCliBackend {
@@ -275,20 +387,12 @@ impl GitCliBackend {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
         Ok(Self {
             root: prepare_root(&root.into())?,
-            repos: Mutex::new(HashMap::new()),
         })
     }
 
-    fn resolve(repo: &Path, base_ref: &str) -> Result<gix::ObjectId> {
-        let rev_parse = |args: &[&str]| {
-            git_command(repo)
-                .arg("rev-parse")
-                .args(args)
-                .output()
-                .map_err(|err| HocketError::Worktree(format!("failed to run git: {err}")))
-        };
+    fn check_root(repo: &Path) -> Result<()> {
         // --show-prefix is also empty inside Git's own metadata directories.
-        let bare = rev_parse(&["--is-bare-repository"])?;
+        let bare = git_rev_parse(repo, &["--is-bare-repository"])?;
         if !bare.status.success() {
             return Err(open_failure(repo, bare.status));
         }
@@ -297,7 +401,7 @@ impl GitCliBackend {
         } else {
             "--show-toplevel"
         };
-        let root = rev_parse(&[root_flag])?;
+        let root = git_rev_parse(repo, &[root_flag])?;
         if !root.status.success() {
             return Err(invalid_repo(repo));
         }
@@ -308,10 +412,12 @@ impl GitCliBackend {
         check_root(
             repo,
             gix::path::from_byte_slice(path).map_err(|_| invalid_repo(repo))?,
-        )?;
+        )
+    }
 
+    fn resolve(repo: &Path, base_ref: &str) -> Result<gix::ObjectId> {
         let resolve_one = |spec: &str| {
-            let output = rev_parse(&["--verify", "--quiet", "--end-of-options", spec])?;
+            let output = git_rev_parse(repo, &["--verify", "--quiet", "--end-of-options", spec])?;
             if !output.status.success() {
                 // Git uses 1 and 128 for both bad revisions and corrupt data.
                 // Use typed errors to diagnose those failures without parsing
@@ -338,64 +444,113 @@ impl GitCliBackend {
 impl WorktreeBackend for GitCliBackend {
     fn validate_source(&self, repo: &Path, base_ref: &str) -> Result<()> {
         check_repo_directory(repo)?;
+        Self::check_root(repo)?;
         Self::resolve(repo, base_ref).map(|_| ())
     }
 
+    fn create_from_root(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf> {
+        // Direct callers of create can use a subdirectory. A queued task must
+        // never fall through to a parent checkout if its own .git disappears.
+        Self::check_root(repo).map_err(|err| HocketError::Worktree(err.to_string()))?;
+        self.create(repo, base_ref, task_id)
+    }
+
     fn create(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf> {
-        let destination = self.root.join(task_id);
-        if destination.exists() {
-            return Err(HocketError::Worktree(format!(
-                "{} already exists",
-                destination.display()
-            )));
-        }
         let commit = Self::resolve(repo, base_ref).map_err(|err| match err {
             HocketError::InvalidSpec(detail) => HocketError::Worktree(detail),
             other => other,
         })?;
-        // Drop stale registrations of deleted worktrees before adding a new one.
-        let _ = git(repo, &["worktree", "prune"]);
-        let output = git_command(repo)
-            .args(["worktree", "add", "--detach"])
+        let mut reservation = reserve(&self.root, task_id)?;
+        let destination = reservation.path.clone();
+        let checkout = reservation.create_directory()?;
+        // One --force reclaims a missing registration at this exact path
+        // while preserving locks and unrelated worktrees.
+        let result = git_command(repo)
+            .args(["worktree", "add", "--detach", "--force", "--"])
             .arg(&destination)
             .arg(commit.to_string())
-            .output()
-            .map_err(|err| HocketError::Worktree(format!("failed to run git: {err}")))?;
-        if !output.status.success() {
-            return Err(HocketError::Worktree(format!(
-                "git worktree add failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
+            .output();
+        let add = check_git(result, "worktree add")
+            .and_then(|()| registration(&destination))
+            .and_then(|admin| reservation.record(&admin, &checkout));
+        if let Err(err) = add {
+            return Err(rollback_error(
+                err,
+                self.rollback(repo, &destination, &checkout),
+            ));
         }
-        lock(&self.repos).insert(destination.clone(), repo.to_path_buf());
         Ok(destination)
     }
 
     fn remove(&self, path: &Path) -> Result<()> {
-        let repo = lock(&self.repos)
-            .get(path)
-            .cloned()
-            .or_else(|| derive_main_repo(path));
-        let removed = match repo.as_deref() {
-            Some(repo) => git_command(repo)
-                .args(["worktree", "remove", "--force"])
-                .arg(path)
-                .output()
-                .map(|output| output.status.success())
-                .unwrap_or(false),
-            None => false,
-        };
-        if !removed {
-            if path.exists() {
-                std::fs::remove_dir_all(path)?;
-            }
-            if let Some(repo) = repo.as_deref() {
-                let _ = git(repo, &["worktree", "prune"]);
-            }
-        }
-        lock(&self.repos).remove(path);
+        let reservation = Reservation::acquire(&self.root, path)?;
+        reservation.verify(&registration(path)?)?;
+        git_remove(path, path)?;
+        reservation.removed();
         Ok(())
     }
+}
+
+impl GitCliBackend {
+    // A failing post-checkout hook may leave a missing or corrupt .git link.
+    // Only remove our own checkout and its exact, unlocked registration.
+    fn rollback(&self, repo: &Path, path: &Path, checkout: &same_file::Handle) -> Result<()> {
+        validate_path(&self.root, path)?;
+        let list = git_command(repo)
+            .args(["worktree", "list", "--porcelain", "-z"])
+            .output();
+        if path.try_exists()? {
+            check_checkout(path, checkout)?;
+        }
+        if list.is_ok_and(|out| out.status.success() && unlocked_registration(&out.stdout, path)) {
+            remove_directory(&self.root, path)?;
+            return git_remove(repo, path);
+        }
+        // If Git never registered the worktree, or refused a locked
+        // destination, only the empty directory we reserved can be removed.
+        match fs::remove_dir(path) {
+            Err(err) if err.kind() != ErrorKind::NotFound => Err(err.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+// Each porcelain -z record ends in an empty field. Compare path bytes to
+// avoid quoting issues with spaces, newlines or non-UTF-8 directory names.
+fn unlocked_registration(list: &[u8], path: &Path) -> bool {
+    let mut fields = list.split(|b| *b == 0);
+    fields
+        .any(|field| field.strip_prefix(b"worktree ") == Some(path.as_os_str().as_encoded_bytes()))
+        && !fields
+            .take_while(|f| !f.is_empty())
+            .any(|f| f == b"locked" || f.starts_with(b"locked "))
+}
+
+fn git_remove(repo: &Path, path: &Path) -> Result<()> {
+    check_git(
+        git_command(repo)
+            .args(["worktree", "remove", "--force", "--"])
+            .arg(path)
+            .output(),
+        "worktree remove",
+    )
+}
+
+#[cfg(test)]
+fn git(repo: &Path, args: &[&str]) -> Result<()> {
+    check_git(git_command(repo).args(args).output(), &args.join(" "))
+}
+
+fn check_git(result: std::io::Result<std::process::Output>, operation: &str) -> Result<()> {
+    let output =
+        result.map_err(|err| HocketError::Worktree(format!("failed to run git: {err}")))?;
+    if !output.status.success() {
+        return Err(HocketError::Worktree(format!(
+            "git {operation} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
 }
 
 /// Plain directories without git: the in-memory style double for tests and CI.
@@ -414,15 +569,23 @@ impl PlainWorktreeBackend {
 
 impl WorktreeBackend for PlainWorktreeBackend {
     fn create(&self, _repo: &Path, _base_ref: &str, task_id: &str) -> Result<PathBuf> {
-        let destination = self.root.join(task_id);
-        std::fs::create_dir_all(&destination)?;
-        Ok(destination)
+        let mut reservation = reserve(&self.root, task_id)?;
+        let path = reservation.path.clone();
+        let checkout = reservation.create_directory()?;
+        if let Err(err) = reservation.record(&path, &checkout) {
+            check_checkout(&path, &checkout)?;
+            return Err(rollback_error(err, remove_directory(&self.root, &path)));
+        }
+        Ok(path)
     }
 
     fn remove(&self, path: &Path) -> Result<()> {
-        if path.exists() {
-            std::fs::remove_dir_all(path)?;
+        let reservation = Reservation::acquire(&self.root, path)?;
+        if path.try_exists()? {
+            reservation.verify(path)?;
+            remove_directory(&self.root, path)?;
         }
+        reservation.removed();
         Ok(())
     }
 }
@@ -437,6 +600,19 @@ impl FallbackWorktreeBackend {
     /// Prefer primary, fall back to fallback.
     pub fn new(primary: Arc<dyn WorktreeBackend>, fallback: Arc<dyn WorktreeBackend>) -> Self {
         Self { primary, fallback }
+    }
+
+    fn create_with(
+        &self,
+        task_id: &str,
+        create: impl Fn(&dyn WorktreeBackend) -> Result<PathBuf>,
+    ) -> Result<PathBuf> {
+        create(self.primary.as_ref()).or_else(|err| {
+            tracing::warn!(error = %err, task = task_id, "primary worktree backend failed, using fallback");
+            create(self.fallback.as_ref()).map_err(|fallback| {
+                HocketError::Worktree(format!("primary failed ({err}), fallback failed ({fallback})"))
+            })
+        })
     }
 }
 
@@ -453,14 +629,14 @@ impl WorktreeBackend for FallbackWorktreeBackend {
         }
     }
 
+    fn create_from_root(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf> {
+        self.create_with(task_id, |backend| {
+            backend.create_from_root(repo, base_ref, task_id)
+        })
+    }
+
     fn create(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf> {
-        match self.primary.create(repo, base_ref, task_id) {
-            Ok(path) => Ok(path),
-            Err(err) => {
-                tracing::warn!(error = %err, task = task_id, "primary worktree backend failed, using fallback");
-                self.fallback.create(repo, base_ref, task_id)
-            }
-        }
+        self.create_with(task_id, |backend| backend.create(repo, base_ref, task_id))
     }
 
     fn remove(&self, path: &Path) -> Result<()> {
@@ -472,6 +648,14 @@ impl WorktreeBackend for FallbackWorktreeBackend {
             }
         }
     }
+}
+
+fn git_rev_parse(repo: &Path, args: &[&str]) -> Result<std::process::Output> {
+    git_command(repo)
+        .arg("rev-parse")
+        .args(args)
+        .output()
+        .map_err(|err| HocketError::Worktree(format!("failed to run git: {err}")))
 }
 
 fn git_command(repo: &Path) -> Command {
@@ -500,48 +684,6 @@ fn git_command(repo: &Path) -> Command {
         command.env_remove(name);
     }
     command
-}
-
-fn git(repo: &Path, args: &[&str]) -> Result<String> {
-    let output = git_command(repo)
-        .args(args)
-        .output()
-        .map_err(|err| HocketError::Worktree(format!("failed to run git: {err}")))?;
-    if !output.status.success() {
-        return Err(HocketError::Worktree(format!(
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// Resolve the repository that owns a linked worktree, used when the backend
-/// has no record of creating it.
-fn derive_main_repo(worktree: &Path) -> Option<PathBuf> {
-    let output = git_command(worktree)
-        .args(["rev-parse", "--git-common-dir"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if raw.is_empty() {
-        return None;
-    }
-    let common = PathBuf::from(raw);
-    let common = if common.is_absolute() {
-        common
-    } else {
-        worktree.join(common)
-    };
-    let common = std::fs::canonicalize(common).ok()?;
-    if common.file_name().is_some_and(|name| name == ".git") {
-        common.parent().map(Path::to_path_buf)
-    } else {
-        Some(common)
-    }
 }
 
 #[cfg(test)]
@@ -716,7 +858,7 @@ mod tests {
     }
 
     #[test]
-    fn git_cli_reports_bad_repository_and_plain_remove_handles_missing_paths() {
+    fn git_cli_reports_bad_repository_and_refuses_unowned_directories() {
         let dir = tempfile::tempdir().expect("tempdir");
         let backend = GitCliBackend::new(dir.path().join("worktrees")).expect("backend");
         let error = backend
@@ -724,14 +866,10 @@ mod tests {
             .expect_err("bad repo");
         assert!(matches!(error, HocketError::Worktree(_)));
 
-        let plain = PlainWorktreeBackend::new(dir.path().join("plain")).expect("plain");
-        plain
-            .remove(&dir.path().join("missing"))
-            .expect("missing is fine");
-        let removable = dir.path().join("removable");
+        let removable = backend.root.join("removable");
         std::fs::create_dir_all(&removable).expect("removable directory");
-        backend.remove(&removable).expect("fallback removal");
-        assert!(!removable.exists());
+        assert!(backend.remove(&removable).is_err());
+        assert!(removable.exists());
     }
 
     #[test]
@@ -767,17 +905,49 @@ mod tests {
     }
 
     #[test]
-    fn derive_main_repo_resolves_a_linked_worktree_and_rejects_plain_paths() {
-        if !git_available() {
-            return;
+    fn backends_reject_paths_outside_the_task_root() {
+        for kind in [
+            WorktreeKind::GitCli,
+            WorktreeKind::Gix,
+            WorktreeKind::Plain,
+            WorktreeKind::Auto,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("worktrees");
+            let backend = build_worktree_backend(kind, &root).unwrap();
+            let root = root.canonicalize().unwrap();
+            let outside = root.with_file_name("other");
+            std::fs::create_dir(&outside).unwrap();
+            let marker = outside.join("keep");
+            std::fs::write(&marker, "keep").unwrap();
+            assert!(
+                backend.remove(&outside).is_err(),
+                "{kind:?} accepted an outside path"
+            );
+            assert!(backend.remove(&root.join("../other")).is_err());
+            assert!(backend.remove(&root).is_err());
+            #[cfg(unix)]
+            {
+                let link = root.join("link");
+                std::os::unix::fs::symlink(&outside, &link).unwrap();
+                assert!(backend.remove(&link).is_err());
+                assert!(backend.remove(&link.join(".")).is_err());
+                assert!(backend.remove(&link.join("keep")).is_err());
+            }
+            assert!(marker.exists());
         }
-        let dir = tempfile::tempdir().expect("tempdir");
-        let repo = init_repo(dir.path());
-        let backend = GitCliBackend::new(dir.path().join("worktrees")).expect("backend");
-        let worktree = backend.create(&repo, "main", "derive").expect("worktree");
-        let fresh_backend = GitCliBackend::new(dir.path().join("other")).expect("backend");
-        fresh_backend.remove(&worktree).expect("derive and remove");
-        assert_eq!(derive_main_repo(&repo), Some(repo.clone()));
-        assert!(derive_main_repo(Path::new("/definitely/not/a/repo")).is_none());
+    }
+
+    #[test]
+    fn reservation_outlives_the_checkout_during_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let first = reserve(&root, "task").unwrap();
+        fs::create_dir(&first.path).unwrap();
+        // Git can remove the checkout itself before returning a failure.
+        fs::remove_dir(root.join("task")).unwrap();
+        assert!(reserve(&root, "task").is_err());
+        drop(first);
+        assert!(reserve(&root, "task").is_ok());
     }
 }

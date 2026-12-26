@@ -1,10 +1,17 @@
 mod common;
 
-use common::HarnessBuilder;
-use hocket_core::{build_worktree_backend, HocketError, TaskState, WorktreeKind};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use common::{git, git_available, init_repo, HarnessBuilder};
+use hocket_core::{
+    build_worktree_backend, FallbackWorktreeBackend, GitCliBackend, GixBackend, HocketError,
+    TaskState, WorktreeBackend, WorktreeKind,
+};
 
 async fn assert_isolation(kind: WorktreeKind) {
-    if !common::git_available() {
+    if !git_available() {
         eprintln!("SKIPPED: git is not available");
         return;
     }
@@ -46,18 +53,308 @@ async fn worktree_isolation_with_git_cli() {
     assert_isolation(WorktreeKind::GitCli).await;
 }
 
+// Inspect the private directories too, including incomplete registrations
+// that would be omitted from a normal worktree listing.
+fn registrations(repo: &Path) -> Vec<PathBuf> {
+    match fs::read_dir(repo.join(".git/worktrees")) {
+        Ok(entries) => entries.map(|e| e.unwrap().path()).collect(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => panic!("cannot inspect registrations: {err}"),
+    }
+}
+
 #[test]
-fn git_backends_require_a_readable_repo_and_a_commit_before_creation() {
-    if !common::git_available() {
+fn concurrent_gix_creates_share_a_repository() {
+    if !git_available() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let repo = common::init_repo(dir.path());
+    let repo = init_repo(dir.path());
+    let root = dir.path().join("worktrees");
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for i in 0..8 {
+            let (repo, root, start) = (&repo, &root, &start);
+            scope.spawn(move || {
+                let backend = GixBackend::new(root).unwrap();
+                start.wait();
+                let path = backend.create(repo, "HEAD", &format!("task-{i}")).unwrap();
+                assert!(path.join("README.md").exists());
+            });
+        }
+    });
+    assert_eq!(registrations(&repo).len(), 8);
+}
+
+#[test]
+fn fresh_backends_can_remove_worktrees_under_the_same_root() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = init_repo(dir.path());
+    let root = dir.path().join("worktrees");
+    for kind in [WorktreeKind::GitCli, WorktreeKind::Gix, WorktreeKind::Auto] {
+        let worktree = build_worktree_backend(kind, &root)
+            .unwrap()
+            .create(&repo, "main", "derive")
+            .unwrap();
+        let fresh = build_worktree_backend(kind, &root).unwrap();
+        let other = build_worktree_backend(kind, &dir.path().join("other")).unwrap();
+        assert!(other.remove(&worktree).is_err());
+        assert!(worktree.join("README.md").exists());
+        fresh.remove(&worktree).expect("derive and remove");
+        assert!(!worktree.exists());
+        assert!(
+            registrations(&repo).is_empty(),
+            "{kind:?} left a registration"
+        );
+    }
+}
+
+#[test]
+fn gix_removes_both_sides_of_a_relative_worktree_link() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    git(&repo, &["config", "worktree.useRelativePaths", "true"]);
+    let root = dir.path().join("worktrees");
+    let path = GixBackend::new(&root)
+        .unwrap()
+        .create(&repo, "HEAD", "relative")
+        .unwrap();
+    let link = fs::read_to_string(path.join(".git")).unwrap();
+    assert!(link.starts_with("gitdir: .."));
+    GixBackend::new(&root).unwrap().remove(&path).unwrap();
+    assert!(!path.exists());
+    assert!(registrations(&repo).is_empty());
+}
+
+#[test]
+fn fallback_preserves_existing_directories_and_locks() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    let root = dir.path().join("worktrees");
+    let backend = build_worktree_backend(WorktreeKind::Auto, &root).unwrap();
+    assert!(backend.create(&repo, "HEAD", "../outside").is_err());
+    assert!(!dir.path().join("outside").exists());
+    let path = backend.create(&repo, "HEAD", "task").unwrap();
+    fs::write(path.join("keep"), "keep").unwrap();
+    assert!(backend.create(&repo, "HEAD", "task").is_err());
+    assert!(path.join("keep").exists());
+
+    git(&repo, &["worktree", "lock", path.to_str().unwrap()]);
+    assert!(backend.remove(&path).is_err());
+    assert!(path.join("keep").exists());
+    fs::remove_file(path.join(".git")).unwrap();
+    assert!(backend.remove(&path).is_err());
+    assert!(path.join("keep").exists());
+    fs::remove_dir_all(&path).unwrap();
+    assert!(backend.remove(&path).is_err());
+    assert!(backend.create(&repo, "HEAD", "task").is_err());
+    assert!(!path.exists());
+    let entries = registrations(&repo);
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].join("locked").is_file());
+}
+
+#[test]
+fn removal_refuses_a_replacement_checkout_after_restart() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    for kind in [WorktreeKind::Gix, WorktreeKind::GitCli, WorktreeKind::Auto] {
+        let root = dir.path().join(format!("{kind:?}"));
+        let backend = build_worktree_backend(kind, &root).unwrap();
+        let path = backend.create(&repo, "HEAD", "task").unwrap();
+        let name = path.to_str().unwrap();
+        git(
+            &repo,
+            &[
+                "worktree",
+                "move",
+                name,
+                root.join("moved").to_str().unwrap(),
+            ],
+        );
+        git(&repo, &["worktree", "add", "--detach", name, "HEAD"]);
+        fs::write(path.join("keep"), "keep").unwrap();
+        assert!(backend.remove(&path).is_err());
+        assert!(build_worktree_backend(kind, &root)
+            .unwrap()
+            .remove(&path)
+            .is_err());
+        assert!(path.join("keep").exists());
+    }
+}
+
+#[test]
+fn failed_add_keeps_unrelated_registrations() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    let external = dir.path().join("external");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            external.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    fs::rename(&external, dir.path().join("offline")).unwrap();
+    let backend = build_worktree_backend(WorktreeKind::Auto, &dir.path().join("tasks")).unwrap();
+    assert!(backend.create(&repo, "bad-ref", "task").is_err());
+    assert_eq!(registrations(&repo).len(), 1);
+}
+
+#[test]
+fn auto_retries_with_git_from_a_repo_subdirectory() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path()).join("subdirectory");
+    fs::create_dir(&repo).unwrap();
+    let root = dir.path().join("tasks");
+    assert!(GixBackend::new(&root)
+        .unwrap()
+        .create(&repo, "HEAD", "task")
+        .is_err());
+    let backend = build_worktree_backend(WorktreeKind::Auto, &root).unwrap();
+    let path = backend.create(&repo, "HEAD", "task").unwrap();
+    assert!(path.join("README.md").is_file());
+    backend.remove(&path).unwrap();
+}
+
+#[test]
+fn stale_registration_does_not_block_recreation() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    let root = dir.path().join("worktrees");
+    for kind in [WorktreeKind::Gix, WorktreeKind::GitCli] {
+        let backend = build_worktree_backend(kind, &root).unwrap();
+        let path = backend.create(&repo, "HEAD", "stale").unwrap();
+        fs::remove_dir_all(&path).unwrap();
+        let fresh = build_worktree_backend(kind, &root).unwrap();
+        let recreated = fresh.create(&repo, "HEAD", "stale").expect("recreate");
+        assert!(recreated.join("README.md").exists());
+        assert_eq!(registrations(&repo).len(), 1);
+        fresh.remove(&recreated).unwrap();
+    }
+}
+
+#[cfg(unix)]
+fn install_hook(repo: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    git(
+        repo,
+        &[
+            "config",
+            "core.hooksPath",
+            repo.join(".git/hooks").to_str().unwrap(),
+        ],
+    );
+    let hook = repo.join(".git/hooks/post-checkout");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, format!("#!/bin/sh\nset -e\n{script}\n")).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn successful_hook_cannot_claim_a_replacement_checkout() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    git(
+        &repo,
+        &["worktree", "add", "--detach", "../replacement", "HEAD"],
+    );
+    fs::write(dir.path().join("replacement/keep"), "keep").unwrap();
+    let root = dir.path().join("worktrees");
+    let backend = GitCliBackend::new(&root).unwrap();
+    // Both checkouts have valid links. Swap them before Git reports success.
+    install_hook(
+        &repo,
+        r#"
+        unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
+        cd ../../repo
+        git worktree move ../worktrees/task ../moved
+        git worktree move ../replacement ../worktrees/task
+        touch ../hook-ok
+    "#,
+    );
+    let result = backend.create(&repo, "HEAD", "task");
+    assert!(dir.path().join("hook-ok").exists(), "{result:?}");
+    assert!(result.is_err(), "the replacement must not be claimed");
+    let replacement = root.join("task").canonicalize().unwrap();
+    assert!(backend.remove(&replacement).is_err());
+    assert!(replacement.join("keep").exists());
+    assert!(dir.path().join("moved/README.md").is_file());
+    let entries = registrations(&repo);
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|p| !p.join(".hocket-owner").exists()));
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_checkout_rolls_back_before_fallback() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    let root = dir.path().join("worktrees");
+    // Git returns the hook's failure after registering and populating the checkout.
+    let primary = Arc::new(GitCliBackend::new(&root).unwrap());
+    for action in [":", "rm -f .git", ": > .git"] {
+        install_hook(&repo, &format!("{action}\nexit 1"));
+        assert!(primary.create(&repo, "HEAD", "task").is_err());
+        assert!(
+            !root.join("task").exists(),
+            "hook left a directory after {action}"
+        );
+        assert!(
+            registrations(&repo).is_empty(),
+            "hook left a registration after {action}"
+        );
+    }
+
+    let backend = FallbackWorktreeBackend::new(primary, Arc::new(GixBackend::new(&root).unwrap()));
+    let path = backend.create(&repo, "HEAD", "task").expect("fallback");
+    assert!(path.join("README.md").exists());
+    backend.remove(&path).unwrap();
+}
+
+#[test]
+fn git_backends_require_a_readable_repo_and_a_commit_before_creation() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
     let nested = repo.join("subdir");
-    std::fs::create_dir(&nested).unwrap();
-    common::git(&repo, &["tag", "-a", "release", "-m", "test"]);
-    let commit = common::git(&repo, &["rev-parse", "HEAD"]);
-    let tree = common::git(&repo, &["rev-parse", "HEAD^{tree}"]);
+    fs::create_dir(&nested).unwrap();
+    git(&repo, &["tag", "-a", "release", "-m", "test"]);
+    let commit = git(&repo, &["rev-parse", "HEAD"]);
+    let tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
     for kind in [WorktreeKind::Gix, WorktreeKind::GitCli, WorktreeKind::Auto] {
         let root = dir.path().join(format!("{kind:?}"));
         let backend = build_worktree_backend(kind, &root).unwrap();
@@ -95,16 +392,16 @@ fn git_backends_require_a_readable_repo_and_a_commit_before_creation() {
 
 #[test]
 fn git_backends_accept_only_the_actual_worktree_or_bare_root() {
-    if !common::git_available() {
+    if !git_available() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let repo = common::init_repo(dir.path());
-    common::git(&repo, &["worktree", "add", "--detach", "../linked", "HEAD"]);
-    common::git(&repo, &["clone", "--bare", ".", "../bare"]);
+    let repo = init_repo(dir.path());
+    git(&repo, &["worktree", "add", "--detach", "../linked", "HEAD"]);
+    git(&repo, &["clone", "--bare", ".", "../bare"]);
     let linked = dir.path().join("linked");
     let bare = dir.path().join("bare");
-    let private = common::git(&linked, &["rev-parse", "--absolute-git-dir"]);
+    let private = git(&linked, &["rev-parse", "--absolute-git-dir"]);
     for kind in [WorktreeKind::Gix, WorktreeKind::GitCli, WorktreeKind::Auto] {
         let backend = build_worktree_backend(kind, &dir.path().join(format!("{kind:?}"))).unwrap();
         for valid in [&repo, &linked, &bare] {
@@ -125,6 +422,26 @@ fn git_backends_accept_only_the_actual_worktree_or_bare_root() {
     }
 }
 
+#[tokio::test]
+async fn provisioning_cannot_switch_to_a_parent_repository_after_validation() {
+    if !git_available() {
+        return;
+    }
+    for kind in [WorktreeKind::Gix, WorktreeKind::GitCli, WorktreeKind::Auto] {
+        let harness = HarnessBuilder::new().worktree_kind(kind).build();
+        let nested = init_repo(&harness.repo);
+        let mut spec = harness.spec_keep(&[], 0);
+        spec.repo = nested.clone();
+        let checked = harness.scheduler.prepare_submission(spec).unwrap();
+        fs::rename(nested.join(".git"), harness.dir.path().join("moved")).unwrap();
+        let id = checked.enqueue().unwrap();
+        let task = harness.wait(&id, TaskState::Failed).await;
+        assert!(task.worktree_path.is_none());
+        assert!(registrations(&harness.repo).is_empty());
+        harness.shutdown().await;
+    }
+}
+
 #[test]
 fn inherited_git_environment_cannot_select_a_different_repo() {
     // Isolate the inherited environment from other tests in this process.
@@ -138,20 +455,20 @@ fn inherited_git_environment_cannot_select_a_different_repo() {
             backend.validate_source(repo, "HEAD").unwrap();
             let path = backend.create(repo, "HEAD", "selected").unwrap();
             assert_eq!(
-                std::fs::read_to_string(path.join("README.md")).unwrap(),
+                fs::read_to_string(path.join("README.md")).unwrap(),
                 "requested"
             );
             backend.remove(&path).unwrap();
         }
         return;
     }
-    if !common::git_available() {
+    if !git_available() {
         return;
     }
-    let repo = common::init_repo(dir.path());
-    let other = common::init_repo(&dir.path().join("other"));
-    std::fs::write(repo.join("README.md"), "requested").unwrap();
-    common::git(&repo, &["commit", "-am", "requested"]);
+    let repo = init_repo(dir.path());
+    let other = init_repo(&dir.path().join("other"));
+    fs::write(repo.join("README.md"), "requested").unwrap();
+    git(&repo, &["commit", "-am", "requested"]);
     let result = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -174,21 +491,21 @@ fn inherited_git_environment_cannot_select_a_different_repo() {
 
 #[test]
 fn commit_search_checks_out_the_matching_revision() {
-    if !common::git_available() {
+    if !git_available() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let repo = common::init_repo(dir.path());
-    std::fs::write(repo.join("README.md"), "first").unwrap();
-    common::git(&repo, &["commit", "-am", "alpha"]);
-    std::fs::write(repo.join("README.md"), "latest").unwrap();
-    common::git(&repo, &["commit", "-am", "beta"]);
+    let repo = init_repo(dir.path());
+    fs::write(repo.join("README.md"), "first").unwrap();
+    git(&repo, &["commit", "-am", "alpha"]);
+    fs::write(repo.join("README.md"), "latest").unwrap();
+    git(&repo, &["commit", "-am", "beta"]);
     for kind in [WorktreeKind::Auto, WorktreeKind::GitCli] {
         let backend = build_worktree_backend(kind, &dir.path().join(format!("{kind:?}"))).unwrap();
         backend.validate_source(&repo, ":/alpha").unwrap();
         let checkout = backend.create(&repo, ":/alpha", "search").unwrap();
         assert_eq!(
-            std::fs::read_to_string(checkout.join("README.md")).unwrap(),
+            fs::read_to_string(checkout.join("README.md")).unwrap(),
             "first"
         );
         backend.remove(&checkout).unwrap();
@@ -199,18 +516,18 @@ fn commit_search_checks_out_the_matching_revision() {
 #[test]
 fn unreadable_repo_is_invalid_even_if_git_can_search_the_directory() {
     use std::os::unix::fs::PermissionsExt;
-    if !common::git_available() {
+    if !git_available() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let repo = common::init_repo(dir.path());
+    let repo = init_repo(dir.path());
     let backend =
         build_worktree_backend(WorktreeKind::Auto, &dir.path().join("worktrees")).unwrap();
     let original = repo.metadata().unwrap().permissions();
-    std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o111)).unwrap();
+    fs::set_permissions(&repo, fs::Permissions::from_mode(0o111)).unwrap();
     let unreadable = repo.read_dir().is_err();
     let result = backend.validate_source(&repo, "HEAD");
-    std::fs::set_permissions(&repo, original).unwrap();
+    fs::set_permissions(&repo, original).unwrap();
     // Privileged test runners can still read a mode 0111 directory.
     if unreadable {
         assert!(matches!(result, Err(HocketError::InvalidSpec(_))));

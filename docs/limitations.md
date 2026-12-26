@@ -5,9 +5,15 @@ it does not do yet, and the order the benchmarks and the code point at next.
 
 ## Known limitations
 
-- **No isolation by default.** `NoopBackend` is the default; the `cgroup`
-  feature is a skeleton (create the cgroup, attach the pid, kill via
-  `cgroup.kill`) and namespaces, Landlock and seccomp are not implemented.
+- **No process isolation or resource limits.** The default `NoopBackend` does
+  nothing. The optional `cgroup` feature is an experimental process tracking
+  backend. It cannot enforce CPU or memory limits. It never enables controllers
+  in `cgroup.subtree_control` or sets `cpu.max` or `memory.max`. On a writable
+  cgroup v2 mount it prepares the same task directory before each command,
+  attaches the child PID after spawn and can signal group members on timeout
+  or cancellation. Task completion leaves the directory in place. Operators
+  must clean up unused scopes under `/sys/fs/cgroup/hocket/` manually.
+  Namespaces, Landlock and seccomp are also unimplemented.
 - **No auth, no multi-tenancy, no billing, no database.** The task store is
   in-memory, so tasks are lost when the daemon restarts. Commands run as the
   daemon user with its full privileges, so keep the listener on localhost.
