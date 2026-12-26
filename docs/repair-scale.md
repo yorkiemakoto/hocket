@@ -2,7 +2,13 @@
 
 [Inputs and stopping rules](../scripts/bench/repair/scale/PROTOCOL.md) ·
 [Per-arm and per-developer tables](repair-scale/rounds.md) ·
-[Scale archive](repair-scale/)
+[Scale archive](repair-scale/) · [Independent follow-up](repair-extension/rounds.md) ·
+[4,096 and 10,000 archive](repair-extension/)
+
+**At 10,000 repairs and four mixed producers**, planned busy Git p95
+was **447 ms on asyncio and 496 ms on Hocket**. Both passed the one-second
+target. Fixed measured 3,273 ms in its limited observation. One
+repair on Hocket waited more than eight minutes for its first command.
 
 The gain here belongs to a shared client queue. Grouping an actual bulk
 submission and rotating its tail let later calls from the **same developer**
@@ -56,6 +62,80 @@ Its 534/536 timely Git completions and 539.694 ms p95 cannot qualify it.
 All 82 unfinished repairs remain in the denominator. The temporary root
 was removed. Final lease state is unknown. **No 4,096 verdict or 10,000
 run in this series.** No failed observation was replaced.
+
+## Independent capacity follow-up
+
+The [follow-up](../scripts/bench/repair/scale/EXTENSION.md) froze new
+permutations, seeds 3 and 4, and a stricter initial quiet check before
+the next measurements. It shares the original 2,048 capacity evidence.
+It contains no repeated seed from the stopped series. These comparisons
+stand separately. All four new 4,096 releasing runs cleared 19 repairs/s
+and stayed below 74 MiB sampled RSS. Both the 14 repairs/s floor and
+the 450 MiB scaled RSS ceiling allowed the 10,000 step.
+
+| Repairs | Path | Planned p50 / p95 / p99, ms | Actual p95, ms | <1 s | Burst / paced p95, ms | Digest p95, ms | Repairs/s |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 4,096 | asyncio | 341.078 / 729.898 / 1000.395 | 729.047 | 1,061/1,072 | 1039.544 / 663.343 | 852.140 | 19.754 |
+| 4,096 | Hocket | 302.946 / 467.771 / 565.559 | 467.413 | 1,072/1,072 | 449.260 / 467.977 | 574.767 | 20.019 |
+| 4,096 | Fixed window | 1374.691 / 2675.816 / 3221.533 | 2673.755 | 155/536 | 2565.205 / 2675.816 | 2730.700 | — |
+| 10,000 | asyncio | 295.672 / 447.207 / 605.314 | 446.330 | 2,602/2,608 | 412.372 / 447.207 | 579.985 | 21.752 |
+| 10,000 | Hocket | 303.523 / 495.558 / 774.312 | 494.681 | 2,598/2,608 | 471.643 / 496.390 | 604.198 | 19.979 |
+| 10,000 | Fixed window | 1402.602 / 3273.249 / 4567.788 | 3271.121 | 395/1,304 | 2617.197 / 3284.228 | 3674.435 | — |
+
+![Four producers share a client. At 10,000 asyncio and Hocket passed. Fixed left 8,849 waiting.](repair-extension/capacity.svg)
+
+**At 4,096**, both releasing paths passed even though the asyncio burst
+p95 exceeded one second. Hocket's p95 was lower in both orders, by
+412.965 and 129.249 ms. It finished sooner on 664 of 1,072 paired IDs.
+The median paired difference shrank from 89.851 to 6.678 ms. Total
+elapsed changed direction. Hocket finished 7.884 s earlier on seed 3 and
+2.390 s later on seed 4. The outer wait p95 was 645.730 vs 407.136 ms
+for asyncio and Hocket. Even payload p95 differed, 64.635 vs 40.311 ms,
+despite identical commands. This shared host varied in speed.
+
+The oldest first waits were 214.936 s for asyncio and 206.647 s for
+Hocket. The last repairs finished by 215.262 and 207.379 s, respectively.
+Every producer completed at least 475 and 589 repairs by 128 s. Fixed
+stopped taking new work at 143 s and drained by 143.575 s, with 494
+successes and 3,602 still queued. Their first waits were already at
+least 143.575 s. The table leaves full fixed throughput unreported.
+
+**At 10,000**, both releasing paths passed, with **asyncio ahead** on
+p95 and full throughput in both rounds. Hocket took 43.460 and 38.160 s
+longer, and its p95 was 31.366 and 54.977 ms higher. Hocket still beat
+asyncio on 673/1,304 matching IDs in the first round and 573/1,304 in
+the second. Git 0 was received 10,001st and dispatched 10th / 6th on
+asyncio, 11th / 11th on Hocket and 12th on fixed. Two timed Git calls
+on asyncio and two on fixed were submitted more than 10 ms late. All
+planned arrivals remained in the denominator.
+
+- asyncio and Hocket respectively completed all 20,000 planned repairs
+  across their two rounds. Maximum first waits were **462.069 and
+  505.571 s**, with worst completion at **462.592 and 506.052 s**.
+  The longest fix submission-to-entry waits were 1.962 and 2.789 s.
+  By 320 s each developer had completed at least 1,652 and 1,567 repairs.
+  Maximum gaps between repairs including startup were 0.538 and 0.502 s.
+- Fixed observed one 335 s window. After drain, 1,151 workflows had
+  finished by 335.181 s, with 8,849 still waiting. Every producer had
+  made progress. Its eventual completion time and starvation behavior
+  beyond cutoff are unknown. No scheduled short command was left
+  unfinished in either fixed window.
+- Peak sampled driver plus daemon RSS was 73.38 / 121.02 / 46.03 MiB
+  for asyncio, Hocket and fixed. One-minute load reached 7.22 / 13.56 /
+  16.15. Hocket additionally operated a daemon and retained task state.
+  These samples cannot isolate a service cost or establish causal
+  differences. See [the per-round data](repair-extension/rounds.md)
+  for stage distributions, source waits, residuals and resource peaks.
+
+No tested four-producer size crossed the pooled one-second p95 line on
+either releasing path. This was a finite replay with a fixed arrival
+rate for short commands. It establishes no maximum sustainable rate.
+The larger batch increased the cost of waiting for a first start.
+If that age matters, cap outstanding work per client before increasing
+the batch size again. Measure backpressure from the original request
+time and record rejected work. To compare runtimes more closely, repeat
+the matched orders on a quiet dedicated host and test a separate SDK
+transport with the same payload.
 
 ## Why the source boundary matters
 
@@ -120,8 +200,9 @@ or future arrivals inform the decision.
 ## Reproduce and verify
 
 The [measurement revision](https://github.com/yorkiemakoto/hocket/commit/3632ec3dab56e7fdb6e1491be5caf1d28980798d)
-froze the ladder. The [key comparison](https://github.com/yorkiemakoto/hocket/commit/f6eb80256f5e6df731228584bf4a0a01e7648a89)
-and [contention follow-up](https://github.com/yorkiemakoto/hocket/commit/756fb65fa1b389db194924a6497b6a9ea741c77c)
+froze the ladder. The [key comparison](https://github.com/yorkiemakoto/hocket/commit/f6eb80256f5e6df731228584bf4a0a01e7648a89),
+[contention follow-up](https://github.com/yorkiemakoto/hocket/commit/756fb65fa1b389db194924a6497b6a9ea741c77c)
+and [capacity follow-up](https://github.com/yorkiemakoto/hocket/commit/add4f9c1ba827d21d19bbaa71e93d318871f6548)
 were frozen separately before their respective trials. Use this branch's
 verifier to read the archives without importing any scheduler or rerunning
 commands. Python 3.9+ and its standard library suffice.
@@ -129,6 +210,7 @@ commands. Python 3.9+ and its standard library suffice.
 ```sh
 dir=scripts/bench/repair/scale
 python3 -B "$dir/verify.py" docs/repair-scale --check
+python3 -B "$dir/verify.py" docs/repair-extension --check
 python3 -B "$dir/test_scale.py"
 python3 -B sdk/python/tests/test_batches.py
 python3 -B scripts/bench/repair/fair/verify.py docs/repair-fair --check
@@ -148,6 +230,8 @@ dir=scripts/bench/repair/scale
 export PYTHON_DRIVER=/path/to/python3.12
 "$dir/bench.sh" /tmp/scale-smoke
 "$dir/bench.sh" /tmp/scale-full --through 10000
+"$PYTHON_DRIVER" -E -s -B "$dir/extension.py" /tmp/scale-extension --prior /tmp/scale-full
+python3 -B "$dir/verify.py" /tmp/scale-extension --prior /tmp/scale-full --write
 "$PYTHON_DRIVER" -E -s -B "$dir/mapping.py" /tmp/scale-keys
 "$PYTHON_DRIVER" -E -s -B "$dir/remedy.py" /tmp/scale-contention
 python3 -B "$dir/verify.py" /tmp/scale-keys --write
@@ -158,10 +242,13 @@ Use `--through 2048` or `--through 4096` instead of 10000 for a shorter
 ladder. Each includes the preceding controls and stages. The smoke series
 runs nine N=16 arms without an acceptance claim. A pre-arm host stop
 preserves the existing prefix. After the host recovers, run the same
-Python driver directly on `series.py`, `mapping.py` or `remedy.py` with
+Python driver directly on `series.py`, `extension.py`, `mapping.py` or `remedy.py` with
 the original arguments, paths and `--continue-after-host-stop`. A failed
 arm cannot be resumed or overwritten. Do not use partial results as
-successful runs.
+successful runs. The independent follow-up requires the original
+2,048 capacity gate, three quiet initial samples and matching inputs.
+A successful new run of the original ladder may already reach 10,000.
+Use the follow-up command only to obtain the separate seeds 3 and 4.
 
 ### What the benchmark covers
 

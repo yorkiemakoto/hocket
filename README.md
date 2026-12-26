@@ -99,7 +99,17 @@ busy Git p95 target. The asyncio warm-up selected between two subprocess launche
 [With the same opt-in client queue on all three paths](docs/repair-fair.md),
 planned-to-completion p95 was **448 ms** for fixed workers, **97 ms** for
 asyncio and **95 ms** for Hocket. The batch and periodic checks came from
-separate producers. The daemon's default scheduling is unchanged.
+separate simulated producers. Submission 1,025 received the second permit.
+All 60 timed checks in the smaller merged-source control took over a
+second. The daemon's default scheduling is unchanged.
+
+[With four producers each submitting bulk and one-off work](docs/repair-scale.md),
+the shared [Python client queue](sdk/python/README.md#rotate-through-calls-from-the-same-producer)
+rotated between calls. At **10,000 repairs**, busy Git p95 was **447 ms**
+on asyncio and **496 ms** on Hocket. Maximum first waits for repairs
+were **462 s** and **506 s**. Fixed workers measured **3,273 ms** in one
+limited window, with 8,849 repairs still queued. These offline replay
+timings include the client queue. The SDK example uses a different transport.
 
 ### One command across runtimes
 
