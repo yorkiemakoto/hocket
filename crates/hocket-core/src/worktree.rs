@@ -81,6 +81,46 @@ fn check_repo_directory(repo: &Path) -> Result<()> {
     Ok(())
 }
 
+fn invalid_repo(repo: &Path) -> HocketError {
+    HocketError::InvalidSpec(format!(
+        "expected a readable Git repository root at {}",
+        repo.display()
+    ))
+}
+
+// A repository with a valid layout can still fail to open, e.g. when its
+// configuration is corrupt. Keep those failures distinct from bad paths.
+fn open_failure(repo: &Path, detail: impl std::fmt::Display) -> HocketError {
+    if gix::discover::is_git(&repo.join(".git")).is_ok() || gix::discover::is_git(repo).is_ok() {
+        HocketError::Worktree(format!("cannot open repo {}: {detail}", repo.display()))
+    } else {
+        invalid_repo(repo)
+    }
+}
+
+fn check_root(repo: &Path, actual: &Path) -> Result<()> {
+    if repo.canonicalize()? != actual.canonicalize()? {
+        return Err(invalid_repo(repo));
+    }
+    Ok(())
+}
+
+fn invalid_revision(base_ref: &str) -> HocketError {
+    HocketError::InvalidSpec(format!("base_ref {base_ref} must resolve to one commit"))
+}
+
+fn open_gix(repo: &Path) -> gix::Result<gix::Repository> {
+    // The daemon can itself be launched from a Git hook. Open the requested
+    // repository independently of that hook's worktree, index and namespace.
+    let mut permissions = gix::open::Permissions::default();
+    permissions.config.env = false;
+    permissions.env.objects = gix::sec::Permission::Deny;
+    let options = gix::open::Options::default()
+        .permissions(permissions)
+        .clone_without_trust();
+    gix::open_opts(repo, options)
+}
+
 /// gix based linked worktrees: the preferred backend.
 pub struct GixBackend {
     root: PathBuf,
@@ -97,23 +137,33 @@ impl GixBackend {
     }
 
     fn resolve(repo: &Path, base_ref: &str) -> Result<(gix::Repository, gix::ObjectId)> {
-        fn source_error(context: String, err: gix::Error) -> HocketError {
-            let detail = format!("{context}: {err}");
-            if err.is_resource_exhausted() || err.is_corrupted() || err.can_retry() {
-                HocketError::Worktree(detail)
+        let repository = open_gix(repo).map_err(|err| {
+            if err.is_permission_denied() {
+                invalid_repo(repo)
             } else {
-                HocketError::InvalidSpec(detail)
+                open_failure(repo, err)
             }
-        }
-        let repository = gix::open(repo).map_err(|err| {
-            source_error(format!("gix could not open repo {}", repo.display()), err)
         })?;
-        // Peel to a commit so tags and revisions work like git worktree add --detach.
-        let spec = format!("{base_ref}^{{commit}}");
+        check_root(
+            repo,
+            repository.workdir().unwrap_or_else(|| repository.git_dir()),
+        )?;
+        let revision_error = |err: gix::Error| {
+            if err.is_resource_exhausted() || err.is_corrupted() || err.can_retry() {
+                HocketError::Worktree(format!("gix could not resolve base_ref {base_ref}: {err}"))
+            } else {
+                invalid_revision(base_ref)
+            }
+        };
+        let spec = repository.rev_parse(base_ref).map_err(revision_error)?;
+        let gix::revision::plumbing::Spec::Include(object) = spec.detach() else {
+            return Err(invalid_revision(base_ref));
+        };
         let id = repository
-            .rev_parse_single(spec.as_str())
-            .map_err(|err| source_error(format!("gix could not resolve base_ref {base_ref}"), err))?
-            .detach();
+            .find_object(object)
+            .and_then(|obj| obj.peel_to_commit())
+            .map_err(revision_error)?
+            .id;
         Ok((repository, id))
     }
 }
@@ -133,7 +183,9 @@ impl WorktreeBackend for GixBackend {
             )));
         }
         let (repository, id) = Self::resolve(repo, base_ref).map_err(|err| match err {
-            HocketError::InvalidSpec(detail) => HocketError::Worktree(detail),
+            HocketError::InvalidSpec(detail) => {
+                HocketError::Worktree(format!("gix could not open source: {detail}"))
+            }
             other => other,
         })?;
         let head = gix::worktree::add::Head::Detached(id);
@@ -153,10 +205,10 @@ impl WorktreeBackend for GixBackend {
     fn remove(&self, path: &Path) -> Result<()> {
         let recorded = lock(&self.repos).get(path).cloned();
         let repository = match recorded {
-            Some(repo) => gix::open(&repo).map_err(|err| {
+            Some(repo) => open_gix(&repo).map_err(|err| {
                 HocketError::Worktree(format!("gix could not open {}: {err}", repo.display()))
             })?,
-            None => gix::open(path).map_err(|err| {
+            None => open_gix(path).map_err(|err| {
                 HocketError::Worktree(format!("gix could not open {}: {err}", path.display()))
             })?,
         };
@@ -191,51 +243,65 @@ impl GitCliBackend {
             repos: Mutex::new(HashMap::new()),
         })
     }
+
+    fn resolve(repo: &Path, base_ref: &str) -> Result<gix::ObjectId> {
+        let rev_parse = |args: &[&str]| {
+            git_command(repo)
+                .arg("rev-parse")
+                .args(args)
+                .output()
+                .map_err(|err| HocketError::Worktree(format!("failed to run git: {err}")))
+        };
+        // --show-prefix is also empty inside Git's own metadata directories.
+        let bare = rev_parse(&["--is-bare-repository"])?;
+        if !bare.status.success() {
+            return Err(open_failure(repo, bare.status));
+        }
+        let root_flag = if bare.stdout == b"true\n" {
+            "--absolute-git-dir"
+        } else {
+            "--show-toplevel"
+        };
+        let root = rev_parse(&[root_flag])?;
+        if !root.status.success() {
+            return Err(invalid_repo(repo));
+        }
+        let path = root
+            .stdout
+            .strip_suffix(b"\n")
+            .ok_or_else(|| invalid_repo(repo))?;
+        check_root(
+            repo,
+            gix::path::from_byte_slice(path).map_err(|_| invalid_repo(repo))?,
+        )?;
+
+        let resolve_one = |spec: &str| {
+            let output = rev_parse(&["--verify", "--quiet", "--end-of-options", spec])?;
+            match output.status.code() {
+                // Out-of-range reflog lookups can exit 128 even in a healthy repository.
+                Some(1 | 128) => Err(invalid_revision(base_ref)),
+                // Exclusions like ^HEAD can succeed but print a caret before the ID.
+                Some(0) => gix::ObjectId::from_hex(
+                    output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout),
+                )
+                .map_err(|_| invalid_revision(base_ref)),
+                _ => Err(HocketError::Worktree(format!(
+                    "git rev-parse failed: {}",
+                    output.status
+                ))),
+            }
+        };
+        // Resolve the original expression first. Appending a peel operator to
+        // e.g. :/message would change the pattern being searched for.
+        let object = resolve_one(base_ref)?;
+        resolve_one(&format!("{object}^{{commit}}"))
+    }
 }
 
 impl WorktreeBackend for GitCliBackend {
     fn validate_source(&self, repo: &Path, base_ref: &str) -> Result<()> {
         check_repo_directory(repo)?;
-        // --show-prefix is empty at the repository root. Do not silently
-        // discover a different repository in a parent of the supplied path.
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args([
-                "rev-parse",
-                "--show-prefix",
-                "--verify",
-                "--quiet",
-                "--end-of-options",
-            ])
-            .arg(format!("{base_ref}^{{commit}}"))
-            .output()
-            .map_err(|err| HocketError::Worktree(format!("failed to run git: {err}")))?;
-        let invalid_repo = || {
-            HocketError::InvalidSpec(format!(
-                "cannot open repo {} as a Git repository root",
-                repo.display()
-            ))
-        };
-        match output.status.code() {
-            Some(0) if output.stdout.starts_with(b"\n") => Ok(()),
-            Some(0) => Err(invalid_repo()),
-            Some(1) => Err(HocketError::InvalidSpec(format!(
-                "cannot resolve base_ref {base_ref} to a commit"
-            ))),
-            // A fatal Git exit can also mean an operational failure. Only
-            // classify it as a bad path when the repository layout is absent.
-            Some(128)
-                if gix::discover::is_git(&repo.join(".git")).is_err()
-                    && gix::discover::is_git(repo).is_err() =>
-            {
-                Err(invalid_repo())
-            }
-            _ => Err(HocketError::Worktree(format!(
-                "git rev-parse failed: {}",
-                output.status
-            ))),
-        }
+        Self::resolve(repo, base_ref).map(|_| ())
     }
 
     fn create(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf> {
@@ -246,14 +312,16 @@ impl WorktreeBackend for GitCliBackend {
                 destination.display()
             )));
         }
+        let commit = Self::resolve(repo, base_ref).map_err(|err| match err {
+            HocketError::InvalidSpec(detail) => HocketError::Worktree(detail),
+            other => other,
+        })?;
         // Drop stale registrations of deleted worktrees before adding a new one.
         let _ = git(repo, &["worktree", "prune"]);
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(repo)
+        let output = git_command(repo)
             .args(["worktree", "add", "--detach"])
             .arg(&destination)
-            .arg(base_ref)
+            .arg(commit.to_string())
             .output()
             .map_err(|err| HocketError::Worktree(format!("failed to run git: {err}")))?;
         if !output.status.success() {
@@ -272,9 +340,7 @@ impl WorktreeBackend for GitCliBackend {
             .cloned()
             .or_else(|| derive_main_repo(path));
         let removed = match repo.as_deref() {
-            Some(repo) => Command::new("git")
-                .arg("-C")
-                .arg(repo)
+            Some(repo) => git_command(repo)
                 .args(["worktree", "remove", "--force"])
                 .arg(path)
                 .output()
@@ -365,10 +431,36 @@ impl WorktreeBackend for FallbackWorktreeBackend {
     }
 }
 
+fn git_command(repo: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(repo);
+    // Repository-local variables inherited from a parent Git process can
+    // override -C. Apply the same selection to validation, checkout and cleanup.
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_GRAFT_FILE",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+    ] {
+        command.env_remove(name);
+    }
+    command
+}
+
 fn git(repo: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
+    let output = git_command(repo)
         .args(args)
         .output()
         .map_err(|err| HocketError::Worktree(format!("failed to run git: {err}")))?;
@@ -384,9 +476,7 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
 /// Resolve the repository that owns a linked worktree, used when the backend
 /// has no record of creating it.
 fn derive_main_repo(worktree: &Path) -> Option<PathBuf> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(worktree)
+    let output = git_command(worktree)
         .args(["rev-parse", "--git-common-dir"])
         .output()
         .ok()?;

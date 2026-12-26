@@ -243,12 +243,37 @@ pub async fn serve(addr: SocketAddr, state: AppState) -> std::io::Result<()> {
     serve_listener(listener, state).await
 }
 
+// Serde's default struct representation also accepts positional arrays.
+// The v1 wire format requires an object. Deserialize directly from the map
+// so duplicate fields and field-specific errors are preserved.
+struct TaskBody(TaskSpec);
+
+impl<'de> Deserialize<'de> for TaskBody {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Object;
+
+        impl<'de> serde::de::Visitor<'de> for Object {
+            type Value = TaskBody;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a task specification object")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<TaskBody, M::Error> {
+                TaskSpec::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(TaskBody)
+            }
+        }
+        deserializer.deserialize_map(Object)
+    }
+}
+
 async fn create_task(
     State(state): State<AppState>,
     headers: HeaderMap,
-    payload: Result<Json<TaskSpec>, JsonRejection>,
+    payload: Result<Json<TaskBody>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(spec) = payload.map_err(ApiError::from)?;
+    let Json(TaskBody(spec)) = payload.map_err(ApiError::from)?;
     let idempotency_key = match headers.get("idempotency-key") {
         Some(value) => Some(
             value

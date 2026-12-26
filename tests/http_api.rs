@@ -42,14 +42,17 @@ async fn invalid_sources_never_create_tasks_or_consume_idempotency_keys() {
         let problem = assert_bad_request(submit(&spec).send().await.unwrap(), "invalid_spec").await;
         assert!(problem.detail.contains("repo"), "{problem:?}");
     }
-    let mut bad_ref = valid.clone();
-    bad_ref.base_ref = "no-such-revision".into();
-    assert!(matches!(
-        harness.scheduler.submit(bad_ref.clone()),
-        Err(HocketError::InvalidSpec(_))
-    ));
-    let problem = assert_bad_request(submit(&bad_ref).send().await.unwrap(), "invalid_spec").await;
-    assert!(problem.detail.contains("base_ref"), "{problem:?}");
+    for revision in ["no-such-revision", "^HEAD"] {
+        let mut bad_ref = valid.clone();
+        bad_ref.base_ref = revision.into();
+        let problem =
+            assert_bad_request(submit(&bad_ref).send().await.unwrap(), "invalid_spec").await;
+        assert!(problem.detail.contains("base_ref"), "{problem:?}");
+        assert!(matches!(
+            harness.scheduler.submit(bad_ref),
+            Err(HocketError::InvalidSpec(_))
+        ));
+    }
     assert!(harness.scheduler.tasks().is_empty());
     assert_eq!(harness.worktrees_root.read_dir().unwrap().count(), 0);
 
@@ -68,31 +71,35 @@ async fn invalid_sources_never_create_tasks_or_consume_idempotency_keys() {
 }
 
 #[tokio::test]
-async fn git_operational_failure_is_a_server_error() {
+async fn git_backends_distinguish_revision_and_repository_errors() {
     if !common::git_available() {
         return;
     }
-    let harness = HarnessBuilder::new()
-        .worktree_kind(WorktreeKind::GitCli)
-        .build();
-    // Keep the repository and commit intact, but make Git itself fail to start up.
-    std::fs::write(harness.repo.join(".git/config"), "[broken\n").unwrap();
-    let (base, server) = spawn_server(harness.scheduler.clone()).await;
-    let response = http_client()
-        .post(format!("{base}/v1/tasks"))
-        .json(&harness.spec(&[], 0))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        response.status(),
-        reqwest::StatusCode::INTERNAL_SERVER_ERROR
-    );
-    let problem: ProblemDetails = response.json().await.unwrap();
-    assert_eq!(problem.code.as_deref(), Some("worktree_error"));
-    assert!(harness.scheduler.tasks().is_empty());
-    server.abort();
-    harness.shutdown().await;
+    for kind in [WorktreeKind::Gix, WorktreeKind::GitCli, WorktreeKind::Auto] {
+        let harness = HarnessBuilder::new().worktree_kind(kind).build();
+        let (base, server) = spawn_server(harness.scheduler.clone()).await;
+        let client = http_client();
+        let post =
+            |spec: &hocket_core::TaskSpec| client.post(format!("{base}/v1/tasks")).json(spec);
+        let mut spec = harness.spec(&[], 0);
+        spec.base_ref = "HEAD@{999}".into();
+        assert_bad_request(post(&spec).send().await.unwrap(), "invalid_spec").await;
+        let mut spec = harness.spec(&[], 0);
+        spec.repo = harness.repo.join(".git/objects");
+        assert_bad_request(post(&spec).send().await.unwrap(), "invalid_spec").await;
+        // Keep the repository and commit intact, but make Git itself fail to start up.
+        std::fs::write(harness.repo.join(".git/config"), "[broken\n").unwrap();
+        let response = post(&harness.spec(&[], 0)).send().await.unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let problem: ProblemDetails = response.json().await.unwrap();
+        assert_eq!(problem.code.as_deref(), Some("worktree_error"));
+        assert!(harness.scheduler.tasks().is_empty());
+        server.abort();
+        harness.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -104,6 +111,20 @@ async fn missing_and_mistyped_fields_are_bad_requests() {
     let (base, server) = spawn_server(harness.scheduler.clone()).await;
     let client = http_client();
     let mut spec = serde_json::to_value(harness.spec(&[], 0)).unwrap();
+    let mut extra = spec.clone();
+    extra["not_in_schema"] = true.into();
+    for body in [
+        extra,
+        serde_json::json!(["/unused", "HEAD", [], "mock", 0, false]),
+    ] {
+        let response = client
+            .post(format!("{base}/v1/tasks"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_bad_request(response, "invalid_spec").await;
+    }
     spec.as_object_mut().unwrap().remove("repo");
     for value in [None, Some(serde_json::json!(false))] {
         if let Some(value) = value {

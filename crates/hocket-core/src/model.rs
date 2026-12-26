@@ -10,6 +10,7 @@ pub type TaskId = String;
 
 /// The user supplied description of one agent task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskSpec {
     /// Repository the worktree is created from.
     pub repo: PathBuf,
