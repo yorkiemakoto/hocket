@@ -64,6 +64,51 @@ impl SchedulerConfig {
             task_timeout: None,
         }
     }
+
+    /// Create missing roots and reject layouts where removing a checkout
+    /// would also remove the task's outputs.
+    ///
+    /// This performs synchronous filesystem I/O. Async callers should run
+    /// it on a blocking thread before starting the scheduler.
+    pub fn prepare_roots(&self) -> Result<()> {
+        // Each task gets one immediate child of each root with the same ID.
+        let worktrees = prepare_root(&self.worktrees_root, "--worktrees-root")?;
+        let outputs = prepare_root(&self.outputs_root, "--outputs-root")?;
+        if worktrees == outputs {
+            return Err(HocketError::Worktree(
+                "--worktrees-root and --outputs-root resolve to the same directory. \
+                 Choose separate directories so worktree cleanup preserves task outputs."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn prepare_root(root: &Path, flag: &str) -> Result<impl Eq> {
+    let failed = |err| HocketError::Worktree(format!("cannot prepare {flag} directory: {err}"));
+    let metadata = match root.metadata() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(root).map_err(failed)?;
+            root.metadata()
+        }
+        result => result,
+    }
+    .map_err(failed)?;
+    if !metadata.is_dir() {
+        return Err(HocketError::Worktree(format!("{flag} must be a directory")));
+    }
+
+    #[cfg(unix)]
+    {
+        // metadata follows symlinks without requiring permission to list the root.
+        use std::os::unix::fs::MetadataExt;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        same_file::Handle::from_path(root).map_err(failed)
+    }
 }
 
 /// Every OS side effect the scheduler needs, injected.
@@ -323,13 +368,13 @@ impl TaskScheduler {
 
     /// Queue a task and return its id. Never blocks on capacity.
     ///
-    /// Source validation and durable admission are synchronous. Async servers
-    /// should call this method on a blocking thread.
+    /// Root and source validation and durable admission are synchronous.
+    /// Async servers should call this method on a blocking thread.
     pub fn submit(&self, spec: TaskSpec) -> Result<TaskId> {
         self.prepare_submission(spec)?.enqueue()
     }
 
-    /// Check the spec and source without holding the queue lock during Git I/O.
+    /// Check the spec, roots and source without holding the queue lock during I/O.
     pub fn prepare_submission(&self, spec: TaskSpec) -> Result<PreparedSubmission> {
         self.validate_submission(&spec)?;
         Ok(PreparedSubmission {
@@ -343,6 +388,7 @@ impl TaskScheduler {
             return Err(HocketError::ShuttingDown);
         }
         self.check_admission(spec)?;
+        self.inner.config.prepare_roots()?;
         self.inner
             .backends
             .worktree
@@ -1131,6 +1177,58 @@ mod tests {
         assert!(owns_worktree(&Path::new("/wt").join(id), id));
         assert!(!owns_worktree(Path::new("/wt/shared"), id));
         assert!(!owns_worktree(Path::new("/"), id));
+    }
+
+    #[test]
+    fn distinct_roots_can_be_siblings_or_nested() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tasks");
+        let nested = root.join("outputs");
+        for (trees, outputs) in [
+            (&root, &dir.path().join("tasks-out")),
+            (&root, &nested),
+            (&nested, &root),
+        ] {
+            SchedulerConfig::new(trees, outputs)
+                .prepare_roots()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn scheduler_rejects_shared_roots_before_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("worktrees");
+        let config = SchedulerConfig::new(&root, root.join("../worktrees"));
+        let backends = Backends {
+            worktree: Arc::new(PlainWorktreeBackend::new(&root).unwrap()),
+            executor: Arc::new(TokioCommandExecutor::new(Arc::new(NoopBackend))),
+            llm: Arc::new(MockLlmClient::new()),
+            policy: Arc::new(AllowAllPolicy),
+        };
+        let scheduler = TaskScheduler::new(config, backends);
+        let error = scheduler
+            .submit(spec(&["echo unreachable"], 0))
+            .unwrap_err();
+        assert!(error.to_string().contains("same directory"));
+        assert!(scheduler.tasks().is_empty());
+        assert_eq!(scheduler.metrics_snapshot().queued_tasks, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_metadata_errors_identify_the_flag_and_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("loop");
+        std::os::unix::fs::symlink("loop", &root).unwrap();
+        let cause = root.metadata().unwrap_err().to_string();
+        for (config, flag) in [
+            (SchedulerConfig::new(&root, dir.path()), "--worktrees-root"),
+            (SchedulerConfig::new(dir.path(), &root), "--outputs-root"),
+        ] {
+            let error = config.prepare_roots().unwrap_err().to_string();
+            assert!(error.contains(flag) && error.contains(&cause), "{error}");
+        }
     }
 
     #[tokio::test]

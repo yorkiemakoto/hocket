@@ -96,6 +96,34 @@ paths are not exposed. Logs are read through the logs endpoint.
 }
 ```
 
+## Command environment
+
+The default executor clears the inherited environment for every command,
+including direct argv execution, `/bin/sh -c` and the shell fallback after a
+failed direct spawn. It sets three variables before starting the child.
+
+| Variable | Value |
+| --- | --- |
+| `PATH` | `/usr/bin:/bin` |
+| `HOME` | Absolute path to `<outputs-root>/<task-id>/home`, outside the checkout |
+| `LANG` | `C` |
+
+Commands in one task share files in this home directory. Hocket retains
+it with the logs even after worktree removal. Shells can add variables such
+as `PWD`. Assignments such as `MODE=ci ./check` still work for that command.
+The next command starts with the defaults again.
+
+Scripts that relied on the daemon's custom tool paths, proxy settings, locale
+or user configuration may need updating. Use an absolute executable path or
+set a specific path in the command, for example `PATH=/opt/tools/bin:$PATH ./check`.
+Avoid putting secrets in commands. Task records and log headers include the
+command text.
+
+The daemon keeps its own environment for Git worktree management, model
+clients and other services. Commands still run as the daemon user with the
+same filesystem and network access. Tools can still read system and repository
+configuration or look up the user's home through the OS. Only run trusted code.
+
 ## MCP
 
 `--enable-mcp` mounts a stateless Model Context Protocol endpoint at `POST /mcp`
@@ -199,6 +227,15 @@ whether the transaction committed. See [the commit sequence](architecture.md#dur
 Slot counts and all configured timeouts must be at least 1.
 `--llm-provider` names must be non-empty, unique and have a positive count.
 Logging follows `RUST_LOG` through `tracing_subscriber`.
+
+Use different directories for `--worktrees-root` and `--outputs-root`.
+Hocket appends the same task ID to both paths, so sharing a directory
+would let worktree cleanup delete the logs and the task's home directory.
+Before listening, the daemon creates missing roots and rejects paths that
+refer to the same directory, including symlink aliases. The scheduler also
+checks the roots before accepting tasks. On Unix this check follows
+symlinks without requiring permission to list either directory. The
+default sibling directories work as-is.
 
 `Ctrl-C` and `SIGTERM` stop admission and cancel queued and running tasks.
 The daemon waits for lease release and worktree cleanup before exiting.
