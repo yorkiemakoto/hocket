@@ -193,13 +193,10 @@ launcher on Python 3.9.6.*
    were 31.866, 33.539 and 19.871 s versus 15.736, 32.055 and 14.466 s on
    asyncio (pooled 33.320 vs 29.510 s). The 480 probes share three backlogs.
 
-**Next experiment.** Keep the existing FIFO comparison. Test the same bounded
-admission policy on both releasing arms, alternating the oldest ready item
-with a recent one while guaranteeing progress for older work. Apply it to
-all jobs using arrival order alone. Measure cleanup reacquisition separately
-and include a fair semaphore variant in the independent asyncio warm runs.
-Preserve the open-loop arrivals and reject gains that strand long repairs.
-Repeat on a quiet host before scaling up.
+**Follow-up.** The [bounded client admission experiment](repair-fair.md)
+retains this baseline, adds direct FIFO handoff for asyncio, and gives all
+three arms the same queue for independent producers. It reports progress
+and the cost to the oldest first read alongside planned-to-completion p95.
 
 ## Audit the raw rows
 

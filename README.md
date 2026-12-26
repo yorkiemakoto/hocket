@@ -96,6 +96,11 @@ process overhead. Timings apply to this workload only.*
 the fixed pool, Python 3.9.6 asyncio and Hocket all missed the one-second
 busy Git p95 target. The asyncio warm-up selected between two subprocess launchers.
 
+[With the same opt-in client queue on all three paths](docs/repair-fair.md),
+planned-to-completion p95 was **448 ms** for fixed workers, **97 ms** for
+asyncio and **95 ms** for Hocket. The batch and periodic checks came from
+separate producers. The daemon's default scheduling is unchanged.
+
 ### One command across runtimes
 
 On the same runner, a Hocket task took **7.1 ms** at p50 with a gix
