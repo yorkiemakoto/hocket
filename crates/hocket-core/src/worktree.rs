@@ -176,7 +176,11 @@ impl WorktreeBackend for GixBackend {
 
     fn remove(&self, path: &Path) -> Result<()> {
         validate_path(&self.root, path)?;
-        let repository = gix::open(path).map_err(|err| {
+        // Resolve a relative .git link before removing the checkout. A path
+        // through <checkout>/../.. stops working once that directory is gone.
+        let git_dir = gix::discover::path::from_gitdir_file(&path.join(".git"))
+            .map_err(|err| HocketError::Worktree(format!("invalid worktree link: {err}")))?;
+        let repository = gix::open(git_dir.canonicalize()?).map_err(|err| {
             HocketError::Worktree(format!("gix could not open {}: {err}", path.display()))
         })?;
         let target = repository.prepare_remove_worktree(path).map_err(|err| {
@@ -587,8 +591,31 @@ mod tests {
             assert!(worktree.join("README.md").exists());
             fresh.remove(&worktree).expect("derive and remove");
             assert!(!worktree.exists());
-            assert!(gix::open(&repo).unwrap().worktrees().unwrap().is_empty());
+            assert!(
+                gix::open(&repo).unwrap().worktrees().unwrap().is_empty(),
+                "{kind:?} left a registration"
+            );
         }
+    }
+
+    #[test]
+    fn gix_removes_both_sides_of_a_relative_worktree_link() {
+        if !git_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = init_repo(dir.path());
+        git(&repo, &["config", "worktree.useRelativePaths", "true"]).unwrap();
+        let root = dir.path().join("worktrees");
+        let path = GixBackend::new(&root)
+            .unwrap()
+            .create(&repo, "HEAD", "relative")
+            .unwrap();
+        let link = fs::read_to_string(path.join(".git")).unwrap();
+        assert!(link.starts_with("gitdir: .."));
+        GixBackend::new(&root).unwrap().remove(&path).unwrap();
+        assert!(!path.exists());
+        assert!(gix::open(&repo).unwrap().worktrees().unwrap().is_empty());
     }
 
     #[test]
