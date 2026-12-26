@@ -50,6 +50,20 @@ state and describes the pieces that make it schedulable. Wire formats are in
    kept for post-mortem. `Cancelled`: reachable from any non-terminal state via
    `POST /v1/tasks/{id}/cancel`, shutdown or a task deadline.
 
+## Worktree cleanup
+
+Each backend locks `.hocket-owners/<task-id>` under the worktree root while
+creating or removing a task directory. The lock covers rollback even if Git
+deletes the checkout before reporting an error. Other task IDs can proceed
+independently. A failed add only reconciles the attempted destination.
+
+The file retains a random ID after creation. Hocket writes the same ID to
+`.hocket-owner` in the linked worktree's private Git directory, or inside the
+task directory for the plain backend. Removal checks both IDs and, for Git,
+the links in both directions. This also works after a daemon restart. If a
+worktree was created before these markers existed, or its metadata is missing
+or inconsistent, Hocket leaves it for manual inspection and cleanup.
+
 ## Command execution
 
 The scheduler passes the task id to the executor as the isolation scope.
