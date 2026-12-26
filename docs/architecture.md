@@ -79,6 +79,11 @@ states before publishing them. No connection or queue lock spans execution,
 model calls or cleanup. Database writes run outside Tokio runtime threads.
 Lease-only updates and SSE events are transient.
 
+The daemon checks the worktree and output roots before binding. On a blocking
+thread, `TaskScheduler::start_durable` checks the roots before opening the
+database so an invalid layout cannot change accepted work during recovery.
+New submissions check the roots outside the queue lock.
+
 Startup reads rows in insertion order and commits reconciliation in one
 transaction before starting the loop. Unexpired, pristine `Admitted` rows
 rejoin the FIFO with the remaining original budget. Expired ones become

@@ -346,7 +346,10 @@ async fn crash_recovers_only_unstarted_work_and_preserves_uncertainty() {
     })
     .await
     .unwrap();
-    let queued = spec(&["echo queued >> ../../../effects"], 0);
+    let queued = spec(
+        &[r#"echo queued > "$HOME/message"; cat "$HOME/message" | tee -a ../../../effects"#],
+        0,
+    );
     let q = d.submit(&queued, "q").await;
     d.wait(&q, "admitted").await;
     let cancelled = d.submit(&queued, "cancelled").await;
@@ -367,6 +370,20 @@ async fn crash_recovers_only_unstarted_work_and_preserves_uncertainty() {
     .await
     .unwrap();
 
+    // A bad restart must not reconcile the running row or dispatch the
+    // admission. The killed process left the latest commits in the WAL.
+    let outputs = root.join(".hocket/outputs");
+    let saved = root.join("saved");
+    fs::rename(&outputs, &saved).unwrap();
+    std::os::unix::fs::symlink("worktrees", &outputs).unwrap();
+    let files = || ["tasks.db", "tasks.db-wal"].map(|name| fs::read(root.join(name)).unwrap());
+    let before = files();
+    assert_failed(spawn(root, None), "same directory").await;
+    assert!(files() == before);
+    assert_eq!(fs::read_to_string(&effects).unwrap(), "running\n");
+    fs::remove_file(&outputs).unwrap();
+    fs::rename(saved, &outputs).unwrap();
+
     for _ in 0..2 {
         let d = Daemon::start(root).await;
         interrupted(&d, &r, "running").await;
@@ -376,6 +393,17 @@ async fn crash_recovers_only_unstarted_work_and_preserves_uncertainty() {
         d.wait(&q, "completed").await;
         assert_eq!(d.submit(&queued, "q").await, q);
         assert_eq!(d.post(&running, "q", "another").await.0, 409);
+        let log = d
+            .get(&format!("/{q}/logs/stdout"))
+            .await
+            .text()
+            .await
+            .unwrap();
+        assert!(log.contains("\nqueued\n"));
+        assert_eq!(
+            fs::read_to_string(outputs.join(&q).join("home/message")).unwrap(),
+            "queued\n"
+        );
         d.crash().await;
     }
     assert_eq!(fs::read_to_string(effects).unwrap(), "running\nqueued\n");

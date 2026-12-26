@@ -306,6 +306,9 @@ impl TaskScheduler {
         path: PathBuf,
     ) -> Result<Self> {
         let scheduler = tokio::task::spawn_blocking(move || {
+            // Opening the database can reconcile interrupted tasks. Reject
+            // invalid roots first, including for callers outside hocketd.
+            config.prepare_roots()?;
             let (db, records) = Database::open(&path)?;
             let scheduler = Self::build(config, backends, Some(db));
             for Record {
