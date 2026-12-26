@@ -111,27 +111,38 @@ async fn corrupt_repository_data_is_not_a_bad_revision() {
         let harness = HarnessBuilder::new().worktree_kind(kind).build();
         let (base, server) = spawn_server(harness.scheduler.clone()).await;
         let client = http_client();
-        let spec = harness.spec(&[], 0);
-        let submit = || {
+        common::git(&harness.repo, &["commit", "--allow-empty", "-m", "second"]);
+        let submit = |revision: &str| {
+            let mut spec = harness.spec(&[], 0);
+            spec.base_ref = revision.into();
             client
                 .post(format!("{base}/v1/tasks"))
                 .header("Idempotency-Key", "repair")
                 .json(&spec)
                 .send()
         };
-        let id = common::git(&harness.repo, &["rev-parse", "HEAD"]);
-        let (prefix, suffix) = id.trim().split_at(2);
         let git_dir = harness.repo.join(".git");
-        let object = git_dir.join("objects").join(prefix).join(suffix);
+        let object = |rev: &str| {
+            let id = common::git(&harness.repo, &["rev-parse", rev]);
+            let (prefix, suffix) = id.trim().split_at(2);
+            git_dir.join("objects").join(prefix).join(suffix)
+        };
+        let head = object("HEAD");
+        let parent = object("HEAD^");
+        let tip = ["HEAD", "HEAD^{commit}", "@", "main"].as_slice();
+        let first = ["HEAD^", "HEAD~1", "@~", "main~1^{commit}"].as_slice();
         common::git(&harness.repo, &["pack-refs", "--all", "--prune"]);
-        for (file, bytes) in [
+        for (file, bytes, revisions) in [
             (
                 git_dir.join("packed-refs"),
                 Some(b"invalid packed ref\n".as_slice()),
+                tip,
             ),
-            (object.clone(), Some(b"corrupt object")),
-            (object.clone(), Some(b"")),
-            (object, None),
+            (head.clone(), Some(b"corrupt object"), tip),
+            (head.clone(), Some(b""), tip),
+            (head, None, tip),
+            (parent.clone(), Some(b"corrupt object"), first),
+            (parent, None, first),
         ] {
             // Replace the loose object rather than writing through a read-only file.
             let backup = git_dir.join("backup");
@@ -139,23 +150,25 @@ async fn corrupt_repository_data_is_not_a_bad_revision() {
             if let Some(bytes) = bytes {
                 std::fs::write(&file, bytes).unwrap();
             }
-            let response = submit().await.unwrap();
+            for &revision in revisions {
+                let response = submit(revision).await.unwrap();
+                assert_eq!(
+                    response.status(),
+                    reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                    "{kind:?} {file:?} {revision}"
+                );
+                assert_eq!(
+                    response.headers()["content-type"],
+                    "application/problem+json"
+                );
+                let problem: ProblemDetails = response.json().await.unwrap();
+                assert_eq!(problem.status, 500);
+                assert_eq!(problem.code.as_deref(), Some("worktree_error"));
+                assert!(harness.scheduler.tasks().is_empty());
+            }
             std::fs::rename(&backup, &file).unwrap();
-            assert_eq!(
-                response.status(),
-                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-                "{kind:?} {file:?}"
-            );
-            assert_eq!(
-                response.headers()["content-type"],
-                "application/problem+json"
-            );
-            let problem: ProblemDetails = response.json().await.unwrap();
-            assert_eq!(problem.status, 500);
-            assert_eq!(problem.code.as_deref(), Some("worktree_error"));
-            assert!(harness.scheduler.tasks().is_empty());
         }
-        let repaired: CreateTaskResponse = submit().await.unwrap().json().await.unwrap();
+        let repaired: CreateTaskResponse = submit("HEAD").await.unwrap().json().await.unwrap();
         harness.wait(&repaired.id, TaskState::Completed).await;
         server.abort();
         harness.shutdown().await;
@@ -180,7 +193,11 @@ async fn unreadable_git_metadata_is_rejected_before_admission() {
                 .json(&harness.spec(&[], 0))
                 .send()
         };
+        let id = common::git(&harness.repo, &["rev-parse", "HEAD"]);
+        let shard = format!("objects/{}", &id[..2]);
         for (entry, mode) in [
+            (shard.as_str(), 0),
+            (shard.as_str(), 0o444),
             ("objects", 0),
             ("objects", 0o444),
             ("refs", 0),

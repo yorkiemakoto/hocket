@@ -489,6 +489,81 @@ fn inherited_git_environment_cannot_select_a_different_repo() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn git_commands_stay_in_the_checked_repository_when_metadata_disappears() {
+    use std::os::unix::fs::PermissionsExt;
+    const SOURCE: &str = "HOCKET_NESTED_REPO";
+    if let Some(child) = std::env::var_os(SOURCE) {
+        let repo = Path::new(&child);
+        let parent = repo.parent().unwrap();
+        let root = parent.join("tasks");
+        for kind in [WorktreeKind::GitCli, WorktreeKind::Auto] {
+            let backend = build_worktree_backend(kind, &root).unwrap();
+            // Force Auto to fall back to the CLI. The wrapper restores .git
+            // immediately before the CLI's first command.
+            if kind == WorktreeKind::Auto {
+                fs::rename(repo.join(".git"), repo.join("saved")).unwrap();
+            }
+            let result = backend.create_from_root(repo, "HEAD", "task");
+            assert!(repo.join("moved").is_dir(), "{kind:?}: {result:?}");
+            assert!(
+                result.is_err(),
+                "{kind:?} switched to the parent repository"
+            );
+            assert!(registrations(parent).is_empty());
+            assert!(!root.join("task").exists());
+            fs::rename(repo.join("moved"), repo.join(".git")).unwrap();
+        }
+        return;
+    }
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let parent = init_repo(dir.path());
+    // Both repositories contain the same commit, so pinning just the SHA
+    // cannot prevent creation in the wrong repository.
+    git(&parent, &["clone", "--quiet", ".", "child"]);
+    let wrapper = dir.path().join("git");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+set -e
+cd "$HOCKET_NESTED_REPO"
+if test -d saved; then mv saved .git; fi
+PATH="$HOCKET_ORIGINAL_PATH" git "$@"
+case " $* " in
+    *" $HOCKET_MOVE_AFTER "*) mv .git moved ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let paths = std::iter::once(dir.path().to_path_buf()).chain(std::env::split_paths(&path));
+    let wrapped_path = std::env::join_paths(paths).unwrap();
+    let id = git(&parent, &["rev-parse", "HEAD"]);
+    for after in ["--show-toplevel", &format!("{}^{{commit}}", id.trim())] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "git_commands_stay_in_the_checked_repository_when_metadata_disappears",
+            ])
+            .env(SOURCE, parent.join("child"))
+            .env("HOCKET_MOVE_AFTER", after)
+            .env("HOCKET_ORIGINAL_PATH", &path)
+            .env("PATH", &wrapped_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{after}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
 #[test]
 fn commit_search_checks_out_the_matching_revision() {
     if !git_available() {
