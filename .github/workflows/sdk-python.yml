@@ -1,0 +1,43 @@
+name: Python SDK
+
+on:
+  pull_request:
+    paths: &sdk-paths
+      - 'sdk/python/**'
+      - '.github/workflows/sdk-python.yml'
+      - 'crates/hocket-core/**'
+      - 'crates/hocketd/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'openapi.json'
+  push:
+    branches: [main]
+    paths: *sdk-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python-sdk:
+    name: Python SDK against hocketd
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build daemon
+        run: cargo build --locked -p hocketd
+      - name: Install local wheel
+        run: |
+          python -m pip wheel --no-deps ./sdk/python -w sdk/python/dist
+          python -m pip install sdk/python/dist/hocket_sdk-*.whl
+          python -m pip check
+      - name: Test client and agent example
+        run: |
+          python -W error -m unittest discover -s sdk/python/tests -v
+          python scripts/check_readme_links.py sdk/python/README.md
