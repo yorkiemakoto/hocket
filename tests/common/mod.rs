@@ -29,7 +29,7 @@ pub fn git_available() -> bool {
         .unwrap_or(false)
 }
 
-fn git(repo: &Path, args: &[&str]) {
+pub fn git(repo: &Path, args: &[&str]) {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo)

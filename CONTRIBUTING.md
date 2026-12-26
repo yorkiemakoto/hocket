@@ -48,7 +48,7 @@ The integration tests live in `tests/`.
 | `suspend_releases_cpu_slot` | `cpu_used == 0` and one LLM stream while `SuspendedLlm`; `cpu_used > 0` after resume |
 | `llm_quota_queue` | `max_streams = 2` with three tasks: the third queues, then enters after one release |
 | `llm_step_leases` | a hanging client times out and frees the stream, a client error frees every lease, no lease is held while `llm.txt` is written, and no snapshot disagrees with its lease summary |
-| `worktree_isolation` | files created in two worktrees are mutually invisible (gix and git CLI) |
+| `worktree_isolation` | gix and git CLI isolate task files, recover stale registrations, preserve locks and replacement checkouts, and roll back failed adds before fallback |
 | `command_output_persisted` | output is readable through `/v1/tasks/{id}/logs/{stdout,stderr}` and missing logs return a 404 problem |
 | `singleflight_dedup` | two tasks with the same (command, cwd) execute once, hits increase |
 | `metrics_exposes_suspended_count` | `/metrics` reports `suspended_tasks > 0` |
@@ -57,10 +57,8 @@ The integration tests live in `tests/`.
 | `mcp_api` | MCP disabled by default; enabled endpoint handles initialize, tools/list, tools/call and errors |
 | `smoke` | the core state machine is reachable and rejects illegal transitions |
 
-The two worktree isolation tests need `git`; without a git binary they print
-`SKIPPED` and pass trivially. Every other test runs against test doubles or a
-local process, so `cargo test --all` needs no git, no network access and no
-privileges.
+The worktree isolation tests use temporary repositories and skip when `git`
+is unavailable. The suite needs no network access or elevated privileges.
 
 ## CI
 
