@@ -540,20 +540,16 @@ impl TaskScheduler {
         };
         let key = singleflight::command_key(command, worktree, state_hash.as_deref());
 
-        let executor = self.inner.backends.executor.clone();
-        let metrics = self.inner.metrics.clone();
-        let worktree_owned = worktree.to_path_buf();
-        let output_owned = output_dir.to_path_buf();
-        let command_owned = command.to_string();
         let timeout = self.inner.config.command_timeout;
-
         let (shared, was_leader) = self
             .inner
             .singleflight
-            .do_or_join(key, move || async move {
-                metrics.inc_commands_executed();
-                executor
-                    .run(&worktree_owned, &command_owned, &output_owned, timeout)
+            .do_or_join(key, || async {
+                self.inner.metrics.inc_commands_executed();
+                self.inner
+                    .backends
+                    .executor
+                    .run(id, worktree, command, output_dir, timeout)
                     .await
             })
             .await;
@@ -561,7 +557,7 @@ impl TaskScheduler {
 
         if !was_leader {
             // The leader persisted its own copy; persist the shared result here.
-            append_command_output(output_dir, &result)?;
+            append_command_output(output_dir, &result).await?;
         }
         if result.timed_out {
             return Err(HocketError::Timeout(
@@ -1334,6 +1330,7 @@ mod tests {
     impl CommandExecutor for BlockedExecutor {
         async fn run(
             &self,
+            _scope: &str,
             _worktree: &Path,
             _command: &str,
             _output_dir: &Path,
@@ -1349,6 +1346,7 @@ mod tests {
     impl CommandExecutor for GatedExecutor {
         async fn run(
             &self,
+            _scope: &str,
             _worktree: &Path,
             command: &str,
             _output_dir: &Path,

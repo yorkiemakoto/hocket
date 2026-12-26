@@ -2,8 +2,7 @@ use crate::error::Result;
 
 /// Process isolation for one execution scope (a task).
 ///
-/// The scope id is the task id, derived from the output directory name, because
-/// CommandExecutor::run has a fixed signature.
+/// The scheduler passes the task id to the executor as the scope id.
 pub trait IsolationBackend: Send + Sync {
     /// Create the isolation scope before any process is started.
     fn prepare(&self, scope: &str) -> Result<()>;
