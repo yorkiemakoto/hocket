@@ -179,9 +179,19 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(unknown.exception.problem["code"], "unknown_task")
 
     async def test_fair_submit_script(self) -> None:
+        await self.check_submitter("fair_submit.py")
+
+    async def test_batch_submit_script(self) -> None:
+        output = await self.check_submitter("batch_submit.py")
+        # One later call per source gets its turn after that source's
+        # first batch item, even though the sources may interleave.
+        self.assertEqual(output.count(b"git log -1 --oneline completed"), 2)
+        self.assertEqual(output.count(b"git rev-parse HEAD completed"), 8)
+
+    async def check_submitter(self, script: str) -> bytes:
         process = await asyncio.create_subprocess_exec(
             sys.executable,
-            SDK / "examples" / "fair_submit.py",
+            SDK / "examples" / script,
             self.repo,
             "--server",
             self.url,
@@ -194,6 +204,7 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(process.returncode, 0, output)
         self.assertEqual(output.count(b" completed\n"), 10)
         self.assertEqual(len((await self.client.list_tasks(state="completed"))["items"]), 10)
+        return output
 
     async def test_agent_script(self) -> None:
         agent = await asyncio.create_subprocess_exec(

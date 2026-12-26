@@ -3,12 +3,12 @@ import argparse
 import asyncio
 from pathlib import Path
 
-from hocket import Admission, AsyncHocketClient, FairQueue, TaskResource, TaskSpec
+from hocket import Admission, AsyncHocketClient, BatchQueue, FairQueue, TaskResource, TaskSpec
 
 
 async def submit(
     client: AsyncHocketClient,
-    queue: FairQueue[TaskSpec],
+    queue: FairQueue[TaskSpec] | BatchQueue[TaskSpec],
     count: int,
     accepted: list[str],
     *,

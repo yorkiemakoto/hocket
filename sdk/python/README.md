@@ -79,6 +79,35 @@ unbounded intake and a scan of active sources per dispatch. Bound producers
 if necessary. It provides no cross-client fairness or crash recovery.
 Direct submissions and daemon scheduling are unchanged.
 
+## Rotate through calls from the same producer
+
+If a workspace submits a large batch and then issues another command,
+`FairQueue` preserves their FIFO order within the fresh lane. To let
+later calls take turns with the batch, use the opt-in `BatchQueue`.
+Run the [example](examples/batch_submit.py) with a committed repository
+and the local daemon's default Git backend.
+
+```sh
+python sdk/python/examples/batch_submit.py /path/to/repo
+```
+
+```python
+from hocket import BatchQueue, TaskSpec
+
+queue: BatchQueue[TaskSpec] = BatchQueue(window=2)
+queue.put_batch_nowait(workspace_id, independent_tasks)
+queue.put_nowait(workspace_id, later_task)
+```
+
+Use the same `get()` and `release()` pattern as above. Each call enters
+the back of its lane. After dispatching one item, a bulk call rotates
+behind the other waiting calls. Items within a batch keep their order.
+Use finite batches of independent work. The client materializes each
+batch in memory. `qsize()` counts the whole waiting tail. A loop of
+single-item submissions creates separate calls and can recreate a large
+queue. The ordering affects admission only. Already-running commands
+are never interrupted. This API provides no hard wait bound.
+
 ## Use the client
 
 ```python
