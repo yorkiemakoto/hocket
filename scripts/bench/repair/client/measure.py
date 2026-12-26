@@ -1,0 +1,271 @@
+"""One fresh process per cell. No task API except the installed SDK."""
+import asyncio
+import contextlib
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from importlib import metadata
+from pathlib import Path
+
+import hocket
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[3]
+EXAMPLES = ROOT/"sdk/python/examples"
+sys.path[:0] = [str(EXAMPLES), str(HERE.parent/"fair")]
+from repair_executor import RepairExecutor
+from trial import Trial
+from protocol import replay, require
+from run import ENV, clock
+import run
+
+# Reuse only the frozen payload, fixture, clocks and local asyncio worker.
+# Trial also imports an old standalone queue. Replace it before any admission.
+STAGES = ("kind id source due submit receipt permit dispatch send ack watch headers "
+          "first slot start exit suspend on off cleanup terminal closed done release "
+          "delay_ms events notice_us state clear export ok").split()
+SAMPLES = "us load free driver_kib daemon_kib waiting live completed".split()
+WATCH = {8: 60, 128: 120, 1024: 300}
+
+
+def installed():
+    path = Path(hocket.__file__).resolve().parent
+    dist = metadata.distribution("hocket-sdk")
+    require(sys.prefix != sys.base_prefix and path.is_relative_to(Path(sys.prefix))
+            and path == Path(dist.locate_file("hocket")).resolve(), "install the SDK in a venv")
+    files = {}
+    for src in sorted((ROOT/"sdk/python/src/hocket").glob("*.py")):
+        raw = (path/src.name).read_bytes()
+        require(raw == src.read_bytes(), "wheel and SDK source differ")
+        files[src.name] = hashlib.sha256(raw).hexdigest()
+    packages = ("hocket-sdk", "httpx", "httpx-sse", "httpcore", "anyio", "h11",
+                "certifi", "idna", "typing-extensions")
+    return dict(files=files, versions={name: metadata.version(name) for name in packages})
+
+
+def schedule(n):
+    if n == 8:
+        times = [40000*i for i in range(13)]
+    else:
+        horizon = 34000000 if n == 1024 else 8000000
+        times = [100000*i for i in range(41)]+list(range(4250000, horizon+1, 250000))
+    result = [(t, "git", i) for i, t in enumerate(times)]
+    result += [(t+(20000 if n == 8 else 50000), "digest", i)
+               for i, t in enumerate(times[4::4])]
+    return sorted(result)
+
+
+@contextlib.asynccontextmanager
+async def server(root, binary, path):
+    if path == "A":
+        yield None, None
+        return
+    args = [str(binary), "--addr", "127.0.0.1:0", "--cpu-slots", "2", "--io-slots", "2",
+            "--llm-provider", "mock=16", "--command-timeout-ms", "10000",
+            "--worktrees-root", str(root/"trees"), "--outputs-root", str(root/"logs")]
+    if path == "P":
+        args += ["--worktree-backend", "plain"]
+    process = await asyncio.create_subprocess_exec(*args, cwd=root,
+        env=dict(ENV, HOME=str(root), RUST_LOG="info", TOKIO_WORKER_THREADS="2"),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    output = None
+    try:
+        line = await asyncio.wait_for(process.stdout.readline(), 10)
+        port = int(re.search(rb"127\.0\.0\.1:(\d+)", line)[1])
+        output = asyncio.create_task(process.stdout.read())
+        async with hocket.AsyncHocketClient(f"http://127.0.0.1:{port}") as client:
+            yield process, client
+    finally:
+        if process.returncode is None:
+            process.send_signal(signal.SIGTERM)
+            try:
+                await asyncio.wait_for(process.wait(), 15)
+            except TimeoutError:
+                process.kill()
+                await process.wait()
+                raise
+        if output is not None:
+            await output
+        require(process.returncode == 0, "daemon shutdown")
+
+
+class Cell(Trial):
+    def __init__(self, root, case, payload):
+        path, n, seed, width = case
+        super().__init__(root, "async", "native", n, seed or 81000, payload)
+        self.path, self.seed, self.width = path, seed, width
+        self.arrivals = schedule(n)
+        self.queue = (hocket.BatchQueue if path.isupper() else hocket.CallQueue)(2)
+        self.limit = asyncio.BoundedSemaphore(32)
+        self.posting = False
+        self.issued = self.live = self.peak_live = 0
+        self.executor = self.process = None
+        self.audit = {}
+
+    def receipt(self, kind, i, due, owner):
+        key = kind, i
+        self.rows[key] = dict(kind=kind, id=i, source=owner, due=due, submit=self.us(),
+                              receipt=len(self.rows)+1)
+        self.exits[key] = asyncio.Event()
+        return key
+
+    def owner(self, index):
+        return (index+self.seed) % self.width
+
+    async def inject(self):
+        # Include every bulk item in the clock, even while copying a call.
+        chunk = self.n//self.width
+        for j in range(self.width):
+            owner = self.owner(j)
+            keys = [self.receipt("read", i, 0, owner) for i in range(j*chunk, (j+1)*chunk)]
+            self.queue.put_batch_nowait(owner, keys)
+        for due, kind, i in self.arrivals:
+            if due:
+                await asyncio.sleep(max(0, due-self.us())/1e6)
+            source = self.owner(i)
+            self.queue.put_nowait(source, self.receipt(kind, i, due, source))
+
+    def terminal(self, row):
+        kind, i = row["kind"], row["id"]
+        if kind == "read":
+            replay(self.files, i, self.expected)
+            row["delay_ms"] = self.waits[i]
+        elif kind == "fix":
+            _, _, patch, report = self.expected[i%2]
+            require((self.files/f"{i}.patch").read_text() == patch and
+                    json.loads((self.files/f"{i}.report").read_bytes()) == report, "export")
+            row["export"] = i%2
+        row.update(ok=True, done=self.us())
+        self.live -= 1
+        self.limit.release()
+        if kind == "read":
+            owner = row["source"]
+            key = self.receipt("fix", i, row["done"], owner)
+            self.queue.put_nowait(owner, key, continuation=True)
+        else:
+            self.completed += 1
+            if self.completed == self.n + len(self.arrivals):
+                self.finished.set_result(True)
+
+    async def observe(self, ticket, task_id, row):
+        try:
+            await self.executor.observe(ticket, task_id, row)
+            await self.exits[ticket.item].wait()
+            self.terminal(row)
+        finally:
+            row.setdefault("release", self.us())
+            ticket.release()
+
+    async def worker(self):
+        # Run provides two local workers. Only one serial sender feeds the SDK.
+        if self.executor:
+            if self.posting:
+                return
+            self.posting = True
+        while True:
+            await self.limit.acquire()
+            ticket = await self.queue.get()
+            self.issued += 1
+            self.live += 1
+            self.peak_live = max(self.peak_live, self.live)
+            row = self.rows[ticket.item]
+            row.update(permit=self.issued, dispatch=self.us())
+            if self.executor:
+                kind, i = ticket.item
+                spec = dict(repo=str(self.root/"fixture"), base_ref="HEAD",
+                            commands=[shlex.join(self.command(kind, i))], llm_provider="mock",
+                            llm_wait_ms=self.waits[i] if kind == "read" else 0, keep_worktree=False)
+                try:
+                    task_id = await self.executor.start(ticket, spec, row)
+                except BaseException:
+                    ticket.release()
+                    raise
+                self.spawn(self.observe(ticket, task_id, row))
+            else:
+                row["send"] = row["ack"] = row["dispatch"]
+                try:
+                    async with self.compute:
+                        self.running += 1
+                        await self.stage(ticket.item)
+                        self.running -= 1
+                finally:
+                    row["release"] = self.us()
+                    ticket.release()
+
+    async def sample(self):
+        ids = [os.getpid()] + ([self.process.pid] if self.process else [])
+        high = 0
+        while True:
+            rss = await asyncio.to_thread(subprocess.check_output,
+                ["ps", "-o", "pid=,rss=", "-p", ",".join(map(str, ids))], env=ENV)
+            sizes = dict(tuple(map(int, line.split())) for line in rss.splitlines())
+            load, free = os.getloadavg()[0], shutil.disk_usage(self.root).free
+            high = high+1 if load > 18 else 0
+            self.samples.append([self.us(), load, free, sizes[ids[0]],
+                                 sizes[ids[1]] if self.process else 0, self.queue.qsize(),
+                                 self.live, self.completed])
+            require(high < 30 and free > 8*1024**3 and sum(sizes.values()) < 512*1024,
+                    "host guard")
+            await asyncio.sleep(1)
+
+    async def measure(self, binary, output):
+        run.ARM_TIMEOUT = WATCH[self.n]
+        async with server(self.root, binary, self.path.upper()) as (process, client):
+            self.process = process
+            if client:
+                self.executor = RepairExecutor(client, self.us)
+            await super().run(binary)
+            require(self.live == 0 and self.issued == len(self.rows), "missing commands")
+            self.audit["trees_clear"] = True  # Run.run checked task directories.
+            if client:
+                require(len(set(self.executor.accepted.values())) == len(self.rows), "duplicate task")
+                await self.executor.read_back(("fix", 0))
+                self.audit["read_back"] = True
+            status = subprocess.check_output(["/usr/bin/git", "status", "--porcelain"],
+                                             cwd=self.root/"fixture", env=ENV)
+            require(not status, "fixture modified")
+            self.audit["clean_source"] = True
+            for i in (0, 1):
+                for ext in ("request", "answer", "report", "patch"):
+                    name = f"{i}.{ext}"
+                    material = (self.files/name).read_bytes()
+                    if (output/name).exists():
+                        require(material == (output/name).read_bytes(), "different artifacts")
+                    else:
+                        (output/name).write_bytes(material)
+            self.audit["checked_us"] = self.us()
+        self.audit["shutdown_us"] = self.us()
+
+
+async def child(case, output, binary, payload):
+    with tempfile.TemporaryDirectory(prefix="hocket-sdk-") as tmp:
+        root = Path(tmp).resolve()
+        cell = Cell(root, case, payload)
+        outcome = "complete"
+        try:
+            await cell.measure(binary, output)
+        except Exception as error:
+            # Exception text, paths, daemon IDs and log contents are not published.
+            outcome = "host-stop" if str(error) == "host guard" else type(error).__name__
+        result = dict(case=case, commit=cell.commit, outcome=outcome, keys=STAGES,
+                      rows=[[r.get(k) for k in STAGES] for r in cell.rows.values()],
+                      samples=cell.samples, sample_keys=SAMPLES, peak_live=cell.peak_live,
+                      audit=cell.audit, installed=installed())
+    result["removed"] = not root.exists()
+    if hasattr(cell, "origin"):
+        result["removed_us"] = cell.us()
+    return result
+
+
+if __name__ == "__main__":
+    case = json.loads(sys.argv[1])
+    print(json.dumps(asyncio.run(child(case, Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])),
+                     separators=(",", ":")))
