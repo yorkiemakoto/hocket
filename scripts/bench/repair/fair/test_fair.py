@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from verify import (HERE, partial, passed, validate_fair, verify_sources)
+from verify import (HERE, partial, passed, series, validate_fair, verify_sources)
 from trial import Permits
 
 
@@ -87,6 +87,36 @@ class Audit(unittest.TestCase):
             self.assertIn("1/3 under 1 s, p95=inf", result)
             self.assertIn("1 unsent, 1 unsuccessful or pending", result)
             self.assertIn("10/10 repairs incomplete", result)
+
+    def test_legacy_anchor_partial_preserves_coverage(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "incomplete.json"
+            data = dict(arm="async", seed=2, samples=[], rows=[
+                dict(kind="git", id=0, done=500, ok=True),
+                dict(kind="git", id=1, ok=False),
+                dict(kind="git", id=2, done=None),
+                dict(kind="fix", id=4, done=1234, ok=True),
+            ])
+            raw = json.dumps(data)
+            path.write_text(raw)
+            result = partial(path)
+            self.assertIn("v1 FIFO async anchor 2", result)
+            self.assertIn("original error unrecorded", result)
+            self.assertIn("1/161 under 1 s, p95=inf", result)
+            self.assertIn("158 unsent, 2 unsuccessful or pending", result)
+            self.assertIn("1023/1024 repairs incomplete", result)
+            self.assertEqual(path.read_text(), raw)
+            with self.assertRaisesRegex(ValueError, "partial evidence"):
+                series(path.parent)
+            path.write_text(json.dumps(dict(data, seed=7)))
+            self.assertIn("unavailable", partial(path))
+
+    def test_complete_v2_and_legacy_anchors(self):
+        meta, _, _, anchors, runs = series(HERE.parents[3] / "docs/repair-fair")
+        self.assertEqual(len(meta["order"]), 28)
+        self.assertEqual([len(a["timed"]) for a in anchors.values()], [160]*3)
+        self.assertEqual(len(runs), 12)
+        self.assertTrue(all(passed(r) for r in runs.values()))
 
 
 if __name__ == "__main__":

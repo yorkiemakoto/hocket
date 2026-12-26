@@ -29,6 +29,15 @@ leases or working trees.
 
 ![Pooled Git p95 before and after shared admission](repair-fair/busy.svg)
 
+*Two simulated producers shared one client. One submitted all repairs
+and the other all checks. The 1,025th submission received the second
+permit in all nine runs. In 1,440 timed waits from receipt to dispatch,
+no new read or separately dispatched fix took a permit ahead of a
+waiting check. Already running tasks could continue. All 60 timed
+checks in the 48-repair merged-source control took over a second.
+The 94.688 ms result is specific to this driver and source split.
+It does not describe the SDK example or the daemon's default behavior.*
+
 ## How close were the releasing paths?
 
 The [warm trials](repair-fair/rounds.md#asyncio-selection-at-48-repairs)
@@ -57,6 +66,9 @@ rounds. These data do not establish a general winner.
   preserved the second dispatch. Combining the two sources put Git 0
   behind all 48 reads again. Git and digest p95s then both exceeded 1 s
   on all three paths. The keys describe two producers, never task types.
+  Source and task type coincided in the main runs. At N=48, 46 of 48
+  requested waits differed between seeds 104 and 105. Those controls
+  did not isolate source assignment alone.
 - **Queue versus execution.** Pooled busy outer-wait p95 was 395.077 ms
   on fixed, 34.838 ms on asyncio and 34.004 ms on Hocket. From first
   observed slot to command entry the p95s were 23.273, 27.014 and
@@ -217,7 +229,9 @@ load averages and order. Payloads all ran under Python 3.9.6.
   disk about every second. Sampled peaks may miss brief spikes. No retries.
   Keep any `incomplete.json` separately. The verifier reports all scheduled
   checks including unsent ones as the denominator on partial evidence and
-  rejects the series.
+  rejects the series. For a legacy FIFO interruption, the verifier
+  reconstructs 1,024 repairs and 161 Git checks from the frozen round 2
+  anchor plan. The original exception type was not saved.
 
 ### Read the archive
 

@@ -204,15 +204,35 @@ def series(folder):
 
 def partial(path):
     data = json.loads(path.read_bytes())
-    planned = data["planned"]
-    probes = {r["id"]: r for r in data["rows"] if r["kind"] in ("git", "digest")}
-    ok = {i: r for i, r in probes.items() if r.get("ok") and "done" in r}
+    if set(data) == {"arm", "seed", "rows", "samples"}:
+        # Only full round 2 uses v1's four-field failure format in this series.
+        if data["seed"] != 2 or data["arm"] not in ARMS:
+            return "Rejected unknown FIFO partial record. Scheduled counts unavailable."
+        n = 1024
+        planned = [100000*i for i in range(41)] + list(range(4250000, 34000001, 250000))
+        error = f"v1 FIFO {data['arm']} anchor 2 (plan inferred, original error unrecorded)"
+    elif all(k in data for k in ("planned", "n", "rows", "error")):
+        planned, n, error = data["planned"], int(data["n"]), data["error"]
+    else:
+        return "Rejected unrecognized partial record. Scheduled counts unavailable."
+    probes, repairs = {}, set()
+    for row in data["rows"]:
+        kind, i = row["kind"], row["id"]
+        if kind in ("git", "digest"):
+            if type(i) is not int or not 0 <= i < len(planned) or i in probes:
+                return "Rejected inconsistent probe IDs in partial record."
+            probes[i] = row
+        elif kind == "fix" and row.get("ok") is True and type(row.get("done")) is int:
+            if i in repairs or not 0 <= i < n:
+                return "Rejected inconsistent repair IDs in partial record."
+            repairs.add(i)
+    ok = {i: r for i, r in probes.items() if r.get("ok") is True and
+          type(r.get("done")) is int and r["done"] >= planned[i]}
     times = [ok[i]["done"] - due if i in ok else math.inf for i, due in enumerate(planned)]
-    n = int(data["n"])
-    repairs = sum(r["kind"] == "fix" and r.get("ok") is True for r in data["rows"])
-    return (f"Rejected {data['error']}, including N+1: {sum(t < 1e6 for t in times)}/{len(times)} "
+    return (f"Rejected {error}, including N+1: {sum(t < 1e6 for t in times)}/{len(times)} "
             f"under 1 s, p95={percentile(times,95)} us, {len(planned)-len(probes)} unsent, "
-            f"{len(probes)-len(ok)} unsuccessful or pending, {n-repairs}/{n} repairs incomplete")
+            f"{len(probes)-len(ok)} unsuccessful or pending, {n-len(repairs)}/{n} repairs incomplete, "
+            f"{len(ok)} checks and {len(repairs)} repairs recorded successful")
 
 
 def passed(r):
