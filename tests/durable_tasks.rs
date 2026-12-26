@@ -24,8 +24,12 @@ struct Daemon {
     client: Client,
 }
 
-fn spawn(root: &Path) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_hocketd"))
+fn spawn(root: &Path, task_timeout_ms: Option<u64>) -> Child {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hocketd"));
+    if let Some(ms) = task_timeout_ms {
+        command.arg("--task-timeout-ms").arg(ms.to_string());
+    }
+    command
         .args([
             "--addr",
             "127.0.0.1:0",
@@ -52,7 +56,11 @@ fn spawn(root: &Path) -> Child {
 
 impl Daemon {
     async fn start(root: &Path) -> Self {
-        let mut child = spawn(root);
+        Self::with_timeout(root, None).await
+    }
+
+    async fn with_timeout(root: &Path, task_timeout_ms: Option<u64>) -> Self {
+        let mut child = spawn(root, task_timeout_ms);
         let mut lines = BufReader::new(child.stdout.as_mut().unwrap()).lines();
         let line = timeout(WAIT, lines.next_line())
             .await
@@ -180,7 +188,7 @@ async fn exclusive_owner_shared_mcp_domain_and_clean_shutdown() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let d = Daemon::start(root).await;
-    assert_failed(spawn(root), "database is locked").await;
+    assert_failed(spawn(root, None), "database is locked").await;
     let body = spec(&[], 60_000);
     let task = d.mcp(body.clone(), "shared").await;
     let id = task["id"].as_str().unwrap();
@@ -371,6 +379,116 @@ async fn crash_recovers_only_unstarted_work_and_preserves_uncertainty() {
         d.crash().await;
     }
     assert_eq!(fs::read_to_string(effects).unwrap(), "running\nqueued\n");
+}
+
+// Commands signal readiness and hold the only CPU slot until released.
+// The bounded wait lets an orphan exit even if the test fails mid-restart.
+#[cfg(not(feature = "cgroup"))]
+async fn mixed_deadlines(old_timeout: Option<u64>) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let gate = |name: &str| {
+        spec(
+            &[&format!(
+                r#"
+            touch ../../../{name}.ready
+            i=0
+            while [ -d ../../../.hocket ] && [ ! -f ../../../{name}.release ] && [ $i -lt 750 ]; do
+                sleep 0.02
+                i=$((i+1))
+            done
+            echo {name} >> ../../../order
+            touch ../../../{name}.done
+        "#
+            )],
+            0,
+        )
+    };
+    let marker = async |name: &str| {
+        timeout(WAIT, async {
+            while !root.join(name).exists() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    let d = Daemon::with_timeout(root, old_timeout).await;
+    let blocker = d.submit(&gate("blocker"), "blocker").await;
+    marker("blocker.ready").await;
+    let first = gate("first");
+    let second = spec(&["echo second >> ../../../order"], 0);
+    let third = spec(&["echo third >> ../../../order"], 0);
+    let mut survivors = Vec::new();
+    for (key, body) in [("first", first), ("second", second), ("third", third)] {
+        let id = d.submit(&body, key).await;
+        d.wait(&id, "admitted").await;
+        survivors.push((key, body, id));
+    }
+    d.crash().await;
+    fs::write(root.join("blocker.release"), "").unwrap();
+    marker("blocker.done").await;
+
+    let d = Daemon::with_timeout(root, Some(120)).await;
+    marker("first.ready").await;
+    interrupted(&d, &blocker, "running").await;
+    let forbidden = spec(&["echo forbidden >> ../../../order"], 0);
+    let short = [
+        ("short-a", d.submit(&forbidden, "short-a").await),
+        ("short-b", d.submit(&forbidden, "short-b").await),
+    ];
+    // The short tasks must expire without any capacity notification.
+    timeout(Duration::from_secs(3), async {
+        for (_, id) in &short {
+            let task = d.wait(id, "cancelled").await;
+            assert_eq!(task["status"]["error"], "task deadline exceeded");
+            assert_eq!(
+                task["status"]["leases"],
+                json!({"cpu":false,"io":false,"llm_streams":[]})
+            );
+            assert!(!root.join(".hocket/outputs").join(id).exists());
+        }
+    })
+    .await
+    .expect("later deadlines at the FIFO head blocked expiry");
+    d.wait(&survivors[0].2, "running").await;
+    for (_, _, id) in &survivors[1..] {
+        d.wait(id, "admitted").await;
+    }
+    fs::write(root.join("first.release"), "").unwrap();
+    for (_, _, id) in &survivors {
+        d.wait(id, "completed").await;
+    }
+    d.stop().await;
+
+    let d = Daemon::start(root).await;
+    for (key, body, id) in survivors {
+        d.wait(&id, "completed").await;
+        assert_eq!(d.submit(&body, key).await, id);
+    }
+    for (key, id) in short {
+        let task = d.wait(&id, "cancelled").await;
+        assert_eq!(task["status"]["error"], "task deadline exceeded");
+        assert_eq!(d.submit(&forbidden, key).await, id);
+        assert_eq!(d.post(&spec(&[], 0), key, "local").await.0, 409);
+    }
+    d.stop().await;
+    assert_eq!(
+        fs::read_to_string(root.join("order")).unwrap(),
+        "blocker\nfirst\nsecond\nthird\n"
+    );
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn short_deadlines_behind_recovered_long_deadlines() {
+    mixed_deadlines(Some(30_000)).await;
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn short_deadlines_behind_recovered_unlimited_tasks() {
+    mixed_deadlines(None).await;
 }
 
 fn sql(root: &Path, script: &str) {

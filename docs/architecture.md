@@ -123,7 +123,11 @@ already in progress, even if the caller disconnects. Compute leases held
 during teardown are released before the terminal event.
 
 The optional `SchedulerConfig::task_timeout` starts at submission and includes
-queueing. Expiry follows the same cancellation path and sets `status.error`
+queueing. After a restart, recovered tasks keep their original deadlines,
+including no deadline. A new timeout applies only to new submissions. While
+waiting for slots, the scheduler wakes at the earliest pending deadline and
+rechecks it on each admission. It cancels expired tasks anywhere in the queue
+and dispatches the remaining tasks in FIFO order. Expiry sets `status.error`
 to `task deadline exceeded`. Cleanup can extend past the deadline.
 
 On Ctrl-C or SIGTERM the daemon closes admission, cancels queued tasks and

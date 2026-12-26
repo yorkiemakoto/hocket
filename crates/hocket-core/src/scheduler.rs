@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -102,23 +102,74 @@ struct Lifecycle {
     started: bool,
     closed: bool,
     committing: bool,
-    pending: VecDeque<QueuedTask>,
+    pending: PendingTasks,
+    cancelling: VecDeque<(TaskId, watch::Receiver<bool>)>,
     running: HashMap<TaskId, watch::Sender<bool>>,
+}
+
+// A recovered FIFO can contain tasks from several different timeout policies.
+// Index finite deadlines separately, breaking ties by admission order. All
+// removals go through take() so no timer or FIFO tombstones accumulate.
+#[derive(Default)]
+struct PendingTasks {
+    next: u64,
+    fifo: BTreeMap<u64, QueuedTask>,
+    positions: HashMap<TaskId, u64>,
+    deadlines: BTreeSet<(Instant, u64)>,
+}
+
+impl PendingTasks {
+    fn is_empty(&self) -> bool {
+        self.fifo.is_empty()
+    }
+
+    fn push_back(&mut self, task: QueuedTask) {
+        let sequence = self.next;
+        self.next += 1;
+        self.positions.insert(task.id.clone(), sequence);
+        if let Some(at) = task.deadline {
+            self.deadlines.insert((at, sequence));
+        }
+        self.fifo.insert(sequence, task);
+    }
+
+    fn take(&mut self, sequence: u64) -> QueuedTask {
+        let task = self.fifo.remove(&sequence).expect("indexed pending task");
+        self.positions.remove(&task.id);
+        if let Some(at) = task.deadline {
+            self.deadlines.remove(&(at, sequence));
+        }
+        task
+    }
+
+    fn remove(&mut self, id: &str) -> Option<QueuedTask> {
+        let sequence = *self.positions.get(id)?;
+        Some(self.take(sequence))
+    }
+
+    fn pop_front(&mut self) -> Option<QueuedTask> {
+        let (&sequence, _) = self.fifo.first_key_value()?;
+        Some(self.take(sequence))
+    }
+
+    fn pop_expired(&mut self, now: Instant) -> Option<QueuedTask> {
+        let &(at, sequence) = self.deadlines.first()?;
+        (at <= now).then(|| self.take(sequence))
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.deadlines.first().map(|&(at, _)| at)
+    }
 }
 
 struct QueuedTask {
     id: TaskId,
     deadline: Option<Instant>,
-    cancellation: Option<watch::Receiver<bool>>,
 }
 
 impl QueuedTask {
     fn new(id: TaskId, deadline: Option<Instant>) -> Self {
-        Self {
-            id,
-            deadline,
-            cancellation: None,
-        }
+        Self { id, deadline }
     }
 
     fn expired(&self) -> bool {
@@ -474,23 +525,20 @@ impl TaskScheduler {
                 let task = self
                     .task(id)
                     .ok_or_else(|| HocketError::UnknownTask(id.to_string()))?;
-                let Some(index) = lifecycle.pending.iter().position(|queued| queued.id == id)
-                else {
+                let Some(queued) = lifecycle.pending.remove(id) else {
                     // The worker has already chosen its terminal state.
                     return Err(HocketError::NotCancellable {
                         task: id.to_owned(),
                         state: task.state,
                     });
                 };
-                let mut queued = lifecycle.pending.remove(index).expect("pending task");
                 if !lifecycle.started {
                     return self.cancel_unstarted(task);
                 }
                 // The loop owns the write even if this caller disconnects.
                 let (cancel, rx) = watch::channel(true);
-                queued.cancellation = Some(rx);
                 lifecycle.running.insert(id.to_string(), cancel.clone());
-                lifecycle.pending.push_front(queued);
+                lifecycle.cancelling.push_back((queued.id, rx));
                 self.inner.wake_admission.notify_one();
                 cancel
             }
@@ -533,7 +581,7 @@ impl TaskScheduler {
         if lifecycle.started {
             self.inner.wake_admission.notify_one();
         } else {
-            for queued in lifecycle.pending.drain(..) {
+            while let Some(queued) = lifecycle.pending.pop_front() {
                 let _ = self.cancel_unstarted(self.task(&queued.id).expect("pending task"));
             }
             self.inner.stopped.send_replace(true);
@@ -554,23 +602,35 @@ impl TaskScheduler {
             let mut cancellation = None;
             let (waiting, deadline) = {
                 let mut lifecycle = lock(&self.inner.lifecycle);
-                if let Some(front) = lifecycle.pending.front() {
-                    if lifecycle.closed || front.cancellation.is_some() || front.expired() {
-                        let expired = !lifecycle.closed && front.cancellation.is_none();
-                        let queued = lifecycle.pending.pop_front().expect("queue has a front");
-                        cancellation = Some((queued, expired));
-                        (false, None)
-                    } else if let Some((cpu, io)) = self.inner.ledger.try_acquire_compute() {
+                // Drain due work before dispatch or waiting for capacity. The
+                // enqueue notification also interrupts a later (or absent) timer.
+                let due = if lifecycle.closed {
+                    None
+                } else {
+                    lifecycle.pending.pop_expired(Instant::now())
+                };
+                if let Some(queued) = due {
+                    cancellation = Some((queued.id, true, None));
+                    (false, None)
+                } else if let Some((id, receiver)) = lifecycle.cancelling.pop_front() {
+                    cancellation = Some((id, false, Some(receiver)));
+                    (false, None)
+                } else if lifecycle.closed {
+                    if let Some(queued) = lifecycle.pending.pop_front() {
+                        cancellation = Some((queued.id, false, None));
+                    } else if !lifecycle.committing {
+                        break;
+                    }
+                    (false, None)
+                } else if !lifecycle.pending.is_empty() {
+                    if let Some((cpu, io)) = self.inner.ledger.try_acquire_compute() {
                         let queued = lifecycle.pending.pop_front().expect("queue has a front");
                         let (cancel, rx) = watch::channel(false);
                         lifecycle.running.insert(queued.id.clone(), cancel);
                         workers.spawn(self.clone().run_task(queued, cpu, io, rx));
                         continue;
-                    } else {
-                        (true, front.deadline)
                     }
-                } else if lifecycle.closed && !lifecycle.committing {
-                    break;
+                    (true, lifecycle.pending.next_deadline())
                 } else {
                     (false, None)
                 }
@@ -578,9 +638,11 @@ impl TaskScheduler {
 
             // Drain in place. A mass shutdown must not spawn a blocking
             // writer per pending task, all competing for one connection.
-            if let Some((queued, expired)) = cancellation {
-                self.cancel_task(&queued.id, expired).await;
-                lock(&self.inner.lifecycle).running.remove(&queued.id);
+            if let Some((id, expired, receiver)) = cancellation {
+                self.cancel_task(&id, expired).await;
+                lock(&self.inner.lifecycle).running.remove(&id);
+                // Only acknowledge a caller's cancellation after publication.
+                drop(receiver);
                 continue;
             }
 
@@ -1032,6 +1094,35 @@ mod tests {
             llm_wait_ms,
             keep_worktree: false,
         }
+    }
+
+    #[test]
+    fn deadlines_are_independent_of_fifo_and_removed_with_the_task() {
+        let mut pending = PendingTasks::default();
+        let now = Instant::now();
+        let later = now + Duration::from_secs(5);
+        for (id, at) in [
+            ("first", Some(later)),
+            ("unlimited", None),
+            ("a", Some(now)),
+            ("cancel", Some(now)),
+            ("b", Some(now)),
+            ("last", Some(later)),
+        ] {
+            pending.push_back(QueuedTask::new(id.into(), at));
+        }
+        assert_eq!(pending.next_deadline(), Some(now));
+        assert_eq!(pending.remove("cancel").unwrap().id, "cancel");
+        assert_eq!(pending.pop_expired(now).unwrap().id, "a");
+        assert_eq!(pending.pop_expired(now).unwrap().id, "b");
+        assert!(pending.pop_expired(now).is_none());
+        assert_eq!(pending.next_deadline(), Some(later));
+        assert_eq!(pending.pop_front().unwrap().id, "first");
+        assert_eq!(pending.pop_expired(later).unwrap().id, "last");
+        assert_eq!(pending.next_deadline(), None);
+        assert_eq!(pending.pop_front().unwrap().id, "unlimited");
+        assert!(pending.is_empty());
+        assert!(pending.positions.is_empty());
     }
 
     #[test]
