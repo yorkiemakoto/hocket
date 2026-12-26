@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="684" viewBox="0 0 640 684"
+     role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, sans-serif"
+     font-size="26" fill="#172f48">
+  <title id="title">Setup and one command by runtime</title>
+  <desc id="desc">Measured p50 in milliseconds, grouped by setup. Host processes run without a sandbox.
+    Hocket gix 7.1, Hocket plain 3.1, python3 10.0. OSS Monty with an open pool 0.12,
+    idle for one second 0.47, new pool 1.7. New Podman container 116, new Node process
+    running Pyodide 1379, precompiled WASI instance 26.9.</desc>
+  <rect x="1" y="1" width="638" height="682" rx="20" fill="#f5f8fc" stroke="#c2cfdd" stroke-width="2"/>
+  <text x="24" y="43" font-size="28" font-weight="bold">Setup + one command</text>
+  <text x="616" y="42" text-anchor="end" fill="#395570">p50 · log scale</text>
+  <path d="M24 62H616" stroke="#c2cfdd" stroke-width="2"/>
+
+  <!-- Run 51965956543, report.md section 7, new workspace. Dot x = 276 + 60 × log10(ms / 0.1). -->
+  <g id="scale" fill="#395570" font-size="25">
+    <text x="24" y="95">Setup</text>
+    <text x="276" y="95" text-anchor="middle">0.1</text>
+    <text x="336" y="95" text-anchor="middle">1</text>
+    <text x="396" y="95" text-anchor="middle">10</text>
+    <text x="456" y="95" text-anchor="middle">100</text>
+    <text x="516" y="95" text-anchor="middle">1000</text>
+    <text x="616" y="95" text-anchor="end" font-weight="bold">ms</text>
+  </g>
+
+  <g>
+    <rect x="12" y="110" width="616" height="44" rx="8" fill="#e2eaf3"/>
+    <text x="24" y="141" font-weight="bold">Host processes · no sandbox</text>
+    <path d="M276 176H535 M276 220H535 M276 264H535" stroke="#d3dfeb" stroke-width="2"/>
+    <path d="M276 160V280 M336 160V280 M396 160V280 M456 160V280 M516 160V280" stroke="#abbfd1" stroke-width="1.5"/>
+    <g fill="#006e61">
+      <text x="24" y="185">Hocket · gix</text>
+      <circle cx="387.08" cy="176" r="8" stroke="#f5f8fc" stroke-width="2"/>
+      <text x="616" y="185" text-anchor="end" font-weight="bold">7.1</text>
+    </g>
+    <g fill="#006e61">
+      <text x="24" y="229">Hocket · plain</text>
+      <circle cx="365.48" cy="220" r="8" stroke="#f5f8fc" stroke-width="2"/>
+      <text x="616" y="229" text-anchor="end" font-weight="bold">3.1</text>
+    </g>
+    <g fill="#395570">
+      <text x="24" y="273">python3 · process</text>
+      <circle cx="396.00" cy="264" r="8" stroke="#f5f8fc" stroke-width="2"/>
+      <text x="616" y="273" text-anchor="end" font-weight="bold">10.0</text>
+    </g>
+  </g>
+
+  <g>
+    <rect x="12" y="298" width="616" height="44" rx="8" fill="#e2eaf3"/>
+    <text x="24" y="329" font-weight="bold">OSS Monty · session checkout</text>
+    <path d="M276 364H535 M276 408H535 M276 452H535" stroke="#d3dfeb" stroke-width="2"/>
+    <path d="M276 348V468 M336 348V468 M396 348V468 M456 348V468 M516 348V468" stroke="#abbfd1" stroke-width="1.5"/>
+    <g fill="#395570">
+      <text x="24" y="373">Open pool</text>
+      <circle cx="280.75" cy="364" r="8" stroke="#f5f8fc" stroke-width="2"/>
+      <text x="616" y="373" text-anchor="end" font-weight="bold">0.12</text>
+    </g>
+    <g fill="#395570">
+      <text x="24" y="417">Pool idle 1 s</text>
+      <circle cx="316.33" cy="408" r="8" stroke="#f5f8fc" stroke-width="2"/>
+      <text x="616" y="417" text-anchor="end" font-weight="bold">0.47</text>
+    </g>
+    <g fill="#395570">
+      <text x="24" y="461">New pool</text>
+      <circle cx="349.83" cy="452" r="8" stroke="#f5f8fc" stroke-width="2"/>
+      <text x="616" y="461" text-anchor="end" font-weight="bold">1.7</text>
+    </g>
+  </g>
+
+  <g>
+    <rect x="12" y="486" width="616" height="44" rx="8" fill="#e2eaf3"/>
+    <text x="24" y="517" font-weight="bold">Fresh runtime for each sample</text>
+    <path d="M276 552H535 M276 596H535 M276 640H535" stroke="#d3dfeb" stroke-width="2"/>
+    <path d="M276 536V656 M336 536V656 M396 536V656 M456 536V656 M516 536V656" stroke="#abbfd1" stroke-width="1.5"/>
+    <g fill="#395570">
+      <text x="24" y="561">Podman · container</text>
+      <circle cx="459.87" cy="552" r="8" stroke="#f5f8fc" stroke-width="2"/>
+      <text x="616" y="561" text-anchor="end" font-weight="bold">116</text>
+    </g>
+    <g fill="#395570">
+      <text x="24" y="605">Pyodide · Node</text>
+      <circle cx="524.37" cy="596" r="8" stroke="#f5f8fc" stroke-width="2"/>
+      <text x="616" y="605" text-anchor="end" font-weight="bold">1379</text>
+    </g>
+    <g fill="#395570">
+      <text x="24" y="649">WASI · precompiled</text>
+      <circle cx="421.79" cy="640" r="8" stroke="#f5f8fc" stroke-width="2"/>
+      <text x="616" y="649" text-anchor="end" font-weight="bold">26.9</text>
+    </g>
+  </g>
+</svg>

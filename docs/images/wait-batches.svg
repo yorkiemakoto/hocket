@@ -14,7 +14,7 @@
   <!-- report.md section 3, run 51965956543. Common zero, 0.12 px per ms. -->
   <g id="scale" fill="#395570" text-anchor="middle">
     <path d="M156 106V318" stroke="#8196ad" stroke-width="2"/>
-    <path d="M276 106V318 M396 106V318 M516 106V318" stroke="#c2cfdd" stroke-width="1.5"/>
+    <path d="M276 106V156 M276 191V318 M396 106V318 M516 106V318" stroke="#c2cfdd" stroke-width="1.5"/>
     <text x="156" y="95">0</text>
     <text x="276" y="95">1000</text>
     <text x="396" y="95">2000</text>

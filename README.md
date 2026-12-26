@@ -4,24 +4,23 @@
 checks in separate Git worktrees, follow each task and read its logs after
 the checkout is gone.
 
-[Quickstart](#quickstart) · [HTTP API](docs/reference.md#http-api) · [CLI](docs/reference.md#cli) · [Web SDK](sdk/web/README.md) · [Python SDK](sdk/python/README.md) · [Benchmarks](docs/benchmarks.md)
+[Quickstart](#quickstart) · [HTTP API](docs/reference.md#http-api) · [CLI](docs/reference.md#cli) · [Web SDK](sdk/web/README.md) · [Python SDK](sdk/python/README.md) · [Benchmarks](docs/benchmarks.md) · [Compare runtimes](#one-command-across-runtimes)
 
-Each running task takes one CPU slot and one I/O slot. When its commands
-finish, the optional model step uses a separate stream quota per provider.
-The task keeps its worktree and releases both slots so another task can
-start while it waits for a reply.
+Commands hold one CPU slot and one I/O slot, even when they call a model.
+After the commands finish, Hocket can simulate a model wait. During this
+step the task keeps its worktree, releases both slots and uses a separate
+stream quota per provider.
 
 ![Illustration of one CPU and I/O pair passing from A to B during A’s mock model wait, then back to A for cleanup.](docs/images/slot-reuse.svg)
 
 *One CPU slot and one I/O slot. Task B can finish while A waits for the
 mock model.*
 
-> **Use one trust domain.** Keep `hocketd` on loopback. Anyone with access
-> can run commands as the daemon user. There is no authentication, sandbox
-> or enforced CPU or memory limit. The daemon simulates model calls with a
-> mock client. See [operating limits](docs/limitations.md).
-
 ## Quickstart
+
+> **Keep `hocketd` on loopback in one trust domain.** Anyone with access
+> can run commands as the daemon user. There is no authentication, sandbox
+> or enforced CPU or memory limit. See [operating limits](docs/limitations.md).
 
 To try the example above on Linux or macOS, you need stable Rust with
 Cargo, a C compiler for bundled SQLite, Git, curl and jq. No model
@@ -49,16 +48,17 @@ id=$(./target/debug/hocket submit --repo . --command 'echo hello from A' \
 curl -fsS "$base/v1/tasks/$id/logs/stdout"
 ```
 
-B should print `"state": "completed"` while A still shows `suspended_llm`,
-`cpu: false`, `io: false` and one `mock` stream. The log ends with
-`hello from A`. If both finished, increase the wait and try again.
+B skips the mock step by default (`--llm-wait-ms 0`). It should print
+`"state": "completed"` while A still shows `suspended_llm`, `cpu: false`,
+`io: false` and one `mock` stream. A's log ends with `hello from A`.
+If both finished, increase the wait and try again.
 
 After five seconds, run `./target/debug/hocket status "$id"` again to see
 A complete. Stop the daemon with Ctrl-C.
 
 ## How it works
 
-![CLI and SDKs submit tasks to hocketd. Its scheduler records task state, runs commands in a Git worktree and optionally waits on a provider stream. Logs and replies go to a separate output directory.](docs/images/architecture.svg)
+![The CLI and SDKs submit tasks and check status. Hocket runs commands in a Git worktree and optionally waits on a mock stream. Fetch logs over HTTP or through either SDK.](docs/images/architecture.svg)
 
 *One daemon owns the scheduler. [Follow a task](docs/architecture.md)
 from admission to cleanup.*
@@ -66,14 +66,14 @@ from admission to cleanup.*
 - **Commands** start with a [minimal environment](docs/reference.md#command-environment)
   and a task-local `HOME`. Keep [worktrees and outputs](docs/reference.md#task-files)
   in separate directories.
-- **Model waits** occur after all commands. `--llm-wait-ms 0` skips the step.
-  A command that sleeps or calls a model itself still holds both slots.
 - **Restarts** discard in-memory history and retry keys by default.
   [`--database`](docs/reference.md#durable-tasks) retains them in SQLite.
   After a crash, Hocket requeues only unstarted tasks whose deadlines have
   not passed. Check interrupted work for external effects before retrying.
 
 ## How it compares
+
+### Waiting for a model
 
 In one synthetic batch of 32 tasks, releasing slots let all 32 waits
 overlap. The batch finished in **207 ms**. Holding slots took **3274 ms**.
@@ -85,15 +85,27 @@ with two CPU and two I/O slots, a 200 ms wait per task and enough streams
 for every task. Release uses the mock model. Hold runs `sleep` and includes
 process overhead. Timings apply to this workload only.*
 
-[Measurements and reproduction](docs/benchmarks.md) ·
-[Comparing runtimes and isolation boundaries](docs/comparison.md)
+[Measurements and reproduction](docs/benchmarks.md)
+
+### One command across runtimes
+
+On the same runner, a Hocket task took **7.1 ms** at p50 with a gix
+worktree and **3.1 ms** without Git. Both include setup, running `true`,
+capturing output and cleanup.
+
+![Setup plus one command, p50 in milliseconds. Hocket gix 7.1, plain 3.1, python3 10.0. OSS Monty open pool 0.12, idle 0.47, new 1.7. Podman 116, Pyodide 1379, WASI 26.9.](docs/images/runtime-start.svg)
+
+*OSS Monty took 0.12 ms with an open pool and 1.7 ms with a new one.
+The other timers include starting a Python process, a Podman container,
+a Node process for Pyodide or a precompiled WASI instance. Isolation
+differs. [See timing boundaries and ten-command results](docs/comparison.md#measured-on-this-host).*
 
 ## Documentation
 
 | I want to… | Start here |
 | --- | --- |
 | Watch or cancel a task in the browser | [Web example](sdk/web/README.md#run-the-browser-example) |
-| Check a commit from an async script | [Python example](sdk/python/README.md#run-an-agent-script) |
+| Check a commit from an async script | [Install and run the Python example](sdk/python/README.md) |
 | Submit over HTTP or integrate a tool | [curl walkthrough](docs/reference.md#submit-and-follow-a-task) · [OpenAPI](openapi.json) · [MCP](docs/reference.md#mcp) |
 | Operate a local daemon | [Flags](docs/reference.md#daemon-flags) · [Metrics](docs/reference.md#metrics) · [Recovery](docs/reference.md#durable-tasks) · [Limitations](docs/limitations.md) |
 | Work on Hocket | [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md) |

@@ -10,11 +10,29 @@ access files and the network as that user.
 ## Measured on this host
 
 Section 7 of [Benchmark 51965956543](https://github.com/yorkiemakoto/hocket/actions/runs/51965956543)
-ran the following tools on the [same Ubuntu runner](benchmarks.md) at
+ran the following tools on the [same Ubuntu runner](benchmarks.md#reproduce) at
 [`50f42da`](https://github.com/yorkiemakoto/hocket/blob/50f42da93dfe88230637317a42fd439bd118e1c0/crates/hocket-bench/src/main.rs#L1484-L1634).
-The timed operations differ by row. In particular, the Hocket ten-command
-test includes provisioning and cleanup. Monty and Pyodide reuse an
-interpreter, and Podman uses a running container.
+Both charts show p50 times in milliseconds. Each tick to the right
+represents ten times as long. The groups show what each timer includes.
+These timings cannot tell you how strongly a runtime isolates code.
+
+### Setup and one command
+
+![Setup plus one command, p50 in milliseconds. Hocket gix 7.1, plain 3.1, python3 10.0. OSS Monty open pool 0.12, idle 0.47, new 1.7. Podman 116, Pyodide 1379, WASI 26.9.](images/runtime-start.svg)
+
+*The report calls this “new workspace”. Hocket creates and removes a
+workspace. Monty can reuse a pool. Podman uses a local image, Pyodide
+loads into a new Node process and WASI starts from precompiled code.*
+
+### Ten commands
+
+![Ten-command p50 in milliseconds. Hocket gix 31 and plain 27 include a new task. Monty 0.67, Podman 1122 and Pyodide 7.8 reuse a session or container. WASI took 257 with ten instances. The python3 estimate is unplotted.](images/runtime-commands.svg)
+
+*Each dot summarizes three rounds. Hocket provisions a workspace once
+per round. Monty and Pyodide use an existing interpreter. Podman uses an
+already running container. WASI starts a fresh instance for each command.*
+
+### Reported values
 
 | option | new workspace | ten commands | suspend + resume | per waiting worker |
 | --- | --- | --- | --- | --- |
@@ -36,23 +54,32 @@ skipped result as unknown.
 
 ### What the timers include
 
-The full suite runs three rounds of each measured ten-command case.
-The sample counts below are for new workspaces.
+The suite sorts each set of samples and takes the value at zero-based
+index [`round((n - 1) × 0.5)`](https://github.com/yorkiemakoto/hocket/blob/50f42da93dfe88230637317a42fd439bd118e1c0/crates/hocket-bench/src/main.rs#L1208-L1219)
+for p50. The counts below are for new workspaces.
 
 - **Hocket** runs `true` once per task, 16 times per backend. The ten-command
   case runs `true` ten times in one task. Both use one CPU and one I/O slot.
+  The clock runs from just before submission through observed completion,
+  including setup, output capture and cleanup. The harness requests a
+  0.2 ms sleep between completion checks.
   These are fresh measurements, separate from the 24-sample
   [worktree scenario](benchmarks.md#worktree-latency).
-- **[Monty](../scripts/bench/monty_latency.py)** checks out a session and
-  evaluates `1 + 1`. It counts 16 back-to-back checkouts, three after
-  one second idle and five new pools. The ten commands share a session.
+- **[Monty](../scripts/bench/monty_latency.py)** checks out a session,
+  evaluates `1 + 1` and returns the session. It times 16 back-to-back
+  checkouts after a warmup, three after one second idle and five new
+  pools. The idle second falls outside the timer. The new-pool timer
+  includes construction and ends before pool teardown. The ten commands
+  share a session.
   All three rows reuse the same ten-command and suspend results.
-- **Python** starts `python3 -c 'print(1 + 1)'` 16 times after one warmup.
+- **Python** times `python3 -c 'print(1 + 1)'` from process launch through
+  exit and output collection, 16 times after one warmup.
 - **[WASI](../scripts/bench/wasi_latency.py)** uses precompiled CPython and
   a fresh instance per command, with ten samples. The timer includes
   deserialization, instantiation and execution. Teardown is excluded.
 - **Podman** times ten `run --rm` invocations of `/bin/true` after one
-  warmup. Each ten-command round sums ten `exec` calls.
+  warmup. Each ten-command round sums ten `exec` calls. Both cases time
+  the Podman CLI through exit and output collection.
 - **[Pyodide](../scripts/bench/pyodide_latency.mjs)** times six Node child
   processes from spawn through loading, evaluation and exit. The ten
   evaluations use fresh globals in an already loaded runtime.

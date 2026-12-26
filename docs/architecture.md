@@ -9,7 +9,7 @@ processes on the same host. Keep all callers and code in
 
 ## Overview
 
-![The CLI and SDKs send tasks to hocketd and read status and logs. A FIFO scheduler uses memory or SQLite for task records, runs commands in a Git worktree and optionally invokes the mock client.](images/architecture.svg)
+![The CLI and SDKs submit tasks and check status. The FIFO scheduler records state in memory or SQLite, runs commands in a Git worktree and optionally invokes the mock client. Fetch logs over HTTP or through either SDK.](images/architecture.svg)
 
 *The default Git path. The worktree holds the checkout. The output directory
 holds command logs and, if the model step runs successfully, `llm.txt`.*

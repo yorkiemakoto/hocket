@@ -90,9 +90,10 @@ verifies the file and checks fragments within the current document.
 The [diagrams](docs/images/) are standalone SVGs. Edit the text and shapes
 directly. For a new [benchmark run](docs/benchmarks.md#reproduce), update
 the source link, workload, tables, image descriptions and alt text together.
-The bar widths use the scale in each SVG comment and the values in the
-corresponding table. Check the rendered pages at desktop and phone widths
-on light and dark backgrounds.
+Use the scale in each SVG comment to check bar widths and dot positions
+against the corresponding table. The [runtime charts](docs/comparison.md#measured-on-this-host)
+use a logarithmic axis. Check the rendered pages at desktop and phone
+widths on light and dark backgrounds.
 
 ## CI
 

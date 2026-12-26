@@ -35,8 +35,8 @@ For typed clients, see the [Web SDK](../sdk/web/README.md) and [Python SDK](../s
 
 ## HTTP API
 
-The v1 API is described by [`openapi.json`](../openapi.json) (OpenAPI 3.1) and
-served at `GET /openapi.json`.
+[Try the curl walkthrough](#submit-and-follow-a-task) or read the v1
+[OpenAPI 3.1 contract](../openapi.json), served at `GET /openapi.json`.
 
 | Method | Path | Result |
 | --- | --- | --- |
@@ -292,7 +292,8 @@ Logging follows `RUST_LOG` through `tracing_subscriber`.
 With `--worktree-backend auto`, a warning about using the fallback means
 Hocket is trying the Git CLI after gix failed. Check the terminal task
 state to see whether the fallback worked. Use `git-cli` or `gix` explicitly
-to select one backend. The `plain` test backend creates an empty directory.
+to select one backend. The `plain` test backend skips Git checkout and
+creates a directory containing only the `.hocket-owner` marker.
 
 Use [different directories](#task-files) for `--worktrees-root` and `--outputs-root`.
 Hocket appends the same task ID to both paths, so sharing a directory
