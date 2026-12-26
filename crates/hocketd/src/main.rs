@@ -75,9 +75,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         llm_timeout: Duration::from_millis(args.llm_timeout_ms),
         task_timeout: args.task_timeout_ms.map(Duration::from_millis),
     };
-    config.prepare_roots()?;
+    let (config, worktree) = tokio::task::spawn_blocking(move || -> hocket_core::Result<_> {
+        config.prepare_roots()?;
+        let worktree = build_worktree_backend(kind, &config.worktrees_root)?;
+        Ok((config, worktree))
+    })
+    .await??;
     let backends = Backends {
-        worktree: build_worktree_backend(kind, &config.worktrees_root)?,
+        worktree,
         executor: Arc::new(TokioCommandExecutor::new(default_isolation())),
         llm: Arc::new(MockLlmClient::new()) as Arc<dyn LlmClient>,
         policy: Arc::new(AllowAllPolicy),

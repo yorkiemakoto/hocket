@@ -9,6 +9,47 @@ use common::{
 use hocket_core::{NoopBackend, TaskState, TokioCommandExecutor};
 use hocketd::ProblemDetails;
 
+#[cfg(unix)]
+#[tokio::test]
+async fn git_task_needs_no_directory_listing_permission_on_roots() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    if !common::git_available() {
+        eprintln!("SKIPPED: git is not available");
+        return;
+    }
+    let harness = HarnessBuilder::new()
+        .worktree_kind(hocket_core::WorktreeKind::Gix)
+        .build();
+    let roots = [&harness.worktrees_root, &harness.outputs_root];
+    fs::create_dir(&harness.outputs_root).unwrap();
+    for root in roots {
+        fs::set_permissions(root, fs::Permissions::from_mode(0o300)).unwrap();
+    }
+
+    let scheduler = harness.scheduler.clone();
+    let spec = harness.spec(&["cat README.md"], 0);
+    let result = async {
+        let id = tokio::task::spawn_blocking(move || scheduler.submit(spec))
+            .await
+            .unwrap()?;
+        harness
+            .scheduler
+            .wait_for_state(&id, TaskState::Completed, common::WAIT)
+            .await
+    }
+    .await;
+    for root in roots {
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let task = result.unwrap();
+    assert!(!task.worktree_path.unwrap().exists());
+    let stdout = fs::read_to_string(task.output_dir.unwrap().join("stdout.log")).unwrap();
+    assert!(stdout.lines().any(|line| line == "hocket"), "{stdout}");
+    harness.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_tasks_keep_separate_git_config_between_commands() {
     if !common::git_available() {

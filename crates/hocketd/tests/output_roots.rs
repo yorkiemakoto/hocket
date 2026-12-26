@@ -32,6 +32,7 @@ fn relative_and_absolute_roots_collide_even_before_creation() {
 #[test]
 fn symlink_alias_preserves_existing_contents() {
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("tasks");
@@ -40,7 +41,10 @@ fn symlink_alias_preserves_existing_contents() {
     fs::write(&sentinel, "keep").unwrap();
     let alias = dir.path().join("alias");
     std::os::unix::fs::symlink(&root, &alias).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o300)).unwrap();
+    assert_rejected(dir.path(), "tasks", &root);
     assert_rejected(dir.path(), "tasks", &alias);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(alias.is_symlink());
     assert_eq!(fs::read_to_string(sentinel).unwrap(), "keep");
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);

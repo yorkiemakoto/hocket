@@ -186,8 +186,9 @@ Hocket appends the same task ID to both paths, so sharing a directory
 would let worktree cleanup delete the logs and the task's home directory.
 Before listening, the daemon creates missing roots and rejects paths that
 refer to the same directory, including symlink aliases. The scheduler also
-checks the roots before accepting tasks. The default sibling directories
-work as-is.
+checks the roots before accepting tasks. On Unix this check follows
+symlinks without requiring permission to list either directory. The
+default sibling directories work as-is.
 
 `Ctrl-C` and `SIGTERM` stop admission and cancel queued and running tasks.
 The daemon waits for lease release and worktree cleanup before exiting.
