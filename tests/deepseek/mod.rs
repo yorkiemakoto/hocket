@@ -3,6 +3,8 @@ use hocket_core::{HocketError, Result};
 use serde::Deserialize;
 
 #[allow(dead_code)]
+pub mod git;
+#[allow(dead_code)]
 pub mod limits;
 #[allow(dead_code)]
 pub mod provider;

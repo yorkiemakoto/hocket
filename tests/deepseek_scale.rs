@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use calls::Calls;
 use common::HarnessBuilder;
+use deepseek::git::{Repo, CHECK as GIT};
 use deepseek::limits::{Allowance, Plan, TIERS};
-use deepseek::provider::{Fixture, Provider, Reply};
+use deepseek::provider::{Fixture, Outcome, Provider, Reply};
 use deepseek::{checked_sum, sample, A1, A2};
 use hocket_core::{
     CommandExecutor, CommandResult, HocketError, LlmClient, NoopBackend, ResourceLedger, Result,
@@ -24,7 +25,6 @@ use nix::sys::resource::{getrusage, UsageWho};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 
-const GIT: &str = "git -C fixture diff --quiet HEAD -- README.md";
 const PROVIDER: &str = "deepseek";
 const STREAMS: usize = 16;
 const WAIT_MS: u64 = 20;
@@ -36,7 +36,7 @@ struct Runtime {
     origin: Instant,
     ledger: OnceLock<ResourceLedger>,
     store: OnceLock<TaskStore>,
-    repo: OnceLock<PathBuf>,
+    repo: PathBuf,
     first_two: OnceLock<[String; 2]>,
     ready: Notify,
     observed_streams: AtomicUsize,
@@ -146,7 +146,7 @@ impl CommandExecutor for Runtime {
         timeout: Duration,
     ) -> Result<CommandResult> {
         if command == GIT {
-            std::os::unix::fs::symlink(self.repo.get().unwrap(), cwd.join("fixture"))?;
+            std::os::unix::fs::symlink(&self.repo, cwd.join("fixture"))?;
             self.checkpoint("git_start");
             self.git_start.set(self.us()).unwrap();
         } else if command == A2 {
@@ -219,7 +219,9 @@ async fn offline_scale() {
     assert!([32, 128, 256, 512, 1024, 4096].contains(&n));
     let arm = std::env::var("HOCKET_ARM").unwrap();
     assert!(matches!(arm.as_str(), "hold" | "release"));
-    let row = run_arm(n, arm == "hold", STREAMS, None, None).await;
+    let repo = Repo::new().unwrap();
+    repo.check().await.unwrap();
+    let row = run_arm(n, arm == "hold", STREAMS, None, None, &repo).await;
     println!("SCALE {row}");
     assert!(row["pass"] == true);
 }
@@ -239,6 +241,7 @@ async fn run_arm(
     streams: usize,
     client: Option<Provider>,
     fixture: Option<&Fixture>,
+    repo: &Repo,
 ) -> Value {
     let rt = Arc::new(Runtime {
         hold,
@@ -247,7 +250,7 @@ async fn run_arm(
         origin: Instant::now(),
         ledger: OnceLock::new(),
         store: OnceLock::new(),
-        repo: OnceLock::new(),
+        repo: repo.path.clone(),
         first_two: OnceLock::new(),
         ready: Notify::new(),
         observed_streams: AtomicUsize::new(0),
@@ -258,7 +261,8 @@ async fn run_arm(
         git_start: OnceLock::new(),
         checkpoints: Mutex::default(),
     });
-    let h = HarnessBuilder::new()
+    let mut h = HarnessBuilder::new()
+        .without_repo()
         .cpu_slots(2)
         .io_slots(2)
         .llm_streams(HashMap::from([(PROVIDER.into(), streams)]))
@@ -266,10 +270,10 @@ async fn run_arm(
         .executor(rt.clone())
         .llm(rt.clone())
         .build();
+    h.repo = repo.path.clone();
     let scheduler = &h.scheduler;
     rt.ledger.get_or_init(|| scheduler.ledger().clone());
     rt.store.get_or_init(|| scheduler.store().clone());
-    rt.repo.set(h.repo.clone()).unwrap();
 
     // Do not yield until all N first stages are in the FIFO. Subscribe after
     // the burst to avoid filling the broadcast buffer with admission events.
@@ -295,7 +299,9 @@ async fn run_arm(
     let mut second = HashMap::new();
     let mut latencies = Vec::new();
     let mut lagged = 0;
-    let observe = |task: &hocket_core::Task| {
+    let mut terminals = 0;
+    let mut observe = |task: &hocket_core::Task| {
+        terminals += usize::from(task.state.is_terminal());
         if let Some(calls) = &rt.http {
             calls.observe(task, rt.us());
         }
@@ -377,8 +383,41 @@ async fn run_arm(
         }
     }
     let elapsed = rt.us() - starts[0];
-    h.shutdown().await;
-    // Queued cancellations can overrun the broadcast buffer. Surface any gaps.
+    // Read the existing backlog before a large synchronous cancellation burst.
+    // Keep observing until shutdown completes and drain its final publications.
+    let shutdown = async {
+        // In-memory shutdown can cancel the whole FIFO without yielding. On a
+        // stopped arm, leave room in TaskStore's 1,024-event ring for extra
+        // lease and worker transitions. The provider is already stopped.
+        const MAX_BURST: usize = 1024 - 64;
+        let excess = scheduler.store().counts().active.saturating_sub(MAX_BURST);
+        if rt.stopped.get().is_some() && excess > 0 {
+            for task in scheduler
+                .store()
+                .list()
+                .into_iter()
+                .rev()
+                .filter(|t| !t.state.is_terminal())
+                .take(excess)
+            {
+                // A concurrent completion can win the race with cancellation.
+                let _ = scheduler.cancel(&task.id).await;
+            }
+        }
+        scheduler.shutdown().await;
+    };
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            biased;
+            event = events.recv() => match event {
+                Ok(task) => observe(&task),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => lagged += n,
+                Err(_) => { shutdown.await; break; }
+            },
+            _ = &mut shutdown => break,
+        }
+    }
     loop {
         match events.try_recv() {
             Ok(task) => observe(&task),
@@ -387,6 +426,7 @@ async fn run_arm(
         }
     }
     rt.checkpoint("drained");
+    let timeline_complete = lagged == 0 && terminals == scheduler.store().len();
     let ledger = rt.ledger().snapshot();
     let leases = ledger.cpu_slots_used
         + ledger.io_slots_used
@@ -405,7 +445,8 @@ async fn run_arm(
     };
     let report = rt.http.as_ref().map(Calls::report);
     let all_eof = report.as_ref().is_none_or(|v| {
-        v["eof"] == n
+        v["complete"] == true
+            && v["eof_windows"] == n
             && v["usage_count"] == n
             && v["eof_peak"]
                 .as_u64()
@@ -416,7 +457,7 @@ async fn run_arm(
         && leases == 0
         && residual == 0
         && all_eof
-        && lagged == 0
+        && timeline_complete
         && rt.stopped.get().is_none()
         && rt.active.lock().unwrap().is_empty()
         && rt.intervals.lock().unwrap().len() == n
@@ -437,7 +478,7 @@ async fn run_arm(
         "workflows_per_second":latencies.len() as f64 * 1_000_000.0 / elapsed.max(1) as f64,
         "p50_us":percentile(50), "p95_us":percentile(95), "rss_kib":rss,
         "leases_left":leases, "worktrees_left":residual, "samples":rt.checkpoints,
-        "lagged":lagged, "http":report,
+        "lagged":lagged, "terminal_events":terminals, "timeline_complete":timeline_complete, "http":report,
     })
 }
 
@@ -446,36 +487,72 @@ async fn run_arm(
 #[ignore = "one explicitly authorized paid pair, never run in CI"]
 async fn live_pair() {
     let client = Provider::approved(true).expect("pair preflight");
-    let plan = client.plan().unwrap();
-    for hold in [plan.hold_first, !plan.hold_first] {
-        let row = run_arm(plan.n, hold, plan.streams, Some(client.clone()), None).await;
-        println!("PAIR {row}");
-        assert!(
-            row["pass"] == true,
-            "pair stopped, inspect the redacted report"
-        );
+    run_pair(client, None, [Repo::new().unwrap(), Repo::new().unwrap()])
+        .await
+        .expect("pair stopped, inspect the redacted report");
+}
+
+async fn run_pair(
+    client: Provider,
+    fixture: Option<&Fixture>,
+    repos: [Repo; 2],
+) -> Outcome<Vec<Value>> {
+    // Prove both repositories usable before the first request or arm clock.
+    for repo in &repos {
+        repo.check().await?;
     }
+    let (n, streams, first, label) = match client.plan() {
+        Some(plan) => (plan.n, plan.streams, plan.hold_first, "PAIR"),
+        None => (8, 4, true, "LOOPBACK"),
+    };
+    let mut rows = Vec::new();
+    for (hold, repo) in [first, !first].into_iter().zip(repos) {
+        if let Some(server) = fixture {
+            server.reset_gate();
+        }
+        let row = run_arm(n, hold, streams, Some(client.clone()), fixture, &repo).await;
+        println!("{label} {row}");
+        if row["pass"] != true {
+            return Err("arm failed");
+        }
+        rows.push(row);
+    }
+    Ok(rows)
 }
 
 #[tokio::test]
 async fn loopback_pair() {
-    for hold in [true, false] {
-        let server = Fixture::start(Reply::Gated, || {}).await;
-        let row = run_arm(8, hold, 4, Some(server.client.clone()), Some(&server)).await;
-        server.close().await;
-        println!("LOOPBACK {row}");
+    let server = Fixture::start(Reply::Gated, || {}).await;
+    let result = run_pair(
+        server.client.clone(),
+        Some(&server),
+        [Repo::new().unwrap(), Repo::new().unwrap()],
+    )
+    .await;
+    server.close().await;
+    let rows = result.unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        let hold = row["arm"] == "hold";
         assert!(row["pass"] == true);
         assert_eq!(row["http"]["source"], "loopback");
         assert_eq!(row["http"]["input"], 80);
         assert_eq!(row["http"]["output"], 40);
         assert_eq!(row["http"]["flushed"], 8);
+        assert_eq!(row["http"]["complete"], true);
+        assert_eq!(row["http"]["unknown_usage"], 0);
+        assert_eq!(row["http"]["unsent"], 0);
+        assert_eq!(row["http"]["eof_windows"], 8);
+        assert_eq!(row["timeline_complete"], true);
+        assert_eq!(row["terminal_events"], 17);
         assert_eq!(row["http"]["eof"], 8);
         assert_eq!(row["samples"][1]["submitted"], 8);
         assert!(row["samples"][1]["http_inflight"].as_u64().unwrap() >= 2);
         let mut windows = Vec::new();
         for call in row["http"]["calls"].as_array().unwrap() {
             let time = |key: &str| call[key].as_u64().unwrap();
-            assert!(time("entered_us") <= time("flushed_us"));
+            assert!(time("entered_us") <= time("first_write_us"));
+            assert!(time("first_write_us") <= time("flushed_us"));
             assert!(time("flushed_us") <= time("headers_us"));
             assert!(time("headers_us") <= time("eof_us"));
             assert!(time("eof_us") <= time("end_us"));
@@ -493,28 +570,51 @@ async fn loopback_pair() {
 #[tokio::test]
 async fn rate_limit_stops_without_a_continuation() {
     for hold in [true, false] {
-        let server = Fixture::start(Reply::RateLimited, || {}).await;
-        let row = run_arm(8, hold, 2, Some(server.client.clone()), None).await;
+        let server = Fixture::start(Reply::GatedRateLimited, || {}).await;
+        let row = run_arm(
+            1024,
+            hold,
+            4,
+            Some(server.client.clone()),
+            Some(&server),
+            &Repo::new().unwrap(),
+        )
+        .await;
         server.close().await;
         assert_eq!(row["pass"], false);
         assert_eq!(row["ok"], 0);
         assert!(row["p50_us"].is_null() && row["p95_us"].is_null());
         assert_eq!(row["leases_left"], 0);
         assert!(row["http"]["http_429"].as_u64().unwrap() > 0);
-        assert!(row["http"]["flushed"].as_u64().unwrap() <= 2);
+        assert!(row["http"]["flushed"].as_u64().unwrap() <= 4);
+        let last = row["samples"].as_array().unwrap().last().unwrap();
+        println!(
+            "429 hold={hold} lagged={} flushed={} unknown={} terminal_events={} drained={last}",
+            row["lagged"],
+            row["http"]["flushed"],
+            row["http"]["unknown_usage"],
+            row["terminal_events"]
+        );
+        assert_eq!(row["lagged"], 0);
+        assert_eq!(row["timeline_complete"], true);
+        assert_eq!(row["terminal_events"], last["submitted"]);
+        assert_eq!(row["http"]["complete"], false);
+        assert_eq!(row["http"]["cost_unknown"], true);
+        assert!(row["http"]["input"].is_null());
+        assert!(row["http"]["total_estimate_ncny"].is_null());
         assert_eq!(row["http"]["eof"], 0);
-        assert_eq!(row["http"]["unknown_usage"], row["http"]["flushed"]);
+        assert_eq!(row["http"]["unknown_usage"], row["http"]["missing_eof"]);
+        assert_eq!(
+            row["http"]["unknown_usage"].as_u64().unwrap()
+                + row["http"]["unsent"].as_u64().unwrap(),
+            1024
+        );
         for call in row["http"]["calls"].as_array().unwrap() {
             if call["entered_us"].is_number() {
                 assert!(call["end_us"].is_number() && call["stream_released_us"].is_number());
             }
         }
-        assert!(
-            row["samples"].as_array().unwrap().last().unwrap()["submitted"]
-                .as_u64()
-                .unwrap()
-                <= 9
-        );
+        assert_eq!(last["submitted"], 1025);
     }
 }
 
@@ -549,12 +649,12 @@ fn explicit_tier_and_spend_limits() {
             }),
             16_200
         );
-        let cap = Allowance::new(plan);
+        let cap = Allowance::new(plan.requests);
         for _ in 0..plan.requests {
             cap.reserve().unwrap();
         }
         assert!(cap.reserve().is_err());
-        let stopped = Allowance::new(plan);
+        let stopped = Allowance::new(plan.requests);
         stopped.stop();
         assert!(stopped.reserve().is_err());
         for (key, value) in [
@@ -583,5 +683,133 @@ fn explicit_tier_and_spend_limits() {
         assert_eq!(single(&vars).unwrap().streams, 1);
         vars.insert("CI", "".into());
         assert!(single(&vars).is_err());
+    }
+}
+
+#[test]
+fn git_overrides_cannot_escape_the_fixture() {
+    // Set hostile values only in a fresh copy of this test executable.
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path();
+    let home = root.join("home");
+    let tmp = root.join("tmp");
+    let outside = root.join("outside");
+    for dir in [&home, &tmp, &outside] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let config = home.join(".gitconfig");
+    let index = root.join("index");
+    std::fs::write(&config, "invalid configuration").unwrap();
+    std::fs::write(&index, "synthetic index").unwrap();
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "loopback_pair", "--nocapture"])
+        .env_clear()
+        .env("HOME", &home)
+        .env("TMPDIR", &tmp)
+        .env("PATH", &outside)
+        .env("GIT_INDEX_FILE", &index)
+        .env("GIT_DIR", &outside)
+        .env("GIT_WORK_TREE", &outside)
+        .env("GIT_CONFIG_GLOBAL", &config)
+        .env("GIT_CONFIG_SYSTEM", &config)
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "commit.gpgsign")
+        .env("GIT_CONFIG_VALUE_0", "true")
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "isolated test failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let output = String::from_utf8(result.stdout).unwrap();
+    let arms: Vec<_> = output
+        .lines()
+        .filter_map(|l| l.split_once("LOOPBACK "))
+        .map(|(_, json)| {
+            let row: Value = serde_json::from_str(json).unwrap();
+            assert_eq!(row["pass"], true);
+            assert_eq!(row["git_ok"], true);
+            assert_eq!(row["ok"], 8);
+            row["arm"].clone()
+        })
+        .collect();
+    assert_eq!(arms, ["hold", "release"]);
+    assert_eq!(std::fs::read_to_string(index).unwrap(), "synthetic index");
+    assert_eq!(
+        std::fs::read_to_string(config).unwrap(),
+        "invalid configuration"
+    );
+    assert_eq!(outside.read_dir().unwrap().count(), 0);
+    assert_eq!(tmp.read_dir().unwrap().count(), 0);
+    sandbox.close().unwrap();
+}
+
+#[tokio::test]
+async fn bad_second_repo_stops_before_either_arm() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = requests.clone();
+    let server = Fixture::start(Reply::Immediate, move || {
+        observed.fetch_add(1, Ordering::Relaxed);
+    })
+    .await;
+    let repos = [Repo::new().unwrap(), Repo::new().unwrap()];
+    let roots = repos
+        .each_ref()
+        .map(|r| r.path.parent().unwrap().to_owned());
+    std::fs::write(repos[1].path.join("README.md"), "changed").unwrap();
+    let result = run_pair(server.client.clone(), None, repos).await;
+    server.close().await;
+    assert_eq!(result.unwrap_err(), "Git preflight failed");
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+    assert!(roots.iter().all(|p| !p.exists()));
+}
+
+#[tokio::test]
+async fn incomplete_transport_stops_and_drains() {
+    for reply in [Reply::MissingFlush, Reply::Timeout] {
+        for hold in [true, false] {
+            let server = Fixture::start(reply, || {}).await;
+            let row = run_arm(
+                8,
+                hold,
+                2,
+                Some(server.client.clone()),
+                None,
+                &Repo::new().unwrap(),
+            )
+            .await;
+            // A clone shares the stop decision even before connection setup.
+            let denied = server
+                .client
+                .call(deepseek::INPUT, |_| panic!("unexpected send"))
+                .await;
+            server.close().await;
+            assert_eq!(denied.unwrap_err(), "stopped");
+            let http = &row["http"];
+            assert_eq!(row["pass"], false);
+            assert_eq!(row["ok"], 0);
+            assert_eq!(row["leases_left"], 0);
+            assert_eq!(row["timeline_complete"], true);
+            assert_eq!(http["complete"], false);
+            assert_eq!(http["eof_windows"], 0);
+            assert!(http["unsent"].as_u64().unwrap() >= 6);
+            assert!(http["total_estimate_ncny"].is_null());
+            if reply == Reply::MissingFlush {
+                assert_eq!(row["stopped"], "missing request flush before response");
+                assert_eq!(http["flushed"], 0);
+                assert_eq!(http["response_without_flush"], http["eof"]);
+                assert_eq!(http["usage_count"], http["eof"]);
+                assert!(http["input"].as_u64().unwrap() >= 10);
+                assert!(row["git_submit_us"].is_null());
+            } else {
+                assert_eq!(row["stopped"], "provider timeout");
+                assert_eq!(http["cost_unknown"], true);
+                assert_eq!(http["eof"], 0);
+                assert_eq!(http["unknown_usage"], http["missing_eof"]);
+                assert!(http["output"].is_null());
+            }
+        }
     }
 }

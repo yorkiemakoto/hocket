@@ -81,16 +81,14 @@ impl Plan {
 }
 
 pub struct Allowance {
-    pub plan: Plan,
     remaining: AtomicUsize,
     stopped: AtomicBool,
 }
 
 impl Allowance {
-    pub fn new(plan: Plan) -> Self {
+    pub fn new(requests: usize) -> Self {
         Self {
-            plan,
-            remaining: AtomicUsize::new(plan.requests),
+            remaining: AtomicUsize::new(requests),
             stopped: AtomicBool::new(false),
         }
     }

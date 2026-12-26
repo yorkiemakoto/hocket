@@ -14,6 +14,7 @@ struct Call {
     stream_acquired_us: Option<u64>,
     stream_released_us: Option<u64>,
     entered_us: Option<u64>,
+    first_write_us: Option<u64>,
     flushed_us: Option<u64>,
     headers_us: Option<u64>,
     status: Option<u16>,
@@ -22,6 +23,30 @@ struct Call {
     error: Option<&'static str>,
     model: Option<&'static str>,
     usage: Option<Usage>,
+}
+
+impl Call {
+    fn response_seen(&self) -> bool {
+        self.headers_us.is_some() || self.eof_us.is_some() || self.usage.is_some()
+    }
+
+    // A partial write is enough to make the charge uncertain. Never infer a
+    // flush timestamp from it or from a response.
+    fn possibly_sent(&self) -> bool {
+        self.first_write_us.is_some() || self.flushed_us.is_some() || self.response_seen()
+    }
+
+    fn complete(&self) -> bool {
+        let times = [
+            self.entered_us,
+            self.first_write_us,
+            self.flushed_us,
+            self.headers_us,
+            self.eof_us,
+            self.end_us,
+        ];
+        times.iter().all(Option::is_some) && times.is_sorted() && self.usage.is_some()
+    }
 }
 
 pub struct Calls {
@@ -103,12 +128,28 @@ impl Calls {
         let mut totals = [0u64; 4];
         let mut estimate = 0;
         let mut accounted = 0;
+        let mut unknown = 0;
+        let mut unsent = 0;
+        let mut missing_flush = 0;
+        let mut missing_eof = 0;
+        let mut response_without_flush = 0;
         let plan = self.client.plan();
         for r in rows.iter() {
+            if !r.possibly_sent() {
+                unsent += 1;
+                continue;
+            }
+            if r.flushed_us.is_none() {
+                missing_flush += 1;
+                response_without_flush += usize::from(r.response_seen());
+            }
+            missing_eof += usize::from(r.eof_us.is_none());
             if let (Some(start), Some(end)) = (r.flushed_us, r.eof_us.or(r.end_us)) {
-                windows.push((start, end));
-                if r.eof_us.is_some() {
-                    eof_windows.push((start, end));
+                if start <= end && r.headers_us.is_none_or(|h| start <= h && h <= end) {
+                    windows.push((start, end));
+                    if r.eof_us.is_some() {
+                        eof_windows.push((start, end));
+                    }
                 }
             }
             if let Some(u) = &r.usage {
@@ -120,19 +161,29 @@ impl Calls {
                 if let Some(plan) = plan {
                     estimate += plan.estimate(u);
                 }
+            } else {
+                unknown += 1;
             }
         }
         let (inflight, duration) = peak(&windows);
         let (eof_peak, eof_duration) = peak(&eof_windows);
+        let known = |i: usize| (accounted > 0).then_some(totals[i]);
+        let known_cost = plan.filter(|_| accounted > 0).map(|_| estimate);
+        let complete = rows.iter().all(Call::complete);
         json!({
             "source": if plan.is_some() { "deepseek" } else { "loopback" },
-            "flushed": windows.len(), "eof": eof_windows.len(),
+            "complete":complete, "unsent":unsent,
+            "flushed":rows.iter().filter(|r|r.flushed_us.is_some()).count(),
+            "eof":rows.iter().filter(|r|r.eof_us.is_some()).count(),
+            "missing_flush":missing_flush, "response_without_flush":response_without_flush,
+            "missing_eof":missing_eof, "eof_windows":eof_windows.len(),
             "http_peak": inflight, "http_peak_us": duration,
             "eof_peak": eof_peak, "eof_peak_us": eof_duration,
             "http_429":rows.iter().filter(|r| r.status == Some(429)).count(), "retries":0,
-            "usage_count":accounted, "input":totals[0], "output":totals[1], "cache_hit":totals[2], "cache_miss":totals[3],
-            "known_estimate_ncny":plan.map(|_|estimate), "pair_reserved_ncny":plan.map(|p|p.reserved),
-            "unknown_usage":windows.len().saturating_sub(accounted),
+            "usage_count":accounted, "input":known(0), "output":known(1), "cache_hit":known(2), "cache_miss":known(3),
+            "known_estimate_ncny":known_cost, "pair_reserved_ncny":plan.map(|p|p.reserved),
+            "unknown_usage":unknown, "cost_unknown":unknown > 0,
+            "total_estimate_ncny":known_cost.filter(|_|complete),
             "budget_ncny":plan.map(|p|p.budget), "calls":*rows,
         })
     }
@@ -180,6 +231,7 @@ impl Calls {
             .call(input, |edge| {
                 let us = rt.us();
                 self.update(id, |r| match edge {
+                    Edge::WriteStarted => r.first_write_us = Some(us),
                     Edge::Flushed => {
                         r.flushed_us = Some(us);
                         rt.enter(id);
@@ -202,4 +254,70 @@ impl Calls {
         pending.error = result.as_ref().err().copied();
         result.map_err(|reason| hocket_core::HocketError::Llm(reason.into()))
     }
+}
+
+#[tokio::test]
+async fn missing_boundaries_cannot_offset_unknown_usage() {
+    use crate::deepseek::provider::{Fixture, Reply};
+    let fixture = Fixture::start(Reply::Immediate, || {}).await;
+    let calls = Calls::new(fixture.client.clone());
+    fixture.close().await;
+    // Completion order and submission order are independent. One response has
+    // usage but no flush. An interrupted peer has a flush but no usage.
+    calls.prepare(&["interrupted".into(), "early".into()]);
+    calls.update("early", |r| {
+        r.entered_us = Some(1);
+        r.first_write_us = Some(5);
+        r.headers_us = Some(30);
+        r.status = Some(200);
+        r.eof_us = Some(31);
+        r.end_us = Some(32);
+        r.usage = Some(Usage {
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            prompt_cache_hit_tokens: 4,
+            prompt_cache_miss_tokens: 6,
+        });
+    });
+    calls.update("interrupted", |r| {
+        r.entered_us = Some(2);
+        r.first_write_us = Some(9);
+        r.flushed_us = Some(10);
+        r.end_us = Some(49);
+        r.error = Some("interrupted");
+    });
+    let report = calls.report();
+    for key in [
+        "flushed",
+        "missing_flush",
+        "response_without_flush",
+        "eof",
+        "missing_eof",
+        "unknown_usage",
+        "usage_count",
+    ] {
+        assert_eq!(report[key], 1, "{key}");
+    }
+    assert_eq!(report["complete"], false);
+    assert_eq!(report["cost_unknown"], true);
+    assert!(report["total_estimate_ncny"].is_null());
+    assert_eq!(report["input"], 10);
+    assert_eq!(report["output"], 5);
+    assert_eq!(report["eof_windows"], 0);
+    assert_eq!(report["http_peak_us"], 39);
+
+    // A late flush cannot turn an earlier response into a timed success.
+    calls.update("early", |r| r.flushed_us = Some(31));
+    let late = calls.report();
+    assert_eq!(late["eof_windows"], 0);
+    assert_eq!(late["unknown_usage"], 1);
+    assert_eq!(late["complete"], false);
+
+    // A connection failure before any writes is different from a partial write.
+    calls.update("interrupted", |r| r.flushed_us = None);
+    assert_eq!(calls.report()["unknown_usage"], 1);
+    calls.update("interrupted", |r| r.first_write_us = None);
+    let unsent = calls.report();
+    assert_eq!(unsent["unknown_usage"], 0);
+    assert_eq!(unsent["unsent"], 1);
 }

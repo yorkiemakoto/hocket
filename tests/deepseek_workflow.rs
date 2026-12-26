@@ -142,6 +142,7 @@ impl LlmClient for Probe {
         assert_eq!(provider, PROVIDER);
         self.client
             .call(*self.input.get().expect("A1 first"), |edge| match edge {
+                Edge::WriteStarted => self.trace.record("request_write_started"),
                 Edge::Flushed => {
                     self.trace.record("request_flushed");
                     if self.client.plan().is_some() {
@@ -481,5 +482,6 @@ fn reject_untrusted_answers() {
 #[ignore = "one paid HTTPS call with a host-provided DEEPSEEK_API_KEY"]
 async fn live_deepseek() {
     assert!(std::env::var_os("CI").is_none(), "local execution only");
+    deepseek::git::Repo::new().unwrap().check().await.unwrap();
     tokio::time::timeout(WAIT, run(Case::Live)).await.unwrap();
 }

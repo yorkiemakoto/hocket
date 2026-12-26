@@ -57,7 +57,9 @@ The harness removes the entire temporary root after each case.
 ### Reading a trace
 
 One monotonic clock serves each run. The [HTTP transport](../tests/deepseek/transport.rs)
-uses a fresh connection per request. `request_flushed` follows successful
+uses a fresh connection per request. `request_write_started` records the
+first bytes accepted by the stream, possibly just headers.
+`request_flushed` follows successful
 writes of the entire fixed-length HTTP/1.1 body and a successful flush on
 the TCP or TLS stream. `response_headers` records status receipt and
 `response_eof` marks HTTP body completion before validation. The measured
@@ -73,7 +75,9 @@ leases at subscriber receipt, which can lag the transition. The check uses
 unrounded times and requires B's terminal event before EOF. The trace rounds
 to 0.001 ms.
 
-One local gated run with the revised transport produced this trace.
+This gated trace and the ungated example below were recorded at
+[`3afe163`](https://github.com/yorkiemakoto/hocket/commit/3afe16389c2632a6db1466a3b52a264dedb446ae),
+before the additional first-write marker.
 
 ```text
 Loopback relative_ms CPU/IO/deepseek cap=1/1/1
@@ -117,8 +121,7 @@ cargo test --locked -p hocket-tests --features deepseek-live --test deepseek_wor
 
 Only after authorization, have a local secret manager inject
 `DEEPSEEK_API_KEY` into the chosen test executable's environment. Keep
-credentials out of Cargo, CI, arguments, logs, files and tracing. Git setup
-removes this variable and Hocket builds a clean command environment. Both
+credentials out of Cargo, CI, arguments, logs, files and tracing. Both
 tests reject CI. Use the matching binary path printed by Cargo. Select
 **one** invocation per approval.
 
@@ -142,6 +145,16 @@ limits or rates.
   This estimate assumes a conservative input ceiling for the fixed prompt.
   Input counts are checked on return. The estimate cannot enforce a
   provider-side billing limit.
+
+Before any paid request, the harness builds and checks a private
+[Git fixture](../tests/deepseek/git.rs). A pair checks **both** repositories
+before starting either arm clock. Setup starts with an empty environment,
+a private home, `PATH=/usr/bin:/bin`, `LANG=C` and system and global Git
+configuration disabled. Preflight and timed checks use the same symlink
+layout, fixed Git command and `TokioCommandExecutor` with a clean environment
+and the same Git configuration restrictions. Setup or diff failure stops
+the run before any request. The timed Git task still runs at its usual
+submission position.
 
 Both arms use the same fixed [chat completion](https://api-docs.deepseek.com/api/create-chat-completion/)
 at `https://api.deepseek.com/chat/completions` with `deepseek-flash`,
@@ -179,26 +192,49 @@ in submission order. Monotonic microseconds share the arm's origin.
   `stream_wait_us`, `stream_acquired_us` and `stream_released_us` mark
   observations of stream changes. Hold records them directly. Release
   observes published task events, including terminal cleanup on failure.
-- `entered_us` to `end_us` includes connection and validation. The narrower
-  `flushed_us` to `eof_us` intervals determine `eof_peak` and cumulative
+- `entered_us` to `end_us` includes connection and validation. `unsent`
+  counts rows with neither a successful write nor response evidence.
+  `first_write_us` marks possible exposure to charges. `missing_flush`
+  and `missing_eof` count missing boundaries among possibly sent calls.
+  `response_without_flush` identifies the subset with a response. Response
+  headers arriving before flush stop new requests. The client still tries
+  to decode usage and rejects the result even if a later flush succeeds.
+- `flushed` and `eof` are independent event counts. Only ordered
+  `flushed_us` to `eof_us` intervals (`eof_windows`) determine `eof_peak` and cumulative
   `eof_peak_us`. `http_peak` also counts flushed requests that end in
   failure or cancellation, using their end time when EOF is missing.
   Overlap uses half-open intervals, at microsecond resolution.
 - `ok` counts observed successful workflows. `errors` includes all
   unfinished workflows on a stop. Empty percentiles are null. Check
   `stopped`, `lagged`, status, HTTP 429, retry and cleanup counters.
+  On a large failure the observer drains events while the harness cancels
+  excess tasks before bulk shutdown. Any lost broadcast or missing terminal
+  event sets `timeline_complete=false` and disqualifies the arm. An intact
+  event timeline can still describe a failed arm.
   Failed worktrees counted before removal are included in `worktrees_left`.
   Peak RSS includes earlier work in the same process.
-- The reported model and prompt, completion, cache hit and miss counters
-  come from validated envelopes. `known_estimate_ncny` uses those counts
-  and supplied rates. `unknown_usage` counts flushed calls with no accepted
-  usage. Neither the estimate nor the pair reservation is a bill.
+- Token sums and `known_estimate_ncny` include validated usage even for
+  a response with a missing flush. They are null if no usage was accepted.
+  Each possibly sent call without usage adds one to `unknown_usage` and
+  sets `cost_unknown=true`. Incomplete or out-of-order timing or missing
+  usage sets `http.complete=false`, leaves `total_estimate_ncny` null and
+  disqualifies the arm. Estimates use supplied rates. Loopback runs have
+  no prices. Neither the estimate nor the pair reservation is a bill.
 
-Default tests check both policies with eight loopback workflows per arm,
-four streams and replies gated only until Git submission. They also test
-simulated 429 stops, all five preflight plans, missing opt-in, CI rejection,
-request and budget limits and overlap accounting. Fixture counts are
-synthetic and separate from all measurements below.
+### Offline regression evidence
+
+Run the two default test targets above. These fixture counts are synthetic
+and separate from the historical measurements below.
+
+| Check | Before this revision | Current offline result |
+| --- | --- | --- |
+| [Mixed missing boundaries](../tests/deepseek/calls.rs) | One 200 response with usage but no flush offset an interrupted flushed call. EOF and unknown usage both read 0. | One EOF, one unknown usage, zero complete intervals. The accepted 10 input and 5 output tokens remain visible. |
+| [Git isolation](../tests/deepseek_scale.rs) | An external synthetic index was written. Hold reached 8 EOFs before Git failed. | Both arms passed 8/8 in an isolated child with injected Git overrides. The external index, configuration and directory stayed unchanged. A dirty second repository stopped both arms with zero requests. |
+| [Shutdown after simulated 429](../tests/deepseek_scale.rs) | At 1,024 submissions, an immediate 429 produced two lost events in one Hold run. Loss varied by schedule. | The regression gates 429 until Git submission, forcing 1,025 tasks per arm. Both arms observed all 1,025 terminal events, zero lost events, zero successful workflows and zero outstanding leases. Both arms failed as required. |
+
+The tests also cover a 250 ms local client timeout, missing flush notification,
+out-of-order events, normal responses, all five preflight plans, missing
+opt-in, CI rejection, request and budget limits and overlap accounting.
 
 ## Two CPU slots, two I/O slots, 16 simulated streams
 
@@ -253,7 +289,8 @@ All 36 measured runs are included. Initial smoke checks and a separate
 32-workflow verification of the driver's environment settings are outside
 this series. The [original sample file](https://github.com/yorkiemakoto/hocket/blob/9de42ae575f34a009a1a4259160af069d0592720/docs/deepseek-samples.jsonl)
 is unchanged. The figures and tables use only those timer records, which
-predate the revised HTTP transport.
+predate the revised HTTP transport and Git preflight. The current Git
+command adds an environment wrapper to disable external configuration.
 
 ### Git after 1,024 submissions
 
@@ -272,7 +309,8 @@ Times are seconds except for time at peak. Start and finish measure from
 just before Git submission to the call to the inner executor and to
 receipt of terminal success, respectively. Start includes queueing, worktree
 setup, creating the fixture link and sampling `git_start`. The timestamp
-followed that snapshot by 14–542 µs and preceded process launch. Finish
+followed that snapshot by 142–274 µs in these six runs and 14–542 µs across
+all 36 runs at all six sizes. It preceded process launch. Finish
 includes cleanup and event delivery. The last column shows simultaneous
 simulated calls at peak and total milliseconds at that peak.
 
@@ -287,7 +325,8 @@ simulated calls at peak and total milliseconds at that peak.
 
 Across the three pairs, median time to start and finish was 23.63 s and
 23.79 s for Hold, 3.53 s and 3.55 s for Release. The ranges below show
-how much the shared load varied, especially in the third pair.
+variation in elapsed times on the shared host, especially in the third
+pair. The records contain no system load readings.
 
 | Arm | Git start | Git finish | Batch | OK/s | p50 | p95 | MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

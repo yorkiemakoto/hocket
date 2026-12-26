@@ -1,6 +1,6 @@
 //! Shared single-request and paired HTTP client. Only the HTTPS branch reads a key.
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::{
@@ -39,6 +39,7 @@ pub struct Usage {
 
 #[derive(Clone, Copy)]
 pub enum Edge {
+    WriteStarted,
     Flushed,
     Headers(u16),
     Eof,
@@ -47,15 +48,15 @@ pub enum Edge {
 
 #[derive(Clone)]
 enum Target {
-    Loopback(SocketAddr),
+    Loopback(SocketAddr, Reply),
     #[cfg(feature = "deepseek-live")]
-    Official,
+    Official(Plan),
 }
 
 #[derive(Clone)]
 pub struct Provider {
     target: Target,
-    allowance: Option<Arc<Allowance>>,
+    allowance: Arc<Allowance>,
 }
 
 fn request(input: [u8; 5]) -> Value {
@@ -77,29 +78,50 @@ impl Provider {
         })?;
         println!("Preflight {plan:?} (nano-CNY)");
         Ok(Self {
-            target: Target::Official,
-            allowance: Some(Arc::new(Allowance::new(plan))),
+            target: Target::Official(plan),
+            allowance: Arc::new(Allowance::new(plan.requests)),
         })
     }
 
     pub fn plan(&self) -> Option<Plan> {
-        self.allowance.as_ref().map(|a| a.plan)
+        match self.target {
+            Target::Loopback(..) => None,
+            #[cfg(feature = "deepseek-live")]
+            Target::Official(plan) => Some(plan),
+        }
     }
 
     pub fn stop(&self) {
-        if let Some(a) = &self.allowance {
-            a.stop();
-        }
+        self.allowance.stop();
     }
 
     pub async fn call(&self, input: [u8; 5], notify: impl Fn(Edge) + Sync) -> Outcome<String> {
-        if let Some(a) = &self.allowance {
-            a.reserve()?;
-        }
-        let result = timeout(Duration::from_secs(20), self.send(input, &notify))
+        self.allowance.reserve()?;
+        // A response can arrive while flush is still pending. Stop admission
+        // immediately, but read and account for this response before failing.
+        let flushed_first = OnceLock::new();
+        let observe = |edge| {
+            match edge {
+                Edge::Flushed if !*flushed_first.get_or_init(|| true) => return,
+                Edge::Headers(_) if !*flushed_first.get_or_init(|| false) => self.stop(),
+                _ => (),
+            }
+            notify(edge);
+        };
+        let limit = match self.target {
+            Target::Loopback(_, Reply::Timeout) => Duration::from_millis(250),
+            _ => Duration::from_secs(20),
+        };
+        let result = timeout(limit, self.send(input, &observe))
             .await
             .unwrap_or(Err("provider timeout"))
-            .and_then(|bytes| decode(&bytes, &input, self.plan().is_some(), &notify));
+            .and_then(|bytes| decode(&bytes, &input, self.plan().is_some(), &notify))
+            .and_then(|answer| {
+                if flushed_first.get() != Some(&true) {
+                    return Err("missing request flush before response");
+                }
+                Ok(answer)
+            });
         if result.is_err() {
             self.stop();
         }
@@ -116,7 +138,7 @@ impl Provider {
         let body = Full::new(Bytes::from(payload));
         let connect = Duration::from_secs(5);
         match self.target {
-            Target::Loopback(addr) => {
+            Target::Loopback(addr, reply) => {
                 assert!(addr.ip().is_loopback());
                 let request = post
                     .header(header::HOST, addr.to_string())
@@ -126,12 +148,18 @@ impl Provider {
                     .await
                     .map_err(|_| "connect timeout")?
                     .map_err(|_| "connect")?;
-                transport::exchange(io, request, len, notify).await
+                self.allowance.check()?;
+                // Inject missing telemetry only on the local fixture path.
+                transport::exchange(io, request, len, &|edge| {
+                    if reply != Reply::MissingFlush || !matches!(edge, Edge::Flushed) {
+                        notify(edge);
+                    }
+                })
+                .await
             }
             #[cfg(feature = "deepseek-live")]
-            Target::Official => {
+            Target::Official(_) => {
                 const HOST: &str = "api.deepseek.com";
-                let allowance = self.allowance.as_ref().ok_or("missing authorization")?;
                 let key = std::env::var("DEEPSEEK_API_KEY")
                     .ok()
                     .filter(|s| !s.trim().is_empty())
@@ -154,7 +182,7 @@ impl Provider {
                 .await
                 .map_err(|_| "connect timeout")??;
                 // Another in-flight request may have failed during TLS setup.
-                allowance.check()?;
+                self.allowance.check()?;
                 transport::exchange(io, request, len, notify).await
             }
         }
@@ -217,8 +245,11 @@ fn decode(bytes: &[u8], input: &[u8; 5], live: bool, notify: &dyn Fn(Edge)) -> O
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Reply {
     Gated,
+    Timeout,
+    MissingFlush,
     Immediate,
     RateLimited,
+    GatedRateLimited,
     Invalid(&'static str),
     MessageArray,
     MissingUsage,
@@ -245,15 +276,15 @@ impl Fixture {
                 assert!(body == request(INPUT));
                 assert!(body["messages"][1]["content"] == "[3,1,4,1,5]");
                 received();
+                if matches!(reply, Reply::Gated | Reply::Timeout | Reply::GatedRateLimited) {
+                    let _ = gate.wait_for(|open| *open).await;
+                }
                 let content = match reply {
-                    Reply::RateLimited => return (StatusCode::TOO_MANY_REQUESTS, Json(Value::Null)),
+                    Reply::RateLimited | Reply::GatedRateLimited => return (StatusCode::TOO_MANY_REQUESTS, Json(Value::Null)),
                     Reply::Oversized => return (StatusCode::OK, Json(json!("x".repeat(8192)))),
                     Reply::Invalid(text) => text,
                     _ => r#"{"sum":14}"#,
                 };
-                if reply == Reply::Gated {
-                    let _ = gate.wait_for(|open| *open).await;
-                }
                 let mut response = json!({"model":"fixture","choices":[{
                     "finish_reason":"stop", "message":{"role":"assistant","content":content}
                 }], "usage":{"prompt_tokens":10,"completion_tokens":5,"prompt_cache_hit_tokens":4,"prompt_cache_miss_tokens":6}});
@@ -276,8 +307,9 @@ impl Fixture {
         });
         Self {
             client: Provider {
-                target: Target::Loopback(addr),
-                allowance: None,
+                target: Target::Loopback(addr, reply),
+                // Exercise the same stop gate without constructing a paid plan.
+                allowance: Arc::new(Allowance::new(2 * 1024)),
             },
             release,
             stop,
@@ -287,6 +319,10 @@ impl Fixture {
 
     pub fn open(&self) {
         self.release.send_replace(true);
+    }
+
+    pub fn reset_gate(&self) {
+        self.release.send_replace(false);
     }
 
     pub async fn close(self) {

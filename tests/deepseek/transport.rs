@@ -38,6 +38,7 @@ impl Written {
 
 struct Observed<'a, T> {
     io: T,
+    started: bool,
     written: Written,
     len: usize,
     notify: Option<&'a (dyn Fn(Edge) + Sync)>,
@@ -60,6 +61,10 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Observed<'_, T> {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         let n = ready!(Pin::new(&mut self.io).poll_write(cx, bytes))?;
+        if n > 0 && !self.started {
+            self.started = true;
+            self.notify.unwrap()(Edge::WriteStarted);
+        }
         self.written.advance(&bytes[..n]);
         Poll::Ready(Ok(n))
     }
@@ -87,6 +92,7 @@ pub async fn exchange<T: AsyncRead + AsyncWrite + Unpin>(
 ) -> Outcome<Vec<u8>> {
     let io = Observed {
         io,
+        started: false,
         written: Written::default(),
         len,
         notify: Some(notify),
