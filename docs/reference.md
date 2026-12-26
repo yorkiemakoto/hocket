@@ -40,6 +40,12 @@ Git data encountered during validation and failures to start Git return
 `500 worktree_error`. The `plain` test backend skips Git checks. Provider quotas
 are checked when `llm_wait_ms > 0`.
 
+For commit-message searches such as `:/fix.*bug` and `HEAD^{/fix.*bug}`,
+use Git's extended regular expression syntax. The pattern sees the subject
+and body together, so `.` can match a newline. On Unix, the gix backend
+uses the system POSIX matcher. On other platforms it uses a Rust regex
+fallback, which can differ for platform-specific expressions.
+
 Errors are RFC 9457 problem details with
 `content-type: application/problem+json`:
 

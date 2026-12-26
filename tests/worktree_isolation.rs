@@ -581,6 +581,7 @@ fn commit_search_checks_out_the_matching_revision() {
         for rev in [
             ":/alpha",
             "HEAD^{/beta}^",
+            "HEAD^{/}^",
             "release^{tag}^{/alph[a]}",
             "HEAD^{/!-beta}",
         ] {
@@ -621,6 +622,89 @@ fn shallow_boundary_is_not_a_missing_object() {
                 "{kind:?} {rev}"
             );
         }
+    }
+}
+
+fn version_commit(repo: &Path, date: &str, message: &str, version: &str) {
+    fs::write(repo.join("version.txt"), format!("{version}\n")).unwrap();
+    git(repo, &["add", "version.txt"]);
+    let result = std::process::Command::new("git")
+        .current_dir(repo)
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .args(["commit", "-qm", message])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+async fn assert_search_matches_git(h: &common::Harness, rev: &str) {
+    let expected = git(&h.repo, &["rev-parse", "--verify", "--end-of-options", rev]);
+    let version = git(
+        &h.repo,
+        &["show", &format!("{}:version.txt", expected.trim())],
+    );
+    let mut spec = h.spec_keep(&["cat version.txt"], 0);
+    spec.base_ref = rev.into();
+    let id = h.submit_spec(spec);
+    let task = h.wait(&id, TaskState::Completed).await;
+    let checkout = task.worktree_path.unwrap();
+    assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), expected, "{rev}");
+    let stdout = fs::read_to_string(task.output_dir.unwrap().join("stdout.log")).unwrap();
+    assert!(
+        stdout.lines().any(|line| line == version.trim()),
+        "{rev}: {stdout}"
+    );
+}
+
+#[tokio::test]
+async fn message_patterns_match_the_whole_commit_message() {
+    if !git_available() {
+        return;
+    }
+    for kind in [WorktreeKind::Auto, WorktreeKind::Gix, WorktreeKind::GitCli] {
+        let h = HarnessBuilder::new().worktree_kind(kind).build();
+        version_commit(&h.repo, "1700000000 +0000", "fix older bug 12", "old");
+        version_commit(
+            &h.repo,
+            "1700000100 +0000",
+            "fix latest change\n\nbug 34",
+            "new",
+        );
+        for rev in [":/fix.*bug", "HEAD^{/fix.*bug}", ":/bug [[:digit:]]+"] {
+            assert_search_matches_git(&h, rev).await;
+        }
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn message_search_ties_match_git_for_loose_and_packed_refs() {
+    if !git_available() {
+        return;
+    }
+    for kind in [WorktreeKind::Auto, WorktreeKind::Gix, WorktreeKind::GitCli] {
+        let h = HarnessBuilder::new().worktree_kind(kind).build();
+        for branch in ["red", "green"] {
+            git(&h.repo, &["checkout", "-qb", branch, "main"]);
+            version_commit(
+                &h.repo,
+                "1700000100 +0000",
+                &format!("pick {branch}"),
+                branch,
+            );
+        }
+        git(&h.repo, &["checkout", "-q", "main"]);
+        assert_search_matches_git(&h, ":/pick").await;
+        git(&h.repo, &["pack-refs", "--all", "--prune"]);
+        assert_search_matches_git(&h, ":/pick").await;
+        git(&h.repo, &["checkout", "-q", "green"]);
+        assert_search_matches_git(&h, ":/pick").await;
+        h.shutdown().await;
     }
 }
 

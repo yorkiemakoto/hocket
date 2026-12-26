@@ -280,6 +280,46 @@ async fn message_search_propagates_object_errors_without_panicking() {
     }
 }
 
+#[tokio::test]
+async fn invalid_message_pattern_is_rejected_before_idempotency() {
+    if !common::git_available() {
+        return;
+    }
+    for kind in [WorktreeKind::Gix, WorktreeKind::GitCli, WorktreeKind::Auto] {
+        let h = HarnessBuilder::new().worktree_kind(kind).build();
+        let (base, server) = spawn_server(h.scheduler.clone()).await;
+        let client = http_client();
+        let submit = |spec: &hocket_core::TaskSpec| {
+            client
+                .post(format!("{base}/v1/tasks"))
+                .header("Idempotency-Key", "retry-pattern")
+                .json(spec)
+                .send()
+        };
+        common::git(&h.repo, &["commit", "--allow-empty", "-m", "fix test"]);
+        for rev in [":/(?i)fix", "HEAD^{/(?i)fix}", ":/["] {
+            let mut spec = h.spec(&[], 0);
+            spec.base_ref = rev.into();
+            assert!(
+                matches!(
+                    h.scheduler.submit(spec.clone()),
+                    Err(HocketError::InvalidSpec(_))
+                ),
+                "{kind:?} {rev}"
+            );
+            assert_bad_request(submit(&spec).await.unwrap(), "invalid_spec").await;
+            assert!(h.scheduler.tasks().is_empty());
+            assert_eq!(h.worktrees_root.read_dir().unwrap().count(), 0);
+        }
+        let retry: CreateTaskResponse =
+            submit(&h.spec(&[], 0)).await.unwrap().json().await.unwrap();
+        h.wait(&retry.id, TaskState::Completed).await;
+        assert_eq!(h.scheduler.tasks().len(), 1);
+        server.abort();
+        h.shutdown().await;
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn unreadable_git_metadata_is_rejected_before_admission() {

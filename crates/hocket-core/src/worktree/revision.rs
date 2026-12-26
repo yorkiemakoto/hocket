@@ -9,6 +9,8 @@ use super::{invalid_repo, invalid_revision, HocketError, Result};
 
 mod navigation;
 use navigation::{Navigation, Step};
+mod pattern;
+use pattern::MessagePattern;
 
 pub(super) fn resolve(repo: &Repository, revision: &str) -> Result<ObjectId> {
     let source = Source { repo, revision };
@@ -148,9 +150,14 @@ impl<'a> Source<'a> {
                     id
                 }
                 Step::Peel => self.commit(current.ok_or_else(invalid)?)?.id,
+                // Git treats rev^{/} as the starting commit even on systems
+                // where regcomp rejects an empty expression.
+                Step::Search(pattern, false) if pattern.is_empty() => {
+                    self.commit(current.ok_or_else(invalid)?)?.id
+                }
                 Step::Search(pattern, negated) => {
-                    let regex = regex::bytes::Regex::new(&pattern).map_err(|_| invalid())?;
-                    self.search(current, &regex, negated, boundary)?
+                    let pattern = MessagePattern::compile(&pattern, self.revision)?;
+                    self.search(current, &pattern, negated, boundary)?
                 }
                 Step::Traverse(kind) => {
                     let mut commit = self.commit(current.ok_or_else(invalid)?)?;
@@ -179,7 +186,7 @@ impl<'a> Source<'a> {
     fn search(
         &self,
         start: Option<ObjectId>,
-        regex: &regex::bytes::Regex,
+        pattern: &MessagePattern,
         negated: bool,
         boundary: impl Fn(&ObjectId) -> bool,
     ) -> Result<ObjectId> {
@@ -188,8 +195,11 @@ impl<'a> Source<'a> {
         let mut pending = BinaryHeap::new();
         let mut seen = HashSet::new();
         let mut enqueue = |id: ObjectId, queue: &mut BinaryHeap<_>| -> Result<()> {
-            if seen.insert(id) {
+            if !seen.contains(&id) {
                 if let Some(commit) = self.peel(id)? {
+                    if !seen.insert(commit.id) {
+                        return Ok(());
+                    }
                     let time = commit.time().map_err(|err| self.storage_error(err))?;
                     queue.push((time.seconds, Reverse(seen.len()), commit.id));
                 }
@@ -199,16 +209,8 @@ impl<'a> Source<'a> {
         if let Some(id) = start {
             enqueue(id, &mut pending)?;
         } else {
-            let refs = self
-                .repo
-                .references()
-                .map_err(|err| self.storage_error(err))?;
-            for item in refs.all().map_err(|err| self.storage_error(err))? {
-                let id = item
-                    .and_then(|mut r| r.follow_to_object())
-                    .map_err(|err| self.storage_error(err))?;
-                enqueue(id.detach(), &mut pending)?;
-            }
+            // Git prepends each ref to the starting list, then prepends HEAD
+            // before the stable date sort. This matters for equal timestamps.
             if let Some(id) = self
                 .repo
                 .head()
@@ -217,10 +219,24 @@ impl<'a> Source<'a> {
             {
                 enqueue(id.detach(), &mut pending)?;
             }
+            let refs = self
+                .repo
+                .references()
+                .map_err(|err| self.storage_error(err))?;
+            let mut tips = Vec::new();
+            for item in refs.all().map_err(|err| self.storage_error(err))? {
+                let id = item
+                    .and_then(|mut r| r.follow_to_object())
+                    .map_err(|err| self.storage_error(err))?;
+                tips.push(id.detach());
+            }
+            for id in tips.into_iter().rev() {
+                enqueue(id, &mut pending)?;
+            }
         }
         while let Some((_, _, id)) = pending.pop() {
             let commit = self.commit(id)?;
-            if regex.is_match(commit.message_raw_sloppy()) != negated {
+            if pattern.is_match(commit.message_raw_sloppy())? != negated {
                 return Ok(commit.id);
             }
             if !boundary(&id) {
