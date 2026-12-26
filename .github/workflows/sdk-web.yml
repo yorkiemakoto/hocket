@@ -1,0 +1,46 @@
+name: Web SDK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'sdk/web/**'
+      - '.github/workflows/sdk-web.yml'
+      - 'crates/hocketd/**'
+      - 'crates/hocket-core/**'
+      - 'openapi.json'
+      - 'Cargo.*'
+  pull_request:
+    paths:
+      - 'sdk/web/**'
+      - '.github/workflows/sdk-web.yml'
+      - 'crates/hocketd/**'
+      - 'crates/hocket-core/**'
+      - 'openapi.json'
+      - 'Cargo.*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  web-sdk:
+    name: Web SDK and browser example
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts
+        working-directory: sdk/web
+      - run: npm test
+        working-directory: sdk/web
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p hocketd
+      - run: npm run test:integration
+        working-directory: sdk/web
+      - run: npm run test:browser
+        working-directory: sdk/web
