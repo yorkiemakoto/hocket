@@ -1,5 +1,10 @@
 # Hocket
 
+[![CI status on main](https://github.com/yorkiemakoto/hocket/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/yorkiemakoto/hocket/actions/workflows/ci.yml)
+[![Python SDK status on main](https://github.com/yorkiemakoto/hocket/actions/workflows/sdk-python.yml/badge.svg?branch=main)](https://github.com/yorkiemakoto/hocket/actions/workflows/sdk-python.yml)
+[![Web SDK status on main](https://github.com/yorkiemakoto/hocket/actions/workflows/sdk-web.yml/badge.svg?branch=main)](https://github.com/yorkiemakoto/hocket/actions/workflows/sdk-web.yml)
+[![Apache License 2.0](https://img.shields.io/badge/license-Apache%202.0-23607e)](LICENSE)
+
 **A single-host execution kernel for trusted coding agents.** Run repository
 checks in separate Git worktrees, follow each task and read its logs after
 the checkout is gone.
