@@ -1,59 +1,55 @@
 # Architecture
 
-The axum daemon `hocketd` and the scheduler in `hocket-core` share one
-process. This page follows a task from `POST /v1/tasks` to a terminal
-state and describes the pieces that make it schedulable. Wire formats are in
-[Reference](reference.md); what each piece costs is in
-[Benchmarks](benchmarks.md).
+The [`hocketd` daemon](../crates/hocketd/src/main.rs) and the
+[`hocket-core` scheduler](../crates/hocket-core/src/scheduler.rs) share
+one process. Each task gets a worktree, a record of its state and a
+directory for [outputs](reference.md#task-files). Commands run as child
+processes on the same host. Keep all callers and code in
+[one trust domain](limitations.md#known-limitations).
 
 ## Overview
 
-```
-     POST /v1/tasks       GET /v1/tasks/{id}     GET /metrics
-         |                        |                    |
- +-------v------------------------v--------------------v---------+
- |  hocketd  (axum, 127.0.0.1:8787, no auth)                     |
- +------------------------------+-------------------------------+
-                                |
- +------------------------------v-------------------------------+
- |  TaskScheduler  (memory or local SQLite)                      |
- |    admission loop  ->  task future  ->  state machine         |
- +------+---------------+---------------+---------------+-------+
-        |               |               |               |
- ResourceLedger    Singleflight   WorktreeBackend  CommandExecutor
- cpu + io + llm    in-flight      gix | git-cli     tokio process,
- FIFO semaphores   dedup          | plain         own process group
-        |                              |                   |
- LlmQuotaManager              (linked worktree)     IsolationBackend
- per provider FIFO                                    noop | cgroup
-```
+![The CLI and SDKs send tasks to hocketd and read status and logs. A FIFO scheduler uses memory or SQLite for task records, runs commands in a Git worktree and optionally invokes the mock client.](images/architecture.svg)
+
+*The default Git path. The worktree holds the checkout. The output directory
+holds command logs and, if the model step runs successfully, `llm.txt`.*
 
 ## Task lifecycle
 
-1. `POST /v1/tasks` checks the spec and any active LLM provider. Git backends
-   verify the repository and resolve `base_ref` to a commit before the task
-   enters the queue. This runs on a blocking thread outside the scheduler and
-   idempotency locks. The scheduler rechecks the key and the shutdown flag
-   before storing the task as `Admitted` and queueing it.
-2. The admission loop keeps tasks in FIFO order until a CPU + I/O pair is
-   available. It removes the head and registers its worker under one lock,
-   so cancellation can always find the task.
-3. `Provisioning`: recheck the repository root, resolve the revision again,
-   and create the worktree and output directory. The Git CLI backend uses
-   the same explicit Git directory for revision lookup, checkout and rollback
-   so a disappearing nested repository cannot redirect a task to its parent.
-4. `Running`: run each command through `CommandPolicy`, singleflight and the
-   executor. A non-zero exit or a timeout fails the task.
-5. LLM step (`llm_wait_ms > 0`): move to `SuspendedLlm` and drop the CPU and
-   I/O leases in one snapshot, acquire an LLM stream lease (FIFO), wait the
-   simulated latency, call the client under `llm_timeout`, release the stream,
-   write `llm.txt` while holding no lease at all, then re-acquire CPU and I/O
-   and move back to `Running`. A call that outlives `llm_timeout` is cancelled
-   and fails the task with `LlmTimeout`, freeing the stream.
-6. `Completed`: remove the worktree unless `keep_worktree`, release leases, bump
-   metrics. `Failed`: release every lease and record the error; the worktree is
-   kept for post-mortem. `Cancelled`: reachable from any non-terminal state via
-   `POST /v1/tasks/{id}/cancel`, shutdown or a task deadline.
+1. **Submit.** `POST /v1/tasks` accepts a [task spec](reference.md#http-api).
+   For a new submission the scheduler validates the spec, any active provider
+   and the storage roots. Git backends verify the repository and resolve
+   `base_ref` on a blocking thread outside the scheduler and retry locks.
+   The scheduler checks the key and shutdown flag again before committing
+   `Admitted` and adding the task to the queue.
+2. **Dispatch.** Queued tasks hold no slots. The first task in line needs
+   one CPU and one I/O slot. The scheduler removes it from the queue and
+   registers its worker under one lock so cancellation can find it.
+3. **Provision.** In `Provisioning` the backend rechecks the repository root,
+   resolves the revision again and creates the worktree. Use a commit ID
+   to avoid a moving branch. The Git CLI backend uses the same explicit Git
+   directory for lookup, checkout and rollback so a disappearing nested
+   repository cannot redirect a task to its parent. The scheduler creates
+   a separate output directory.
+4. **Run.** In `Running` each command goes through `CommandPolicy`,
+   [singleflight](#singleflight) and the executor, in order. A nonzero exit
+   or command timeout fails the task. A command that blocks on a network
+   request still occupies both slots.
+5. **Wait if requested.** A positive `llm_wait_ms` adds one [model step](#llm-step)
+   after the commands. The worker releases both slots, enters `SuspendedLlm`
+   and queues for a provider stream. It keeps the worktree, writes the reply
+   after releasing the stream and reacquires both slots to return to `Running`.
+   The daemon uses a mock client for every provider name.
+6. **Finish.** Success removes the worktree unless `keep_worktree` is set.
+   A command or model failure leaves it for inspection. Cancellation can
+   come from the API, shutdown or the task deadline. The worker releases
+   its leases before publishing the terminal state.
+
+![A releases its CPU and I/O slots, B uses them and finishes during A's model wait, then A takes both slots again for cleanup.](images/slot-reuse.svg)
+
+*Illustration with one CPU slot and one I/O slot. B can finish before A.
+The bars show ordering only. [Measure the effect](benchmarks.md#waiting-for-a-model)
+or [try it locally](../README.md#quickstart).*
 
 ## Durable admission and recovery
 
@@ -69,9 +65,7 @@ HTTP and MCP run validation and admission on blocking threads. The scheduler
 serializes the final key check, commit and publication. It reserves admission
 under the lifecycle lock, releases that lock for the transaction and only
 then publishes to the registry and FIFO. Shutdown waits for a reserved
-admission. Client disconnects cannot interrupt publication. A future queue
-limit (#6) belongs at that reservation point after replay lookup, with the
-reservation released on rollback.
+admission. Client disconnects cannot interrupt publication.
 
 Each worker commits `Provisioning` before creating a checkout and commits
 `Running` before commands. It checkpoints suspension, resumption and terminal
@@ -89,7 +83,12 @@ transaction before starting the loop. Unexpired, pristine `Admitted` rows
 rejoin the FIFO with the remaining original budget. Expired ones become
 `Cancelled`. Provisioning checks the current provider and source again.
 A crash between commit and HTTP response can therefore leave a valid
-accepted task. Retry with the original key to find it.
+accepted task. Retry with the original key and spec to find it.
+
+Recovery marks interrupted work from `Provisioning` onward as `Failed`
+with an unknown outcome. It preserves terminal records. Inspect surviving
+processes, checkouts and external effects before starting replacement work.
+See [restart behavior](reference.md#durable-tasks).
 
 ## Worktree cleanup
 
@@ -142,28 +141,33 @@ to finish, including when the server returns an error.
 
 ## LLM step
 
-The scheduler owns the simulated model latency: `llm_wait_ms` is applied while
-the task holds its stream lease, before `LlmClient::complete` is called, so no
-client implements the wait itself. The call is bounded by
-`SchedulerConfig::llm_timeout` (daemon flag `--llm-timeout-ms`); when it
-elapses the call future is dropped, the task fails with `LlmTimeout` and the
-stream goes back to the ledger, so a hung client cannot hold a stream forever.
+Watch `status.leases` on the [event stream](reference.md#submit-and-follow-a-task).
+Several snapshots can have the same `suspended_llm` state.
 
-The stream lease is released before `llm.txt` is written, so no lease at all is
-held during file I/O. Every state change is published together with the lease
-summary in a single `TaskStore` snapshot, so a reader of the API or
-`/metrics` never sees a state that disagrees with the leases: a suspended task
-holds no compute slot, a terminal task holds nothing, and a stream lease only
-exists inside the LLM step.
+| Phase | CPU and I/O | Provider stream |
+| --- | --- | --- |
+| Waiting in the provider FIFO | Released | Waiting |
+| Simulated delay and client call | Released | One |
+| Writing `llm.txt` | Released | Released |
+| Back in `running` for cleanup | One each | Released |
+
+The scheduler applies `llm_wait_ms` before `LlmClient::complete`. Only
+the call is subject to `--llm-timeout-ms`. On expiry the scheduler drops
+the call future, frees the stream and fails the task with `LlmTimeout`.
+Use `--task-timeout-ms` to include queueing and the simulated delay.
+
+Each task snapshot pairs the state with its lease summary. [Metrics](reference.md#metrics)
+sample the whole scheduler independently. Compare `llm_providers` usage
+and waiters with `suspended_tasks` to see whether a stream quota is full.
 
 ## Ledger
 
-`ResourceLedger` owns two FIFO semaphores (CPU, I/O) and the per-provider
-`LlmQuotaManager`. Every acquire returns an RAII `Lease`; dropping it releases
-the slot. A released slot is handed directly to the oldest waiter, so queueing
-is FIFO and cancellation safe: a waiter that disappears before it turns its
-grant into a lease passes the grant on instead of leaking it. `try_acquire`
-fails while waiters exist, which keeps the queue honest.
+`ResourceLedger` owns two FIFO semaphores (CPU and I/O) and the per-provider
+`LlmQuotaManager`. A lease is a claim on one slot. Dropping the Rust `Lease`
+returns that slot to the oldest waiter. If the waiter disappears before
+accepting the grant, the next waiter gets it. `try_acquire` fails while
+any waiter is queued. Slots control scheduler concurrency. A child process
+can still use multiple cores.
 
 ## Singleflight
 
@@ -187,26 +191,12 @@ See [Benchmarks](benchmarks.md) for what the key costs.
 | Trait | Implementations |
 | --- | --- |
 | `WorktreeBackend` | `GixBackend` (gix 0.91, feature `worktree-mutation`, preferred), `GitCliBackend` (fallback), `PlainWorktreeBackend` (test double), `FallbackWorktreeBackend` (gix, then git CLI) |
-| `CommandExecutor` | `TokioCommandExecutor`: a command with no shell syntax is exec'd directly as argv, anything else runs through `sh -c`; own process group, group kill on timeout or cancellation, output appended to `stdout.log` / `stderr.log` |
+| `CommandExecutor` | `TokioCommandExecutor` runs simple commands directly and uses `sh -c` for shell syntax. Each process group uses the [task environment](reference.md#command-environment) |
 | `IsolationBackend` | `NoopBackend` (default) and experimental `cgroup` process tracking [without resource limits or task cleanup](limitations.md#known-limitations) |
-| `LlmClient` | `MockLlmClient` returns a canned completion (`with_latency` models a slow client); the simulated `llm_wait_ms` is applied by the scheduler; a real HTTP client exists only as the `http-llm` feature skeleton and sends nothing |
-| `CommandPolicy` | `AllowAllPolicy` by default; the seam for a `brush-parser` based policy |
+| `LlmClient` | `MockLlmClient` returns a canned response. `with_latency` simulates a slow client. The `http-llm` stub sends no traffic |
+| `CommandPolicy` | `AllowAllPolicy` permits every command by default |
 
 ## State machine
-
-```
-  Admitted --> Provisioning --> Running --> Completed
-     |             |            |   ^
-     |             |            |   | resume: re-acquire cpu + io
-     |             |            v   |
-     |             |        SuspendedLlm
-     |             |            |
-     +-------------+------------+--> Failed
-
-  Running --> SuspendedTool --> Running        (reserved, see limitations)
-
-  Any non-terminal state --> Cancelled
-```
 
 | From | To |
 | --- | --- |
@@ -216,7 +206,8 @@ See [Benchmarks](benchmarks.md) for what the key costs.
 | `SuspendedLlm` | `Running`, `Cancelled`, `Failed` |
 | `SuspendedTool` | `Running`, `Cancelled`, `Failed` |
 
-`Completed`, `Failed` and `Cancelled` are terminal. Anything else is rejected
-with `InvalidTransition`.
+`SuspendedTool` is [reserved](limitations.md#known-limitations). No current
+worker enters it. `Completed`, `Failed` and `Cancelled` are terminal.
+The state machine rejects any other transition with `InvalidTransition`.
 
 Back to the [README](../README.md).

@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="344" viewBox="0 0 640 344"
+     role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, sans-serif"
+     font-size="23" fill="#172f48">
+  <title id="title">Measured batch wall time for a 200 ms wait per task</title>
+  <desc id="desc">On two CPU and two I/O slots, a mock wait releases slots while
+    a sleep command holds them. For eight tasks, release took 205 milliseconds
+    and hold took 819. For 32 tasks, release took 207 and hold took 3274.
+    One batch per case in benchmark run 51965956543.</desc>
+  <rect x="1" y="1" width="638" height="342" rx="20" fill="#f5f8fc" stroke="#c2cfdd" stroke-width="2"/>
+  <text x="24" y="43" font-size="27" font-weight="bold">Batch wall time (ms)</text>
+  <text x="616" y="42" text-anchor="end" fill="#395570">200 ms wait per task</text>
+  <path d="M24 62H616" stroke="#c2cfdd" stroke-width="2"/>
+
+  <!-- report.md section 3, run 51965956543. Common zero, 0.12 px per ms. -->
+  <g id="scale" fill="#395570" text-anchor="middle">
+    <path d="M156 106V318" stroke="#8196ad" stroke-width="2"/>
+    <path d="M276 106V318 M396 106V318 M516 106V318" stroke="#c2cfdd" stroke-width="1.5"/>
+    <text x="156" y="95">0</text>
+    <text x="276" y="95">1000</text>
+    <text x="396" y="95">2000</text>
+    <text x="516" y="95">3000</text>
+  </g>
+
+  <g id="eight-tasks">
+    <text x="24" y="95" font-weight="bold">8 tasks</text>
+    <g fill="#006e61">
+      <text x="24" y="140">Release</text>
+      <rect x="156" y="119" width="24.6" height="26"/>
+      <text x="192" y="140" font-weight="bold">205</text>
+    </g>
+    <g fill="#395570">
+      <text x="24" y="182">Hold</text>
+      <rect x="156" y="161" width="98.28" height="26"/>
+      <text x="266" y="182" font-weight="bold">819</text>
+    </g>
+  </g>
+  <g id="thirty-two-tasks">
+    <text x="24" y="224" font-weight="bold">32 tasks</text>
+    <g fill="#006e61">
+      <text x="24" y="269">Release</text>
+      <rect x="156" y="248" width="24.84" height="26"/>
+      <text x="192" y="269" font-weight="bold">207</text>
+    </g>
+    <g fill="#395570">
+      <text x="24" y="311">Hold</text>
+      <rect x="156" y="290" width="392.88" height="26"/>
+      <text x="561" y="311" font-weight="bold">3274</text>
+    </g>
+  </g>
+</svg>

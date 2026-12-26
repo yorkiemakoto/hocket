@@ -1,160 +1,103 @@
 # Hocket
 
-**A single-host execution kernel for cloud agents.** One agent task is one
-schedulable unit that owns an isolated git worktree, shell execution with
-persisted output, singleflight de-duplication of commands, a per-provider LLM
-stream quota, and suspend/resume state.
+**A single-host execution kernel for trusted coding agents.** Run repository
+checks in separate Git worktrees, follow each task and read its logs after
+the checkout is gone.
 
-Agents spend most of their wall clock waiting on a model, not on the CPU.
-Hocket keeps CPU and I/O quota for the moments a task actually works: when a
-task calls a model it moves to `SuspendedLlm`, drops its CPU and I/O leases,
-and keeps only its worktree and its LLM stream lease. Another task can use the
-freed slots immediately.
+[Quickstart](#quickstart) · [HTTP API](docs/reference.md#http-api) · [CLI](docs/reference.md#cli) · [Web SDK](sdk/web/README.md) · [Python SDK](sdk/python/README.md) · [Benchmarks](docs/benchmarks.md)
 
-> **Status: MVP.** Runnable, tested and deliberately small. It is not a
-> production kernel. It lacks authentication and container or VM isolation
-> by default. See [Known limitations](docs/limitations.md).
+Each running task takes one CPU slot and one I/O slot. When its commands
+finish, the optional model step uses a separate stream quota per provider.
+The task keeps its worktree and releases both slots so another task can
+start while it waits for a reply.
 
-## Why
+![Illustration of one CPU and I/O pair passing from A to B during A’s mock model wait, then back to A for cleanup.](docs/images/slot-reuse.svg)
 
-A container-per-task design reserves CPU, memory and disk for a task's whole
-lifetime, including the long, idle wait on a model. On one machine that caps
-concurrency at the number of slots, however little work those tasks do.
+*One CPU slot and one I/O slot. Task B can finish while A waits for the
+mock model.*
 
-Hocket inverts the reservation:
-
-- **While a task works** it holds one CPU slot and one I/O slot from a FIFO
-  ledger, plus its own linked git worktree.
-- **While a task waits on a model** it releases both compute slots, keeps its
-  worktree and takes one LLM stream lease from a per-provider quota.
-- **While a task waits in the admission queue** it holds nothing at all.
-
-The scheduler in `hocket-core` runs inside `hocketd`. Git worktrees separate
-checkouts and a ledger with RAII leases enforces quotas. Task state lives in
-memory by default. Enable [SQLite storage](docs/reference.md#durable-tasks)
-to retain tasks and retry keys across restarts on a single host.
-
-## What that buys
-
-Measured on a GitHub Actions hosted runner: `ubuntu-26.04` (Ubuntu 26.04.1 LTS)
-x86_64, 4 logical cores, git 2.56.1, release build, one full run
-([run 51831675354](https://github.com/yorkiemakoto/hocket/actions/runs/51831675354)).
-Numbers are machine specific; re-run the suite on yours.
-
-| Measurement | Result |
-| --- | --- |
-| 32 tasks, 2 CPU slots, 200 ms model wait | 210 ms suspending vs 3249 ms holding the slot: **15.51x** |
-| 256 tasks suspended at once | 0 CPU and 0 I/O slots held, 2.9 KiB resident memory per task, 128 tasks per CPU slot |
-| New task, gix worktree | 2.6 ms p50 end to end (create 0.9 ms, remove 0.9 ms) |
-
-Suspending is the whole point: the slots are only held while a task works, so
-the gap grows with the number of waiting tasks, not with the work. Full numbers
-and method in [Benchmarks](docs/benchmarks.md); Hocket next to Monty, WASI,
-Pyodide and containers in [Comparison](docs/comparison.md).
-
-## How it compares
-
-Hocket is a task kernel, not a code sandbox: it runs commands with the
-privileges of the daemon user on the host filesystem, so these rows compare
-start latency, agent-run latency, suspend cost and density, not containment.
-Same host and build as the table above.
-
-| Option | New workspace | Ten commands | Suspend + resume | Per waiting worker |
-| --- | --- | --- | --- | --- |
-| OSS Monty 1.7.0, pool open, back to back | 0.07 ms | 0.49 ms | 0.06 ms | 1 worker, 19.8 MiB RSS |
-| OSS Monty 1.7.0, pool idle 1 s | 0.41 ms | 0.49 ms | 0.06 ms | 1 worker, 19.8 MiB RSS |
-| OSS Monty 1.7.0, new pool | 1.5 ms | 0.49 ms | 0.06 ms | 1 worker, 19.8 MiB RSS |
-| Hocket, plain workspace | 1.7 ms | 6 ms | 0.2 µs | 1 worktree dir, RSS in noise |
-| Hocket, gix worktree | 3.9 ms | 7 ms | 0.2 µs | 1 worktree dir, RSS in noise |
-| `python3` subprocess, no isolation | 8.4 ms | 84 ms (10 x p50) | n/a | 1 process |
-| WASI, wasmtime 48.0.0, CPython 3.15.3 on WASI | 21.3 ms | 204 ms | n/a | none: 1 instance per command |
-| podman 5.7.0 (`alpine:latest`) | 82 ms | 830 ms | not measured | 1 container per sandbox |
-| Pyodide 0.28.2 on Node v24.24.0 | 987 ms | 5.1 ms | n/a | 1 Node process, 167 MiB RSS |
-
-Read this as a trade, not a ranking. Hocket and a plain `python3` subprocess
-are the only rows that do not contain the code they run, and they are the
-only rows that start in about one process spawn. Everything that isolates pays
-for it in start latency, in memory per waiting worker, or in both. Hocket's ten
-commands include creating its workspace, so that column is not the same shape
-as the competitor rows.
-
-Method, the numbers published by others and the sources:
-[Comparison](docs/comparison.md). `hocket-bench --only compare` reproduces it;
-`scripts/bench-tools.sh` installs the competitor toolchains.
+> **Use one trust domain.** Keep `hocketd` on loopback. Anyone with access
+> can run commands as the daemon user. There is no authentication, sandbox
+> or enforced CPU or memory limit. The daemon simulates model calls with a
+> mock client. See [operating limits](docs/limitations.md).
 
 ## Quickstart
 
-Building requires stable Rust (edition 2021, developed against 1.100), a C
-compiler for bundled SQLite and `git` on `PATH`.
+To try the example above on Linux or macOS, you need stable Rust with
+Cargo, a C compiler for bundled SQLite, Git, curl and jq. No model
+credentials are needed.
 
-```bash
-cargo build --workspace
+**Terminal 1** — build from source and leave the daemon running.
 
-# terminal 1: the daemon
-cargo run -p hocketd -- \
-  --addr 127.0.0.1:8787 \
-  --worktrees-root .hocket/worktrees \
-  --outputs-root .hocket/outputs \
-  --cpu-slots 4 --io-slots 2 --llm-provider mock=2
-
-# terminal 2: submit a task, then inspect it
-cargo run -p hocket-cli -- submit \
-  --repo /path/to/repo --base HEAD \
-  --command "echo hello" \
-  --llm-provider mock --llm-wait-ms 500
-cargo run -p hocket-cli -- status <id>
-cargo run -p hocket-cli -- metrics
+```sh
+git clone https://github.com/yorkiemakoto/hocket.git
+cd hocket
+cargo build --locked -p hocketd -p hocket-cli
+umask 077
+RUST_LOG=info ./target/debug/hocketd --cpu-slots 1 --io-slots 1
 ```
 
-The same task over HTTP:
+**Terminal 2** — once you see `hocketd listening`, open the same `hocket`
+directory. Paste the block together so you can inspect A during its wait.
 
-```bash
-curl -s -X POST localhost:8787/v1/tasks -H 'content-type: application/json' -d '{
-  "repo": "/path/to/repo",
-  "base_ref": "HEAD",
-  "commands": ["echo hello"],
-  "llm_provider": "mock",
-  "llm_wait_ms": 500,
-  "keep_worktree": false
-}'
-curl -s localhost:8787/openapi.json
+```sh
+base=http://127.0.0.1:8787
+id=$(./target/debug/hocket submit --repo . --command 'echo hello from A' \
+  --llm-wait-ms 5000 | jq -er .id)
+./target/debug/hocket submit --repo . --command 'echo hello from B' --wait
+./target/debug/hocket status "$id" | jq '.status | {state, leases}'
+curl -fsS "$base/v1/tasks/$id/logs/stdout"
 ```
 
-`POST /v1/tasks` returns `202 Accepted` with a `Location` header and
-`{"id", "state"}`; send an `Idempotency-Key` header to make retries safe. The
-machine-readable contract lives in [`openapi.json`](openapi.json), served by the
-daemon at `/openapi.json`.
+B should print `"state": "completed"` while A still shows `suspended_llm`,
+`cpu: false`, `io: false` and one `mock` stream. The log ends with
+`hello from A`. If both finished, increase the wait and try again.
 
-For restart-safe submissions, add `--database .hocket/tasks.db` on every
-daemon start, from the same directory. Use a private local directory and
-one daemon per database. After a crash, only unstarted tasks resume.
-Check interrupted tasks for external effects before submitting new work.
+After five seconds, run `./target/debug/hocket status "$id"` again to see
+A complete. Stop the daemon with Ctrl-C.
 
-A task with `llm_wait_ms: 0` skips the LLM step entirely: no suspension, no
-stream quota. Outputs land in `<outputs-root>/<task-id>/`:
+## How it works
 
-```
-stdout.log   one section per command, with exit code and duration
-stderr.log   the same sections for standard error
-llm.txt      the model response, when the task took an LLM step
-home/        task-local HOME, created when a command runs
-```
+![CLI and SDKs submit tasks to hocketd. Its scheduler records task state, runs commands in a Git worktree and optionally waits on a provider stream. Logs and replies go to a separate output directory.](docs/images/architecture.svg)
 
-Commands start with a fixed `PATH`, a task-local `HOME` and `LANG=C`.
-See [Command environment](docs/reference.md#command-environment) for details
-on using tools and scripts that rely on user settings.
+*One daemon owns the scheduler. [Follow a task](docs/architecture.md)
+from admission to cleanup.*
+
+- **Commands** start with a [minimal environment](docs/reference.md#command-environment)
+  and a task-local `HOME`. Keep [worktrees and outputs](docs/reference.md#task-files)
+  in separate directories.
+- **Model waits** occur after all commands. `--llm-wait-ms 0` skips the step.
+  A command that sleeps or calls a model itself still holds both slots.
+- **Restarts** discard in-memory history and retry keys by default.
+  [`--database`](docs/reference.md#durable-tasks) retains them in SQLite.
+  After a crash, Hocket requeues only unstarted tasks whose deadlines have
+  not passed. Check interrupted work for external effects before retrying.
+
+## How it compares
+
+In one synthetic batch of 32 tasks, releasing slots let all 32 waits
+overlap. The batch finished in **207 ms**. Holding slots took **3274 ms**.
+
+![Batch wall time in milliseconds, mock wait versus a sleep command. For 8 tasks, 205 versus 819. For 32 tasks, 207 versus 3274.](docs/images/wait-batches.svg)
+
+*[One GitHub Actions run](https://github.com/yorkiemakoto/hocket/actions/runs/51965956543)
+with two CPU and two I/O slots, a 200 ms wait per task and enough streams
+for every task. Release uses the mock model. Hold runs `sleep` and includes
+process overhead. Timings apply to this workload only.*
+
+[Measurements and reproduction](docs/benchmarks.md) ·
+[Comparing runtimes and isolation boundaries](docs/comparison.md)
 
 ## Documentation
 
-| Document | What it covers |
+| I want to… | Start here |
 | --- | --- |
-| [Architecture](docs/architecture.md) | Daemon and scheduler, task lifecycle, ledger, singleflight, pluggable backends, state machine |
-| [Reference](docs/reference.md) | v1 HTTP API and OpenAPI contract, MCP endpoint, metrics snapshot, `hocket` CLI, daemon flags |
-| [Benchmarks](docs/benchmarks.md) | How to run the suite and the numbers it produced |
-| [Comparison](docs/comparison.md) | Hocket next to Monty, WASI, Pyodide and containers |
-| [Known limitations and roadmap](docs/limitations.md) | What the MVP does not do, and what comes next |
-| [Contributing](CONTRIBUTING.md) | Workspace layout, build, tests, CI, how to send a change |
+| Watch or cancel a task in the browser | [Web example](sdk/web/README.md#run-the-browser-example) |
+| Check a commit from an async script | [Python example](sdk/python/README.md#run-an-agent-script) |
+| Submit over HTTP or integrate a tool | [curl walkthrough](docs/reference.md#submit-and-follow-a-task) · [OpenAPI](openapi.json) · [MCP](docs/reference.md#mcp) |
+| Operate a local daemon | [Flags](docs/reference.md#daemon-flags) · [Metrics](docs/reference.md#metrics) · [Recovery](docs/reference.md#durable-tasks) · [Limitations](docs/limitations.md) |
+| Work on Hocket | [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md) |
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+[Apache-2.0](LICENSE)

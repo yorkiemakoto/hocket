@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="492" viewBox="0 0 640 492"
+     role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, sans-serif"
+     font-size="23" fill="#172f48">
+  <title id="title">One task through hocketd</title>
+  <desc id="desc">The CLI and SDKs submit tasks and read status and logs over HTTP.
+    The FIFO scheduler records state in memory or with SQLite. Commands run in a
+    Git worktree using CPU and I/O slots. An optional mock model step uses a stream
+    instead. Command logs and the model reply go to the task's output directory.</desc>
+  <rect x="1" y="1" width="638" height="490" rx="20" fill="#f5f8fc" stroke="#c2cfdd" stroke-width="2"/>
+
+  <g id="clients" font-weight="bold" font-size="25">
+    <g fill="none" stroke="#23607e" stroke-width="2.7" stroke-linejoin="round" stroke-linecap="round">
+      <rect x="49" y="23" width="32" height="25" rx="5"/>
+      <path d="m56 31 5 5-5 5m10 0h7"/>
+      <rect x="205" y="23" width="32" height="25" rx="5"/>
+      <path d="M206 31h30m-23-4h1"/>
+      <path d="m434 27-10 9 10 9m20-18 10 9-10 9m-7-22-6 26"/>
+    </g>
+    <text x="94" y="45">CLI</text>
+    <text x="250" y="45">Web SDK</text>
+    <text x="476" y="45">Python SDK</text>
+    <path d="M24 68H616" stroke="#c2cfdd" stroke-width="2"/>
+  </g>
+
+  <g id="requests" fill="#395570">
+    <path d="M110 70v44m-8-8 8 8 8-8M370 117V73m-8 8 8-8 8 8"
+          stroke="#395570" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    <text x="132" y="101">Submit task</text>
+    <text x="392" y="101">Status and logs</text>
+  </g>
+
+  <g id="daemon">
+    <rect x="16" y="120" width="608" height="296" rx="15" fill="#172f48"/>
+    <text x="36" y="157" font-size="28" font-weight="bold" fill="#fff">hocketd</text>
+    <text x="604" y="156" text-anchor="end" fill="#e1ebf5">HTTP API  ·  optional MCP</text>
+
+    <g id="scheduler" text-anchor="middle">
+      <rect x="32" y="176" width="262" height="86" rx="10" fill="#fff"/>
+      <text x="163" y="211" font-size="25" font-weight="bold">FIFO scheduler</text>
+      <text x="163" y="243" fill="#395570">Slot allocation</text>
+      <rect x="346" y="176" width="262" height="86" rx="10" fill="#fff"/>
+      <text x="477" y="211" font-size="25" font-weight="bold">Task records</text>
+      <text x="477" y="243" fill="#395570">Memory or SQLite</text>
+    </g>
+
+    <g id="steps" text-anchor="middle">
+      <rect x="32" y="304" width="262" height="94" rx="10" fill="#d2f5eb"/>
+      <text x="163" y="342" fill="#00594f" font-weight="bold" font-size="25">Run commands</text>
+      <text x="163" y="375" fill="#00594f">Git worktree</text>
+      <rect x="346" y="304" width="262" height="94" rx="10" fill="#e9e5ff"/>
+      <text x="477" y="342" fill="#443985" font-weight="bold" font-size="25">Optional wait</text>
+      <text x="477" y="375" fill="#443985">Mock stream</text>
+    </g>
+
+    <path d="M303 219h34m-7-7 7 7-7 7m-20-14-7 7 7 7
+             M163 269v27m-7-7 7 7 7-7
+             M303 351h34m-7-7 7 7-7 7"
+          fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <g id="outputs" text-anchor="middle">
+    <path d="M163 419v22m-7-7 7 7 7-7M477 419v22m-7-7 7 7 7-7"
+          fill="none" stroke="#395570" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="163" y="473" font-weight="bold" fill="#00594f">stdout.log · stderr.log</text>
+    <text x="477" y="473" font-weight="bold" fill="#443985">llm.txt</text>
+  </g>
+</svg>
