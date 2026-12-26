@@ -56,5 +56,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Require Git for repository tests
+        run: git --version
       - name: Test
         run: cargo test --all --locked
+      - name: Test with all features
+        run: cargo test --workspace --all-features --locked
+      - name: Build Rust docs with all features
+        run: cargo doc --workspace --all-features --no-deps --locked
