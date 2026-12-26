@@ -9,11 +9,23 @@ publish = false
 [lib]
 path = "src/lib.rs"
 
+[features]
+deepseek-live = ["dep:tokio-native-tls"]
+
+[dependencies]
+tokio-native-tls = { version = "0.3", optional = true }
+
 [dev-dependencies]
 async-trait = "0.1"
+axum = "0.8.4"
 hocket-core.workspace = true
 hocketd.workspace = true
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+nix = { version = "0.32.0", features = ["resource"] }
 reqwest = { version = "0.13.3", default-features = false, features = ["json"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tempfile = "3.27.0"
 tokio = { version = "1.53.4", features = ["full"] }
@@ -34,6 +46,14 @@ path = "../../tests/llm_quota_queue.rs"
 [[test]]
 name = "llm_step_leases"
 path = "../../tests/llm_step_leases.rs"
+
+[[test]]
+name = "deepseek_workflow"
+path = "../../tests/deepseek_workflow.rs"
+
+[[test]]
+name = "deepseek_scale"
+path = "../../tests/deepseek_scale.rs"
 
 [[test]]
 name = "worktree_isolation"
