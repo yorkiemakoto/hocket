@@ -29,7 +29,7 @@ pub fn git_available() -> bool {
         .unwrap_or(false)
 }
 
-fn git(repo: &Path, args: &[&str]) {
+pub fn git(repo: &Path, args: &[&str]) {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -120,7 +120,10 @@ impl Harness {
         self.scheduler
             .wait_for_state(id, state, WAIT)
             .await
-            .unwrap_or_else(|err| panic!("waiting for {id} to reach {state}: {err}"))
+            .unwrap_or_else(|err| {
+                let cause = self.scheduler.task(id).and_then(|task| task.error);
+                panic!("waiting for {id} to reach {state}: {err} (task error {cause:?})")
+            })
     }
 
     /// Stop the scheduler.

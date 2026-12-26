@@ -50,6 +50,23 @@ state and describes the pieces that make it schedulable. Wire formats are in
    kept for post-mortem. `Cancelled`: reachable from any non-terminal state via
    `POST /v1/tasks/{id}/cancel`, shutdown or a task deadline.
 
+## Worktree cleanup
+
+Each backend locks `.hocket-owners/<task-id>` under the worktree root while
+creating or removing a task directory. The lock covers rollback even if Git
+deletes the checkout before reporting an error. A failed add only reconciles
+the attempted destination. On Unix, gix backends lock the common Git directory
+while preparing a registration so another task cannot read a partially written
+link. On other platforms this coordination is process-local. The backends
+release this lock before checking out files.
+
+The file retains a random ID after creation. Hocket writes the same ID to
+`.hocket-owner` in the linked worktree's private Git directory, or inside the
+task directory for the plain backend. Removal checks both IDs and, for Git,
+the links in both directions. This also works after a daemon restart. If a
+worktree was created before these markers existed, or its metadata is missing
+or inconsistent, Hocket leaves it for manual inspection and cleanup.
+
 ## Command execution
 
 The scheduler passes the task id to the executor as the isolation scope.
@@ -126,7 +143,7 @@ See [Benchmarks](benchmarks.md) for what the key costs.
 | --- | --- |
 | `WorktreeBackend` | `GixBackend` (gix 0.91, feature `worktree-mutation`, preferred), `GitCliBackend` (fallback), `PlainWorktreeBackend` (test double), `FallbackWorktreeBackend` (gix, then git CLI) |
 | `CommandExecutor` | `TokioCommandExecutor`: a command with no shell syntax is exec'd directly as argv, anything else runs through `sh -c`; own process group, group kill on timeout or cancellation, output appended to `stdout.log` / `stderr.log` |
-| `IsolationBackend` | `NoopBackend` (default) and a `cgroup` feature skeleton |
+| `IsolationBackend` | `NoopBackend` (default) and experimental `cgroup` process tracking [without resource limits or task cleanup](limitations.md#known-limitations) |
 | `LlmClient` | `MockLlmClient` returns a canned completion (`with_latency` models a slow client); the simulated `llm_wait_ms` is applied by the scheduler; a real HTTP client exists only as the `http-llm` feature skeleton and sends nothing |
 | `CommandPolicy` | `AllowAllPolicy` by default; the seam for a `brush-parser` based policy |
 

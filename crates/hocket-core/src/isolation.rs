@@ -30,8 +30,11 @@ impl IsolationBackend for NoopBackend {
     }
 }
 
-/// cgroup v2 skeleton. Compiles everywhere, only works where cgroup v2 is
-/// mounted; enabled by the cgroup feature.
+/// Experimental cgroup v2 process tracking. Resource isolation is unimplemented.
+///
+/// Each command prepares its task directory and attaches the child after spawn.
+/// This backend does not enable controllers, set CPU or memory limits, or remove
+/// the directory at task end. It requires a writable cgroup v2 mount.
 #[cfg(feature = "cgroup")]
 #[derive(Debug, Clone)]
 pub struct CgroupBackend {
