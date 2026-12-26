@@ -35,8 +35,6 @@ Numbers are machine specific; re-run the suite on yours.
 | New task, git CLI worktree | 7.1 ms p50 end to end (create 4.3 ms, remove 1.3 ms) |
 | New task, plain directory | 1.7 ms p50 end to end (create 0.02 ms) |
 | One command (trivial) | 0.47 ms p50, 0.50 ms p95 |
-| Singleflight key, git worktree | 2.4 ms p50, 3.0 ms p95 (only a shared workspace pays it) |
-| Singleflight key, no git | 0.8 ms p50 (one failed spawn, then the fallback key) |
 | Suspend + resume cycle | 0.2 µs p50, 1.3 µs max |
 | 32 tasks, 200 ms model wait, 2 CPU slots | 210 ms suspending vs 3249 ms holding the slot: **15.51x** |
 | 8 tasks, same workload | 203 ms vs 811 ms: 4.00x |
@@ -51,12 +49,11 @@ Three things the numbers say:
   32 tasks finish in 210 ms because the slots are only held while a task works.
   Pinning a slot for the task's lifetime costs 3249 ms. The gap grows with the
   number of waiting tasks, not with the work.
-- **The de-duplication key costs more than a cheap command, so a task that owns
-  its worktree skips it.** Computing it spawns `git rev-parse` and `git status`
-  per command: 2.4 ms against 0.47 ms for a trivial command, a 5.22x overhead
-  that only a shared workspace can ever recover. Session reuse wins 1.26x on
-  plain worktrees and 4.38x on gix worktrees for ten trivial commands, and the
-  gix figure moves with worktree creation cost from run to run.
+- **Only shared workspaces need a state check.** The run above predates
+  in-process hashing. The old git CLI check took 2.4 ms p50 in a repository
+  and 0.8 ms in a plain directory. The `run` scenario now measures both
+  paths with `gix`. The `start` scenario and the ten-command sessions use
+  task-owned worktrees and skip this check.
 - **A task now starts in about one process spawn plus its workspace.** A gix
   worktree is created in 0.9 ms and a full task takes 2.6 ms; the rest is the
   process spawn and output persistence. That is the tier of Monty's "new pool"

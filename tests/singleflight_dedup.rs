@@ -2,8 +2,8 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{wait_until, CountingExecutor, HarnessBuilder, WAIT};
-use hocket_core::{NoopBackend, TaskState, TokioCommandExecutor};
+use common::{wait_until, CountingExecutor, HarnessBuilder, SharedWorktree, WAIT};
+use hocket_core::{GitCliBackend, NoopBackend, TaskState, TokioCommandExecutor, WorktreeBackend};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn singleflight_dedup() {
@@ -50,5 +50,51 @@ async fn singleflight_dedup() {
         assert!(stdout.contains("shared-work"), "stdout.log: {stdout}");
     }
 
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_git_workspace_only_joins_commands_with_matching_state() {
+    if !common::git_available() {
+        eprintln!("SKIPPED: git is not available");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = common::init_repo(dir.path());
+    let linked = GitCliBackend::new(dir.path().join("worktrees"))
+        .expect("backend")
+        .create(&repo, "HEAD", "shared")
+        .expect("linked worktree");
+    let executor = CountingExecutor::gated(
+        Arc::new(TokioCommandExecutor::new(Arc::new(NoopBackend))),
+        Arc::new(tokio::sync::Semaphore::new(0)),
+    );
+    let harness = HarnessBuilder::new()
+        .without_repo()
+        .worktree(SharedWorktree::new(linked.join("nested")))
+        .executor(executor.clone())
+        .build();
+
+    let first = harness.submit(&["true"], 0);
+    wait_until(|| executor.runs() == 1, WAIT, "first leader").await;
+
+    // The first leader is still running. A change outside the shared cwd
+    // must split off a new leader, which the next identical call can join.
+    std::fs::write(linked.join("README.md"), "changed").expect("edit tracked file");
+    let second = harness.submit(&["true"], 0);
+    let third = harness.submit(&["true"], 0);
+    let metrics = harness.scheduler.metrics();
+    wait_until(
+        || executor.runs() as u64 + metrics.singleflight_hits() == 3,
+        WAIT,
+        "all commands to run or join",
+    )
+    .await;
+    assert_eq!(executor.runs(), 2);
+    assert_eq!(metrics.singleflight_hits(), 1);
+    executor.release(2);
+    for id in [&first, &second, &third] {
+        harness.wait(id, TaskState::Completed).await;
+    }
     harness.shutdown().await;
 }

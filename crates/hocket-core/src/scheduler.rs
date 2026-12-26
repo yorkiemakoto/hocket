@@ -507,11 +507,8 @@ impl TaskScheduler {
         output_dir: &Path,
     ) -> Result<()> {
         self.inner.backends.policy.check(command)?;
-        // The state hash only separates two in-flight calls that could join
-        // each other, and a join needs the same workspace path. A worktree
-        // named after this task's id cannot be handed to a second task, so
-        // nothing can join it and the git spawns behind the hash would be
-        // pure latency. A shared workspace keeps paying for the hash.
+        // Only tasks sharing a workspace can join each other. Skip the
+        // status scan when the task owns its worktree.
         let state_hash = if owns_worktree(worktree, id) {
             None
         } else {
