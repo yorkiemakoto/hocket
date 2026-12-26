@@ -134,3 +134,25 @@ test("preserves non-JSON failures without retrying a submission", async t => {
   });
   assert.equal(fetch.mock.callCount(), 1);
 });
+
+test("only exposes JSON matching ProblemDetails while keeping the HTTP status and body", () => {
+  const valid = { type: "about:blank", title: "Unavailable", status: 503, detail: "upstream unavailable" };
+  for (const value of [
+    { detail: valid.detail },
+    { ...valid, type: null },
+    { ...valid, title: 42 },
+    { ...valid, status: "503" },
+    { ...valid, detail: [] },
+    { ...valid, code: false },
+    { ...valid, instance: null },
+  ]) {
+    const body = JSON.stringify(value);
+    const error = new HocketError(502, body);
+    assert.equal(error.status, 502);
+    assert.equal(error.body, body);
+    assert.equal(error.problem, null);
+  }
+  const error = new HocketError(502, JSON.stringify(valid));
+  assert.equal(error.status, 502);
+  assert.deepEqual(error.problem, valid);
+});

@@ -120,7 +120,8 @@ while (true) {
 - `getTaskLog` reads the full `stdout`, `stderr` or `llm` log as UTF-8 text.
   A missing log returns HTTP 404. HTTP failures throw `HocketError` with
   `status`, raw `body` and the daemon's problem document in `problem`
-  (null for plain text). Network and abort errors propagate from Fetch.
+  (null for plain text or JSON that does not match `ProblemDetails`).
+  Network and abort errors propagate from Fetch.
 
 ## Test
 

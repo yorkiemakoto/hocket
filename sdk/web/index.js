@@ -3,7 +3,14 @@ export class HocketError extends Error {
     let problem = null;
     try {
       const value = JSON.parse(body);
-      if (typeof value?.detail === "string") problem = value;
+      if (typeof value?.type === "string" &&
+          typeof value.title === "string" &&
+          Number.isInteger(value.status) &&
+          typeof value.detail === "string" &&
+          (value.instance === undefined || typeof value.instance === "string") &&
+          (value.code === undefined || typeof value.code === "string")) {
+        problem = value;
+      }
     } catch {
       // A proxy may return plain text instead of a problem document.
     }

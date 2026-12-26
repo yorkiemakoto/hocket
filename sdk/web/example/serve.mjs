@@ -55,10 +55,15 @@ export async function startExample() {
     proxy(req, res, daemon);
   });
 
-  async function close() {
-    server.close();
-    server.closeAllConnections();
-    await daemon.close();
+  let closing;
+  function close() {
+    if (!closing) {
+      const closed = once(server, "close");
+      server.close();
+      server.closeAllConnections();
+      closing = Promise.all([closed, daemon.close()]);
+    }
+    return closing;
   }
 
   try {
@@ -74,8 +79,14 @@ export async function startExample() {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  // npm can forward the same SIGINT the terminal sent to the process group.
+  // Keep both handlers installed through cleanup and act only on the first signal.
+  const stop = new Promise(resolve => {
+    process.on("SIGINT", resolve);
+    process.on("SIGTERM", resolve);
+  });
   const { url, close } = await startExample();
   console.log("Open " + url + " and press Ctrl-C here to stop.");
-  process.once("SIGINT", close);
-  process.once("SIGTERM", close);
+  await stop;
+  await close();
 }

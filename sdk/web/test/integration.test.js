@@ -1,4 +1,10 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { HocketClient, HocketError } from "@hocket/web";
 import { startDaemon } from "../example/daemon.mjs";
@@ -82,4 +88,37 @@ test("v1 task lifecycle on an isolated hocketd", { timeout: 30000 }, async t => 
   const failure = (await Array.fromAsync(client.streamTaskEvents(failed.id, { signal: t.signal }))).at(-1);
   assert.equal(failure.status.state, "failed");
   assert.match(failure.status.error, /42/);
+});
+
+test("Ctrl-C through npm removes only this example's temporary directory", {
+  timeout: 20000, skip: process.platform === "win32",
+}, async t => {
+  const root = mkdtempSync(join(tmpdir(), "hocket-example-"));
+  const sibling = mkdtempSync(join(root, "hocket-web-"));
+  // Give npm and its children a private process group, as in a terminal.
+  const child = spawn("npm", ["run", "example"], {
+    detached: true, stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, TMPDIR: root },
+  });
+  const closed = once(child, "close");
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      process.kill(-child.pid, "SIGTERM");
+      await closed;
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  let origin;
+  for await (const line of createInterface({ input: child.stdout })) {
+    origin = line.match(/^Open (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
+    if (origin) break;
+  }
+  assert.ok(origin);
+  const repo = await (await fetch(origin + "/repo")).json();
+  assert.equal(dirname(dirname(repo)), root);
+  assert.ok(existsSync(repo));
+  process.kill(-child.pid, "SIGINT");
+  await closed;
+  assert.equal(existsSync(dirname(repo)), false);
+  assert.ok(existsSync(sibling));
 });
