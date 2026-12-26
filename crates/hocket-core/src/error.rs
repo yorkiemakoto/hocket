@@ -8,6 +8,9 @@ pub enum HocketError {
     /// A state transition that the task state machine does not allow.
     #[error("invalid state transition: {from} -> {to}")]
     InvalidTransition { from: TaskState, to: TaskState },
+    /// The scheduler no longer accepts new tasks.
+    #[error("scheduler is shutting down")]
+    ShuttingDown,
     /// The requested task id is not known to the scheduler.
     #[error("unknown task: {0}")]
     UnknownTask(String),

@@ -474,6 +474,7 @@ mod tests {
             llm_streams: std::collections::HashMap::from([("mock".to_string(), 1)]),
             worktrees_root: dir.path().join("worktrees"),
             outputs_root: dir.path().join("outputs"),
+            task_timeout: None,
             command_timeout: Duration::from_secs(1),
             llm_timeout: Duration::from_secs(1),
         };

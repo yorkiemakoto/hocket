@@ -85,6 +85,12 @@ impl From<HocketError> for ApiError {
     fn from(err: HocketError) -> Self {
         let detail = err.to_string();
         match &err {
+            HocketError::ShuttingDown => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "shutting_down",
+                "Service Unavailable",
+                detail,
+            ),
             HocketError::UnknownTask(_) => Self::not_found("unknown_task", detail),
             HocketError::NotCancellable { .. } => Self::conflict("not_cancellable", detail),
             HocketError::Conflict { .. } => Self::conflict("conflict", detail),
