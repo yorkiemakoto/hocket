@@ -34,6 +34,51 @@ Use a trusted local daemon. The repository path must be readable on the daemon
 host. The daemon runs commands with its own user's privileges and has no
 authentication by default. See [known limitations](../../docs/limitations.md).
 
+## Share a submission window
+
+If independent workspaces feed a single client, give each a stable source
+key and use one `FairQueue` on one event loop. The
+[working example](examples/fair_submit.py) submits ten mock tasks to your
+local daemon. Use a committed repository and the default Git backend.
+
+```bash
+python sdk/python/examples/fair_submit.py /path/to/repo
+```
+
+The example's `submit` coroutine drains a known number of items while
+producers can keep enqueuing. The underlying API also works with other
+executors.
+
+```python
+from hocket import FairQueue, TaskSpec
+
+queue: FairQueue[TaskSpec] = FairQueue(window=2)
+queue.put_nowait(workspace_id, spec)
+queue.put_nowait(other_workspace_id, next_step, continuation=True)
+permit = await queue.get()
+try:
+    await run_to_completion(permit.item)
+finally:
+    permit.release()
+```
+
+Each permit covers one dispatch. To reuse the window during a model wait,
+release on the first observed `suspended_llm` and keep watching for the
+terminal event. Releasing the same permit again is harmless. The example
+also caps live watchers at 32 to leave room for control connections.
+Cancelling a waiting `get()` consumes nothing. After acceptance, keep the
+returned task IDs and use the daemon API for status or cancellation.
+
+Among ready sources, the queue selects the least total observed permit
+time, then fewer outstanding permits, then rotation order. Within each
+source, new and continuation items alternate when both lanes have work.
+Both lanes keep FIFO order. Use one identity per real producer. Inventing
+sources per item distorts the shares. A single source can still queue a
+new item behind its entire earlier batch. The queue is in memory, with
+unbounded intake and a scan of active sources per dispatch. Bound producers
+if necessary. It provides no cross-client fairness or crash recovery.
+Direct submissions and daemon scheduling are unchanged.
+
 ## Use the client
 
 ```python

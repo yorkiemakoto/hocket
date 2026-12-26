@@ -178,6 +178,23 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
         assert unknown.exception.problem is not None
         self.assertEqual(unknown.exception.problem["code"], "unknown_task")
 
+    async def test_fair_submit_script(self) -> None:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            SDK / "examples" / "fair_submit.py",
+            self.repo,
+            "--server",
+            self.url,
+            cwd=self.repo.parent,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        self.addAsyncCleanup(stop, process)
+        output, _ = await asyncio.wait_for(process.communicate(), timeout=30)
+        self.assertEqual(process.returncode, 0, output)
+        self.assertEqual(output.count(b" completed\n"), 10)
+        self.assertEqual(len((await self.client.list_tasks(state="completed"))["items"]), 10)
+
     async def test_agent_script(self) -> None:
         agent = await asyncio.create_subprocess_exec(
             sys.executable,
