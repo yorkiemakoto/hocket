@@ -13,6 +13,7 @@ out, how to build and test it, and what CI runs on a change.
 | `crates/hocket-bench` | the benchmark suite behind [Benchmarks](docs/benchmarks.md) |
 | `crates/hocket-tests` | harness package that owns the integration test targets |
 | `tests/` | integration tests, wired into `hocket-tests` |
+| `sdk/` | [Web client and browser example](sdk/web/README.md) and [Python client and agent script](sdk/python/README.md) |
 | `scripts/` | `bench-tools.sh` and the three measurement drivers behind [Comparison](docs/comparison.md) |
 | `openapi.json` | the OpenAPI 3.1 contract the daemon serves at `/openapi.json` |
 | `docs/` | the documents linked from the [README](README.md) |
@@ -22,11 +23,13 @@ out, how to build and test it, and what CI runs on a change.
 
 Building requires stable Rust (edition 2021, developed against 1.100), a C
 compiler for bundled SQLite and `git` on `PATH`.
+
 ```bash
-cargo build --workspace
+cargo build --workspace --locked
 ```
-The [Quickstart](README.md#quickstart) starts a daemon, submits a task and
-reads it back.
+
+The [quickstart](README.md#quickstart) uses curl and jq to inspect two tasks
+sharing one CPU and one I/O slot.
 
 ## Testing
 
@@ -69,6 +72,28 @@ Tests that initialize real repositories skip their Git checks when the
 `git` binary is unavailable. CI checks for Git on `PATH` before running
 either suite. Tests use local processes and temporary directories. The
 suite needs no network access or elevated privileges.
+
+## Documentation checks
+
+```sh
+(
+  set -e
+  for file in README.md CONTRIBUTING.md docs/*.md sdk/*/README.md; do
+    python3 scripts/check_readme_links.py "$file"
+  done
+)
+```
+
+Check headings in other files when linking to a section. The link checker
+verifies the file and checks fragments within the current document.
+
+The [diagrams](docs/images/) are standalone SVGs. Edit the text and shapes
+directly. For a new [benchmark run](docs/benchmarks.md#reproduce), update
+the source link, workload, tables, image descriptions and alt text together.
+Use the scale in each SVG comment to check bar widths and dot positions
+against the corresponding table. The [runtime charts](docs/comparison.md#measured-on-this-host)
+use a logarithmic axis. Check the rendered pages at desktop and phone
+widths on light and dark backgrounds.
 
 ## CI
 

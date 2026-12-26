@@ -1,14 +1,42 @@
 # Reference
 
-The wire surface of a running daemon: the v1 HTTP API and its OpenAPI contract,
-the optional MCP endpoint, the metrics snapshot, the `hocket` CLI and the
-daemon flags. How the pieces fit together is in
-[Architecture](architecture.md).
+[HTTP API](#http-api) · [Command environment](#command-environment) ·
+[MCP](#mcp) · [Metrics](#metrics) · [CLI](#cli) · [Durable tasks](#durable-tasks) · [Daemon flags](#daemon-flags)
+
+## Submit and follow a task
+
+With the [quickstart daemon](../README.md#quickstart) running, open a
+shell in the checkout. This example uses jq to encode the repository path
+and read the task ID. The repository must exist on the daemon host.
+
+```sh
+base=http://127.0.0.1:8787
+curl -fsS "$base/v1/healthz" | jq .
+spec=$(jq -n --arg repo "$PWD" '{
+  repo: $repo, base_ref: "HEAD", commands: ["echo hello"],
+  llm_provider: "mock", llm_wait_ms: 1000, keep_worktree: false
+}')
+id=$(curl -fsS "$base/v1/tasks" -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: hello-1' -d "$spec" | jq -er .id)
+curl -fsSN "$base/v1/tasks/$id/events"
+curl -fsS "$base/v1/tasks/$id/logs/stdout"
+curl -fsS "$base/v1/tasks/$id/logs/llm" -w '\n'
+```
+
+The server sends the current snapshot and then `task` events until the
+task reaches `completed`, `failed` or `cancelled`. Lease changes can repeat
+a state. Reconnecting starts from the current snapshot without replay.
+On success the command log ends in `hello` and the model log begins with
+`mock completion`. The same request with `hello-1` returns the same ID
+while the key exists. Change the key to run a new task.
+
+Find [task files](#task-files) on disk or [follow a task through the scheduler](architecture.md#task-lifecycle).
+For typed clients, see the [Web SDK](../sdk/web/README.md) and [Python SDK](../sdk/python/README.md).
 
 ## HTTP API
 
-The v1 API is described by [`openapi.json`](../openapi.json) (OpenAPI 3.1) and
-served at `GET /openapi.json`.
+[Try the curl walkthrough](#submit-and-follow-a-task) or read the v1
+[OpenAPI 3.1 contract](../openapi.json), served at `GET /openapi.json`.
 
 | Method | Path | Result |
 | --- | --- | --- |
@@ -24,10 +52,14 @@ served at `GET /openapi.json`.
 | `GET` | `/openapi.json` | `200` with this OpenAPI document |
 | `POST` | `/mcp` | stateless MCP JSON-RPC endpoint when `--enable-mcp` is set |
 
-`POST /v1/tasks` accepts an optional `Idempotency-Key` header (up to 255
-bytes): replaying the same key with the same body returns the original task id
-and state without checking the repository again. Reusing it with a different
-body returns `409`. A rejected submission leaves the key available for retry.
+For retries, send the optional `Idempotency-Key` header with a nonempty
+ASCII value of up to 255 bytes.
+The daemon trims surrounding whitespace. A matching key and decoded spec
+return the original task ID and **current** state without revalidating
+the repository. Every field must match, including the exact spelling of
+`repo`. Changing the spec returns `409 idempotency_conflict`. Rejection
+before admission leaves the key available. See [durable tasks](#durable-tasks)
+for retries after a crash or a lost response.
 
 Send a JSON object with exactly the fields in the OpenAPI `TaskSpec` schema.
 Malformed or truncated JSON returns `400 invalid_json`. In a complete JSON
@@ -78,8 +110,9 @@ and invalid UTF-8 in path parameters returns `400 invalid_path`. Invalid query
 strings, oversized bodies (`413`), unsupported content types (`415`), unknown
 routes and wrong methods also return problem details.
 
-A task resource separates immutable `spec` from mutable `status`; host-local
-paths are not exposed. Logs are read through the logs endpoint.
+A task resource pairs the original `spec` with a mutable `status`. The
+repository path appears in `spec`. The worktree and output directories
+are omitted. Use the logs endpoint to read outputs.
 
 ```json
 {
@@ -95,6 +128,26 @@ paths are not exposed. Logs are read through the logs endpoint.
   }
 }
 ```
+
+## Task files
+
+Keep `--worktrees-root` and `--outputs-root` in separate directories.
+Under the defaults, `.hocket/worktrees/<id>/` holds the checkout. Success
+and cancellation normally remove it, including any changes. Request
+`keep_worktree: true` to keep it. Inspect failed checkouts manually.
+
+The daemon retains `.hocket/outputs/<id>/` independently of the checkout.
+
+| Path | Contents | HTTP log stream |
+| --- | --- | --- |
+| `stdout.log` | Standard output with a header per command, exit status and duration | `stdout` |
+| `stderr.log` | Standard error with the same headers | `stderr` |
+| `llm.txt` | Reply from a successful model step | `llm` |
+| `home/` | Task-local `HOME` for commands | None |
+
+A wait of zero skips the model step entirely. A missing log returns `404`.
+Without [SQLite](#durable-tasks), restarting the daemon loses the task
+index even when the files are still on disk.
 
 ## Command environment
 
@@ -150,7 +203,12 @@ cancelled, so it includes suspended and queued tasks), `suspended_tasks`,
 
 ## CLI
 
-`hocket [--server URL] <command>`, default server `http://127.0.0.1:8787`.
+Run `./target/debug/hocket [--server URL] <command>` after the
+[quickstart build](../README.md#quickstart). The default server is
+`http://127.0.0.1:8787`. With `submit --wait` the CLI prints the initial
+response and then the terminal resource. It polls every 100 ms for up to
+five minutes. A failed or cancelled task returns a nonzero exit code.
+If the CLI stops waiting, check `status` before submitting again.
 
 | Command | Purpose |
 | --- | --- |
@@ -159,17 +217,18 @@ cancelled, so it includes suspended and queued tasks), `suspended_tasks`,
 | `list` | `--state`, `--limit` (default 50), `--cursor` |
 | `cancel <id>` | Cancel a queued or running task |
 | `metrics` | Print the metrics snapshot |
-| `resume <id>` | Reserved for `SuspendedTool` (currently returns `501`) |
+| `resume <id>` | Reserved for `SuspendedTool` (`501`), returns `409` for other known states |
 
 ## Durable tasks
 
 By default, task history and retry keys last for the daemon process. To
-retain them, start the daemon with a persistent local SQLite path each time.
+retain them, stop the quickstart daemon and start the binary from the
+checkout with a persistent local SQLite path each time.
 
 ```bash
 umask 077
 mkdir -p .hocket
-hocketd --database .hocket/tasks.db
+./target/debug/hocketd --database .hocket/tasks.db
 ```
 
 Use the same working directory, database, output and worktree roots and
@@ -226,9 +285,17 @@ whether the transaction committed. See [the commit sequence](architecture.md#dur
 
 Slot counts and all configured timeouts must be at least 1.
 `--llm-provider` names must be non-empty, unique and have a positive count.
+Supplying any names replaces the default quota. Each name selects a stream
+pool. All pools use the same mock client.
 Logging follows `RUST_LOG` through `tracing_subscriber`.
 
-Use different directories for `--worktrees-root` and `--outputs-root`.
+With `--worktree-backend auto`, a warning about using the fallback means
+Hocket is trying the Git CLI after gix failed. Check the terminal task
+state to see whether the fallback worked. Use `git-cli` or `gix` explicitly
+to select one backend. The `plain` test backend skips Git checkout and
+creates a directory containing only the `.hocket-owner` marker.
+
+Use [different directories](#task-files) for `--worktrees-root` and `--outputs-root`.
 Hocket appends the same task ID to both paths, so sharing a directory
 would let worktree cleanup delete the logs and the task's home directory.
 Before listening, the daemon creates missing roots and rejects paths that

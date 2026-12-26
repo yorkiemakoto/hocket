@@ -1,9 +1,13 @@
 # Known limitations and roadmap
 
-Hocket is an MVP: runnable, tested and deliberately small. This page lists what
-it does not do yet, and the order the benchmarks and the code point at next.
+Hocket is for trusted work on one host. Run it under an account with only
+the access the jobs need, and bind it to loopback. Anyone who can reach
+the daemon can submit commands, read task specs and logs, or cancel work.
+HTTP and MCP share one trust domain and one retry-key namespace.
 
 ## Known limitations
+
+### Host access
 
 - **No process isolation or resource limits.** The default `NoopBackend` does
   nothing. The optional `cgroup` feature is an experimental process tracking
@@ -14,15 +18,23 @@ it does not do yet, and the order the benchmarks and the code point at next.
   or cancellation. Task completion leaves the directory in place. Operators
   must clean up unused scopes under `/sys/fs/cgroup/hocket/` manually.
   Namespaces, Landlock and seccomp are also unimplemented.
-- **No auth, multi-tenancy or billing.** Commands run as the daemon user
-  with its full privileges. Keep the listener on localhost in a trusted domain.
-- **Not an LLM gateway.** Hocket owns quotas and the suspend window; it never
-  proxies model traffic. `http-llm` is a skeleton that sends no request.
+- **No authentication or tenant boundary.** Worktrees separate checkouts.
+  A process can access other files and the network as the daemon user.
+  Clearing the [command environment](reference.md#command-environment)
+  does not revoke those permissions. Avoid secrets in command text,
+  retry keys and output.
+
+### Model and command behavior
+
+- **The daemon uses a mock client.** Provider names select stream quotas.
+  The only model step follows the commands. A request inside a command
+  occupies its CPU and I/O slots. `http-llm` is a skeleton that sends
+  no request.
 - **Prompt synthesis.** `TaskSpec` has no prompt field, so the scheduler builds a
   deterministic prompt from the task id and its commands.
-- **No shell parsing.** A command with no shell syntax is exec'd directly as
-  argv and everything else runs through `sh -c`; `CommandPolicy` allows
-  everything until a parser is plugged in.
+- **No shell policy enforcement.** Simple commands can run directly. Shell
+  syntax goes through `sh -c`. The default `CommandPolicy` allows every
+  command.
 - **Singleflight has no TTL.** Only in-flight calls in a shared workspace can
   join. The [state hash](architecture.md#singleflight) tracks HEAD and git
   status, so further edits to an already modified file can leave the key
@@ -30,11 +42,20 @@ it does not do yet, and the order the benchmarks and the code point at next.
 - **`SuspendedTool` is reserved.** No pipeline step enters it, so `resume`
   returns `501` for a `SuspendedTool` task (`409` for other states) and nothing
   is released.
-- **Output capture is capped** at 1 MiB per stream; longer output is truncated
-  and flagged in `CommandResult::output_truncated`.
-- **A failed task keeps its worktree** for post-mortem; there is no reaper.
-- **Worktree removal uses `Force::DiscardChanges`**, so a successful task with
-  `keep_worktree = false` loses changes inside the checkout. Logs remain under
+- **MCP is a stateless tools subset.** [`/mcp`](reference.md#mcp) supports
+  initialize, ping, tools/list and tools/call over JSON-RPC 2.0. Resources,
+  prompts and server-initiated SSE streams are unavailable.
+
+### Disk and recovery
+
+- **Keep data private and separate.** Use different
+  [worktree and output directories](reference.md#task-files).
+  Restrict access to both and to the database. Monitor available space.
+- **Output capture is capped** at 1 MiB per stream per command. Longer
+  output is truncated and flagged in `CommandResult::output_truncated`.
+- **No automatic reaper.** Command failures leave the worktree for inspection.
+- **Cleanup discards uncommitted changes.** Success and cancellation remove
+  the checkout unless `keep_worktree` is true. Logs remain under
   the [output root](reference.md#daemon-flags).
 - **Validation does not pin a revision.** Git backends check the repository
   and resolve `base_ref` at submission. They resolve it again when creating
@@ -48,16 +69,13 @@ it does not do yet, and the order the benchmarks and the code point at next.
   commands or worktrees. Interrupted work needs manual reconciliation.
   Exactly-once external effects, log durability and event replay are outside
   the task transaction.
-- **MCP is a stateless tools subset.** `/mcp` implements initialize, ping,
-  tools/list and tools/call over JSON-RPC 2.0; resources, prompts and
-  server-initiated SSE streams are not implemented.
 
 ## Roadmap
 
-Not committed work, in the order the benchmarks and the code point at:
+These ideas are uncommitted and have no release dates.
 
 1. Add a TTL to singleflight once workspace changes can invalidate cached results.
-2. Real isolation behind `IsolationBackend`: cgroup v2 limits, then namespaces.
+2. Add cgroup v2 limits and namespaces behind `IsolationBackend`.
 3. A `prompt` field on `TaskSpec` and a real `LlmClient` behind `http-llm`.
 4. `SuspendedTool` with a working `resume`, for tool approvals and human input.
 5. Bound admission and add retention controls for task history, keys and outputs.

@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="605" viewBox="0 0 640 605"
+     role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, sans-serif"
+     font-size="26" fill="#172f48">
+  <title id="title">Ten commands by runtime and setup</title>
+  <desc id="desc">Measured p50 in milliseconds for ten commands. A new Hocket task including setup and
+    cleanup took 31 with gix and 27 with a plain directory. Reusing a session or container
+    took 0.67 for Monty, 1122 for Podman and 7.8 for Pyodide. WASI with ten instances
+    took 257. The estimated 100 for python3 has no measured ten-command sample.</desc>
+  <rect x="1" y="1" width="638" height="603" rx="20" fill="#f5f8fc" stroke="#c2cfdd" stroke-width="2"/>
+  <text x="24" y="43" font-size="28" font-weight="bold">Ten commands</text>
+  <text x="616" y="42" text-anchor="end" fill="#395570">p50 · log scale</text>
+  <path d="M24 62H616" stroke="#c2cfdd" stroke-width="2"/>
+
+  <!-- Run 51965956543, report.md section 7, ten commands. Dot x = 276 + 60 × log10(ms / 0.1). -->
+  <g id="scale" fill="#395570" font-size="25">
+    <text x="24" y="95">Setup</text>
+    <text x="276" y="95" text-anchor="middle">0.1</text>
+    <text x="336" y="95" text-anchor="middle">1</text>
+    <text x="396" y="95" text-anchor="middle">10</text>
+    <text x="456" y="95" text-anchor="middle">100</text>
+    <text x="516" y="95" text-anchor="middle">1000</text>
+    <text x="616" y="95" text-anchor="end" font-weight="bold">ms</text>
+  </g>
+
+  <g>
+    <rect x="12" y="110" width="616" height="44" rx="8" fill="#e2eaf3"/>
+    <text x="24" y="141" font-weight="bold">Hocket · one new task through cleanup</text>
+    <path d="M276 176H535 M276 220H535" stroke="#d3dfeb" stroke-width="2"/>
+    <path d="M276 160V236 M336 160V236 M396 160V236 M456 160V236 M516 160V236" stroke="#abbfd1" stroke-width="1.5"/>
+    <g fill="#006e61">
+      <text x="24" y="185">gix worktree</text>
+      <circle cx="425.48" cy="176" r="8" stroke="#f5f8fc" stroke-width="2"/>
+      <text x="616" y="185" text-anchor="end" font-weight="bold">31</text>
+    </g>
+    <g fill="#006e61">
+      <text x="24" y="229">Plain directory</text>
+      <circle cx="421.88" cy="220" r="8" stroke="#f5f8fc" stroke-width="2"/>
+      <text x="616" y="229" text-anchor="end" font-weight="bold">27</text>
+    </g>
+  </g>
+
+  <g>
+    <rect x="12" y="254" width="616" height="44" rx="8" fill="#e2eaf3"/>
+    <text x="24" y="285" font-weight="bold">Existing session or container</text>
+    <path d="M276 320H535 M276 364H535 M276 408H535" stroke="#d3dfeb" stroke-width="2"/>
+    <path d="M276 304V424 M336 304V424 M396 304V424 M456 304V424 M516 304V424" stroke="#abbfd1" stroke-width="1.5"/>
+    <g fill="#395570">
+      <text x="24" y="329">OSS Monty · session</text>
+      <circle cx="325.56" cy="320" r="8" stroke="#f5f8fc" stroke-width="2"/>
+      <text x="616" y="329" text-anchor="end" font-weight="bold">0.67</text>
+    </g>
+    <g fill="#395570">
+      <text x="24" y="373">Podman · exec</text>
+      <circle cx="519.00" cy="364" r="8" stroke="#f5f8fc" stroke-width="2"/>
+      <text x="616" y="373" text-anchor="end" font-weight="bold">1122</text>
+    </g>
+    <g fill="#395570">
+      <text x="24" y="417">Pyodide · Node</text>
+      <circle cx="389.53" cy="408" r="8" stroke="#f5f8fc" stroke-width="2"/>
+      <text x="616" y="417" text-anchor="end" font-weight="bold">7.8</text>
+    </g>
+  </g>
+
+  <g>
+    <rect x="12" y="442" width="616" height="44" rx="8" fill="#e2eaf3"/>
+    <text x="24" y="473" font-weight="bold">Fresh instance for each command</text>
+    <path d="M276 508H535" stroke="#d3dfeb" stroke-width="2"/>
+    <path d="M276 492V524 M336 492V524 M396 492V524 M456 492V524 M516 492V524" stroke="#abbfd1" stroke-width="1.5"/>
+    <g fill="#395570">
+      <text x="24" y="517">WASI · precompiled</text>
+      <circle cx="480.60" cy="508" r="8" stroke="#f5f8fc" stroke-width="2"/>
+      <text x="616" y="517" text-anchor="end" font-weight="bold">257</text>
+    </g>
+  </g>
+
+  <path d="M24 542H616" stroke="#c2cfdd" stroke-width="2"/>
+  <text x="24" y="579" fill="#395570">python3 · 100 ms estimated from 10 × p50</text>
+</svg>

@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="344" viewBox="0 0 640 344"
+     role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, sans-serif"
+     font-size="23" fill="#172f48">
+  <title id="title">Task latency by Git worktree backend</title>
+  <desc id="desc">One true command per task, 24 tasks per backend. From submission
+    to completion, gix took 5.47 milliseconds at p50 and 5.64 at p95. Git CLI
+    took 16.63 and 22.12 milliseconds respectively. Benchmark run 51965956543.</desc>
+  <rect x="1" y="1" width="638" height="342" rx="20" fill="#f5f8fc" stroke="#c2cfdd" stroke-width="2"/>
+  <text x="24" y="43" font-size="27" font-weight="bold">Task latency (ms)</text>
+  <text x="616" y="42" text-anchor="end" fill="#395570">24 tasks per backend</text>
+  <path d="M24 62H616" stroke="#c2cfdd" stroke-width="2"/>
+
+  <!-- report.md section 1, run 51965956543. Common zero, 17 px per ms. -->
+  <g id="scale" fill="#395570" text-anchor="middle">
+    <path d="M156 106V318" stroke="#8196ad" stroke-width="2"/>
+    <path d="M258 106V318 M360 106V318 M462 106V156 M462 191V318 M564 106V285" stroke="#c2cfdd" stroke-width="1.5"/>
+    <text x="156" y="95">0</text>
+    <text x="258" y="95">6</text>
+    <text x="360" y="95">12</text>
+    <text x="462" y="95">18</text>
+    <text x="564" y="95">24</text>
+  </g>
+
+  <g id="median">
+    <text x="24" y="95" font-weight="bold">p50</text>
+    <g fill="#006e61">
+      <text x="24" y="140">gix</text>
+      <rect x="156" y="119" width="92.99" height="26"/>
+      <text x="261" y="140" font-weight="bold">5.47</text>
+    </g>
+    <g fill="#395570">
+      <text x="24" y="182">Git CLI</text>
+      <rect x="156" y="161" width="282.71" height="26"/>
+      <text x="451" y="182" font-weight="bold">16.63</text>
+    </g>
+  </g>
+  <g id="p95">
+    <text x="24" y="224" font-weight="bold">p95</text>
+    <g fill="#006e61">
+      <text x="24" y="269">gix</text>
+      <rect x="156" y="248" width="95.88" height="26"/>
+      <text x="264" y="269" font-weight="bold">5.64</text>
+    </g>
+    <g fill="#395570">
+      <text x="24" y="311">Git CLI</text>
+      <rect x="156" y="290" width="376.04" height="26"/>
+      <text x="544" y="311" font-weight="bold">22.12</text>
+    </g>
+  </g>
+</svg>
