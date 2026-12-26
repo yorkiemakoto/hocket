@@ -1,0 +1,160 @@
+"""Hocket's task endpoints and server-sent events."""
+
+from collections.abc import AsyncIterator
+from contextlib import aclosing, asynccontextmanager
+from types import TracebackType
+from typing import Self, cast
+from urllib.parse import quote
+
+import httpx
+from httpx_sse import ServerSentEvent, aconnect_sse
+
+from .models import (
+    CreateTaskResponse,
+    LogStream,
+    ProblemDetails,
+    TaskListResponse,
+    TaskResource,
+    TaskSpec,
+    TaskState,
+)
+
+
+class HocketError(Exception):
+    """An unsuccessful HTTP response, including the daemon's problem details."""
+
+    def __init__(self, response: httpx.Response) -> None:
+        self.response = response
+        self.status_code = response.status_code
+        self.problem: ProblemDetails | None = None
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if isinstance(body, dict):
+            self.problem = cast(ProblemDetails, body)
+        detail = self.problem.get("detail") if self.problem else None
+        super().__init__(f"HTTP {self.status_code}: {detail or response.text}")
+
+
+class EventStreamError(Exception):
+    """The daemon sent an invalid task event or ended before a terminal state."""
+
+
+async def _check_response(response: httpx.Response) -> None:
+    if not response.is_success:
+        # Response hooks run before HTTPX reads the body, including on SSE requests.
+        await response.aread()
+        raise HocketError(response)
+
+
+def _segment(value: str) -> str:
+    if value in ("", ".", ".."):
+        raise ValueError("Expected a non-empty path segment other than '.' or '..'")
+    return quote(value, safe="")
+
+
+async def _snapshots(
+    events: AsyncIterator[ServerSentEvent], task_id: str
+) -> AsyncIterator[TaskResource]:
+    async for event in events:
+        if event.event != "task":
+            continue
+        try:
+            task: TaskResource = event.json()
+            state = task["status"]["state"]
+            if task["id"] != task_id or not isinstance(state, str):
+                raise ValueError("Unexpected task id or state")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise EventStreamError(f"Invalid task event for {task_id}") from exc
+        terminal = state in ("completed", "failed", "cancelled")
+        yield task
+        if terminal:
+            return
+    raise EventStreamError(f"Stream ended before a terminal state for {task_id}")
+
+
+class AsyncHocketClient:
+    """A reusable client for one daemon. Use as an async context manager."""
+
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:8787",
+        *,
+        timeout: float | None = 30.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._http = httpx.AsyncClient(
+            base_url=base_url,
+            timeout=timeout,
+            trust_env=False,
+            transport=transport,
+            event_hooks={"response": [_check_response]},
+        )
+
+    async def __aenter__(self) -> Self:
+        await self._http.__aenter__()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self._http.__aexit__(exc_type, exc, tb)
+
+    async def aclose(self) -> None:
+        """Close the connection pool when managing the lifetime manually."""
+        await self._http.aclose()
+
+    async def create_task(
+        self, spec: TaskSpec, *, idempotency_key: str | None = None
+    ) -> CreateTaskResponse:
+        """Submit once. Use the same key and spec for an explicit retry."""
+        headers = {}
+        if idempotency_key is not None:
+            headers["Idempotency-Key"] = idempotency_key
+        response = await self._http.post("/v1/tasks", json=spec, headers=headers)
+        return cast(CreateTaskResponse, response.json())
+
+    async def list_tasks(
+        self,
+        *,
+        state: TaskState | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> TaskListResponse:
+        """Read one page, optionally continuing from a previous next_cursor."""
+        params: dict[str, str | int] = {}
+        if state is not None:
+            params["state"] = state
+        if limit is not None:
+            params["limit"] = limit
+        if cursor is not None:
+            params["cursor"] = cursor
+        response = await self._http.get("/v1/tasks", params=params)
+        return cast(TaskListResponse, response.json())
+
+    async def get_task(self, task_id: str) -> TaskResource:
+        response = await self._http.get(f"/v1/tasks/{_segment(task_id)}")
+        return cast(TaskResource, response.json())
+
+    async def cancel_task(self, task_id: str) -> TaskResource:
+        response = await self._http.post(f"/v1/tasks/{_segment(task_id)}/cancel")
+        return cast(TaskResource, response.json())
+
+    async def get_task_log(self, task_id: str, stream: LogStream = "stdout") -> str:
+        path = f"/v1/tasks/{_segment(task_id)}/logs/{_segment(stream)}"
+        return (await self._http.get(path)).text
+
+    @asynccontextmanager
+    async def stream_task_events(
+        self, task_id: str
+    ) -> AsyncIterator[AsyncIterator[TaskResource]]:
+        """Open a stream of snapshots through the first terminal task event."""
+        path = f"/v1/tasks/{_segment(task_id)}/events"
+        async with aconnect_sse(self._http, "GET", path) as source:
+            source.response.encoding = "utf-8-sig"
+            async with aclosing(source.aiter_sse()) as events:
+                yield _snapshots(events, task_id)

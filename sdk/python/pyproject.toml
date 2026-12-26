@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hocket-sdk"
+version = "0.1.0"
+description = "Asyncio client for the Hocket v1 task API"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+dependencies = [
+    "httpx>=0.27,<1",
+    "httpx-sse>=0.4.3,<0.5",
+]
+
+[project.urls]
+Repository = "https://github.com/yorkiemakoto/hocket"
+
+[tool.setuptools.package-data]
+hocket = ["py.typed"]
+
+[tool.ruff]
+src = ["src"]
