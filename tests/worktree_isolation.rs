@@ -236,18 +236,10 @@ fn stale_registration_does_not_block_recreation() {
 }
 
 #[cfg(unix)]
-#[test]
-fn failed_checkout_rolls_back_before_fallback() {
+fn install_hook(repo: &Path, script: &str) {
     use std::os::unix::fs::PermissionsExt;
-    if !git_available() {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let repo = init_repo(dir.path());
-    let root = dir.path().join("worktrees");
-    // Git returns the hook's failure *after* registering and populating the checkout.
     git(
-        &repo,
+        repo,
         &[
             "config",
             "core.hooksPath",
@@ -256,10 +248,61 @@ fn failed_checkout_rolls_back_before_fallback() {
     );
     let hook = repo.join(".git/hooks/post-checkout");
     fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, format!("#!/bin/sh\nset -e\n{script}\n")).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn successful_hook_cannot_claim_a_replacement_checkout() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    git(
+        &repo,
+        &["worktree", "add", "--detach", "../replacement", "HEAD"],
+    );
+    fs::write(dir.path().join("replacement/keep"), "keep").unwrap();
+    let root = dir.path().join("worktrees");
+    let backend = GitCliBackend::new(&root).unwrap();
+    // Both checkouts have valid links. Swap them before Git reports success.
+    install_hook(
+        &repo,
+        r#"
+        unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
+        cd ../../repo
+        git worktree move ../worktrees/task ../moved
+        git worktree move ../replacement ../worktrees/task
+        touch ../hook-ok
+    "#,
+    );
+    let result = backend.create(&repo, "HEAD", "task");
+    assert!(dir.path().join("hook-ok").exists(), "{result:?}");
+    assert!(result.is_err(), "the replacement must not be claimed");
+    let replacement = root.join("task").canonicalize().unwrap();
+    assert!(backend.remove(&replacement).is_err());
+    assert!(replacement.join("keep").exists());
+    assert!(dir.path().join("moved/README.md").is_file());
+    let entries = registrations(&repo);
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|p| !p.join(".hocket-owner").exists()));
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_checkout_rolls_back_before_fallback() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    let root = dir.path().join("worktrees");
+    // Git returns the hook's failure after registering and populating the checkout.
     let primary = Arc::new(GitCliBackend::new(&root).unwrap());
     for action in [":", "rm -f .git", ": > .git"] {
-        fs::write(&hook, format!("#!/bin/sh\n{action}\nexit 1\n")).unwrap();
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        install_hook(&repo, &format!("{action}\nexit 1"));
         assert!(primary.create(&repo, "HEAD", "task").is_err());
         assert!(
             !root.join("task").exists(),

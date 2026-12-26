@@ -69,7 +69,17 @@ impl Reservation {
         })
     }
 
-    pub fn record(&mut self, admin: &Path) -> Result<()> {
+    pub fn create_directory(&self) -> Result<Handle> {
+        fs::create_dir(&self.path)?;
+        Handle::from_path(&self.path).map_err(|err| {
+            super::rollback_error(err.into(), fs::remove_dir(&self.path).map_err(Into::into))
+        })
+    }
+
+    // A successful hook can replace a checkout with another fully linked
+    // worktree. Valid links alone do not prove it is the one we reserved.
+    pub fn record(&mut self, admin: &Path, checkout: &Handle) -> Result<()> {
+        check_checkout(&self.path, checkout)?;
         let id = uuid::Uuid::new_v4();
         fs::File::create_new(admin.join(OWNER))?.write_all(id.as_bytes())?;
         let mut file = self.handle.as_file();
@@ -93,6 +103,16 @@ impl Reservation {
     pub fn removed(mut self) {
         self.keep = false;
     }
+}
+
+pub(super) fn check_checkout(path: &Path, checkout: &Handle) -> Result<()> {
+    if !path.symlink_metadata()?.is_dir() || Handle::from_path(path)? != *checkout {
+        return Err(HocketError::Worktree(format!(
+            "{} was replaced",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 impl Drop for Reservation {

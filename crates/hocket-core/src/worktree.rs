@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::error::{HocketError, Result};
 
 mod ownership;
-use ownership::{registration, reserve, Reservation, STATE_DIR};
+use ownership::{check_checkout, registration, reserve, Reservation, STATE_DIR};
 
 /// Creates and removes the isolated worktree of a task.
 pub trait WorktreeBackend: Send + Sync {
@@ -156,7 +156,7 @@ impl WorktreeBackend for GixBackend {
         let mut reservation = reserve(&self.root, task_id)?;
         let destination = reservation.path.clone();
         self.prune(&repository, &destination)?;
-        fs::create_dir(&destination)?;
+        let checkout = reservation.create_directory()?;
         if let Err(err) = repository.add_worktree(
             &destination,
             head,
@@ -168,11 +168,15 @@ impl WorktreeBackend for GixBackend {
                 destination.display()
             ));
             // gix rolls back its own files but leaves the caller's directory.
-            let cleanup = remove_directory(&self.root, &destination)
+            let cleanup = check_checkout(&destination, &checkout)
+                .and_then(|()| remove_directory(&self.root, &destination))
                 .and_then(|()| self.prune(&repository, &destination));
             return Err(rollback_error(error, cleanup));
         }
-        if let Err(err) = registration(&destination).and_then(|admin| reservation.record(&admin)) {
+        if let Err(err) =
+            registration(&destination).and_then(|admin| reservation.record(&admin, &checkout))
+        {
+            check_checkout(&destination, &checkout)?;
             let cleanup = repository
                 .remove_worktree(
                     &destination,
@@ -236,10 +240,7 @@ impl WorktreeBackend for GitCliBackend {
     fn create(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf> {
         let mut reservation = reserve(&self.root, task_id)?;
         let destination = reservation.path.clone();
-        fs::create_dir(&destination)?;
-        let checkout = same_file::Handle::from_path(&destination).map_err(|err| {
-            rollback_error(err.into(), fs::remove_dir(&destination).map_err(Into::into))
-        })?;
+        let checkout = reservation.create_directory()?;
         // One --force reclaims a missing registration at this exact path
         // while preserving locks and unrelated worktrees.
         let result = Command::new("git")
@@ -251,7 +252,7 @@ impl WorktreeBackend for GitCliBackend {
             .output();
         let add = check_git(result, "worktree add")
             .and_then(|()| registration(&destination))
-            .and_then(|admin| reservation.record(&admin));
+            .and_then(|admin| reservation.record(&admin, &checkout));
         if let Err(err) = add {
             return Err(rollback_error(
                 err,
@@ -280,11 +281,8 @@ impl GitCliBackend {
             .arg(repo)
             .args(["worktree", "list", "--porcelain", "-z"])
             .output();
-        if path.try_exists()? && same_file::Handle::from_path(path)? != *checkout {
-            return Err(HocketError::Worktree(format!(
-                "{} was replaced",
-                path.display()
-            )));
+        if path.try_exists()? {
+            check_checkout(path, checkout)?;
         }
         if list.is_ok_and(|out| out.status.success() && unlocked_registration(&out.stdout, path)) {
             remove_directory(&self.root, path)?;
@@ -360,8 +358,9 @@ impl WorktreeBackend for PlainWorktreeBackend {
     fn create(&self, _repo: &Path, _base_ref: &str, task_id: &str) -> Result<PathBuf> {
         let mut reservation = reserve(&self.root, task_id)?;
         let path = reservation.path.clone();
-        fs::create_dir(&path)?;
-        if let Err(err) = reservation.record(&path) {
+        let checkout = reservation.create_directory()?;
+        if let Err(err) = reservation.record(&path, &checkout) {
+            check_checkout(&path, &checkout)?;
             return Err(rollback_error(err, remove_directory(&self.root, &path)));
         }
         Ok(path)
