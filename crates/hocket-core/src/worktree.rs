@@ -105,6 +105,23 @@ pub struct GixBackend {
     root: PathBuf,
 }
 
+// During preparation gix reads every other registration's gitdir file.
+// Do not expose another in-progress write to that scan. Lock the common
+// Git directory so independent Hocket instances share the same lock.
+#[cfg(unix)]
+fn lock_registrations(repo: &gix::Repository) -> Result<fs::File> {
+    let dir = fs::File::open(repo.common_dir())?;
+    dir.lock()?;
+    Ok(dir)
+}
+
+#[cfg(not(unix))]
+fn lock_registrations(_: &gix::Repository) -> Result<std::sync::MutexGuard<'static, ()>> {
+    // Directory file locks are not portable. Coordinate in-process instead.
+    static REGISTRATIONS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    Ok(crate::lock(&REGISTRATIONS))
+}
+
 impl GixBackend {
     /// Create worktrees below the given root.
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
@@ -155,14 +172,16 @@ impl WorktreeBackend for GixBackend {
         let head = gix::worktree::add::Head::Detached(id.detach());
         let mut reservation = reserve(&self.root, task_id)?;
         let destination = reservation.path.clone();
-        self.prune(&repository, &destination)?;
-        let checkout = reservation.create_directory()?;
-        if let Err(err) = repository.add_worktree(
-            &destination,
-            head,
-            gix::progress::Discard,
-            &AtomicBool::new(false),
-        ) {
+        let interrupt = AtomicBool::new(false);
+        let (checkout, prepared) = {
+            let _guard = lock_registrations(&repository)?;
+            self.prune(&repository, &destination)?;
+            let checkout = reservation.create_directory()?;
+            let prepared = repository.prepare_add_worktree(&destination, head, &interrupt);
+            (checkout, prepared)
+        };
+        // Check out files in parallel once the registration is complete.
+        if let Err(err) = prepared.and_then(|p| p.checkout(gix::progress::Discard, &interrupt)) {
             let error = HocketError::Worktree(format!(
                 "gix could not add worktree {}: {err}",
                 destination.display()

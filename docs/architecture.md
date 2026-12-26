@@ -54,8 +54,11 @@ state and describes the pieces that make it schedulable. Wire formats are in
 
 Each backend locks `.hocket-owners/<task-id>` under the worktree root while
 creating or removing a task directory. The lock covers rollback even if Git
-deletes the checkout before reporting an error. Other task IDs can proceed
-independently. A failed add only reconciles the attempted destination.
+deletes the checkout before reporting an error. A failed add only reconciles
+the attempted destination. On Unix, gix backends lock the common Git directory
+while preparing a registration so another task cannot read a partially written
+link. On other platforms this coordination is process-local. The backends
+release this lock before checking out files.
 
 The file retains a random ID after creation. Hocket writes the same ID to
 `.hocket-owner` in the linked worktree's private Git directory, or inside the

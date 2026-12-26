@@ -64,6 +64,29 @@ fn registrations(repo: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
+fn concurrent_gix_creates_share_a_repository() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    let root = dir.path().join("worktrees");
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for i in 0..8 {
+            let (repo, root, start) = (&repo, &root, &start);
+            scope.spawn(move || {
+                let backend = GixBackend::new(root).unwrap();
+                start.wait();
+                let path = backend.create(repo, "HEAD", &format!("task-{i}")).unwrap();
+                assert!(path.join("README.md").exists());
+            });
+        }
+    });
+    assert_eq!(registrations(&repo).len(), 8);
+}
+
+#[test]
 fn fresh_backends_can_remove_worktrees_under_the_same_root() {
     if !git_available() {
         return;
