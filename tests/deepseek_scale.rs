@@ -515,7 +515,7 @@ async fn run_arm(
         "lagged":lagged, "terminal_events":terminals, "timeline_complete":timeline_complete, "http":report,
     });
     if rt.http.is_some() {
-        // Same order as http.calls. Never substitute an A1 or HTTP end for A2.
+        // Index workflows by local submission. Never substitute an HTTP end for A2.
         // A stop can leave an A2 unsubmitted or complete during shutdown.
         let mut outcomes = vec!["unfinished"; n];
         for (i, id) in ids.iter().enumerate() {
@@ -538,7 +538,7 @@ async fn run_arm(
             };
         }
         row["workflows"] = Value::Array((0..n).map(|i| json!({
-            "submitted_us": starts[i], "completed_us": completed[i], "result": outcomes[i]
+            "index": i, "submitted_us": starts[i], "completed_us": completed[i], "result": outcomes[i]
         })).collect());
         row["latency_samples"] = json!(latencies.len());
     }

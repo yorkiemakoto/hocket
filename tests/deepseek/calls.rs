@@ -9,6 +9,8 @@ use std::sync::{Mutex, OnceLock};
 
 #[derive(Default, Serialize)]
 struct Call {
+    // Local to this arm's call list, including slots that never sent a request.
+    index: usize,
     // Observed task events for release, direct lease calls for hold.
     stream_wait_us: Option<u64>,
     stream_acquired_us: Option<u64>,
@@ -74,10 +76,12 @@ impl Calls {
                     .collect(),
             )
             .unwrap();
-        self.rows
-            .lock()
-            .unwrap()
-            .resize_with(ids.len(), Call::default);
+        *self.rows.lock().unwrap() = (0..ids.len())
+            .map(|index| Call {
+                index,
+                ..Call::default()
+            })
+            .collect();
     }
 
     fn update(&self, id: &str, f: impl FnOnce(&mut Call)) {
@@ -320,4 +324,12 @@ async fn missing_boundaries_cannot_offset_unknown_usage() {
     let unsent = calls.report();
     assert_eq!(unsent["unknown_usage"], 0);
     assert_eq!(unsent["unsent"], 1);
+    let mut indices: Vec<_> = unsent["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["index"].as_u64().unwrap())
+        .collect();
+    indices.sort_unstable();
+    assert_eq!(indices, [0, 1]);
 }

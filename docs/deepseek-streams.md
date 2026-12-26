@@ -66,7 +66,48 @@ conditions. None contributed observations to the pair above.
 
 ## Auditing future pairs
 
-Each new HTTP arm includes `workflows` in the same order as `http.calls`.
+Run the [offline audit](../tests/deepseek/audit_pair.py) and its
+[regressions](../tests/deepseek/test_audit_pair.py) from the repository
+root with Python 3. Neither command starts the scheduler or makes requests.
+
+```sh
+python3 tests/deepseek/audit_pair.py docs/deepseek-high-loopback.jsonl
+python3 tests/deepseek/test_audit_pair.py -v
+```
+
+For a new pair, pass a file containing its two reviewed arm records,
+one JSON object per line, with the runner prefixes removed. The command
+requires one Hold and one Release arm with the same workload size, stream
+cap and source. It returns zero only for a complete, consistent pair.
+
+Each new `workflows` record and each `http.calls` record carries a local
+`index`. Within each arm, each list must contain every integer from 0
+through N − 1 exactly once. The audit checks the two lists independently.
+No calculation joins them by position, index or timestamp.
+
+The [original loopback pair](deepseek-high-loopback.jsonl) predates these
+indices. For this sample only, the [ordinal lookup](../tests/deepseek/loopback_ordinals.json)
+lists the original `submitted_us` values for workflows and `entered_us`
+values for calls, separately for each arm, in their respective recorded
+orders at [`89f57ba`](https://github.com/yorkiemakoto/hocket/blob/89f57ba6f2f7e79470318812fe5757b869faf794/docs/deepseek-high-loopback.jsonl).
+Each timestamp is unique within its original list. The audit maps those
+values back to local positions even if the input lists are shuffled.
+These positions cannot establish which call belongs to a workflow.
+Other pairs require explicit indices. The original file is unchanged.
+
+Each successful call needs a 200 response and valid integer usage. Input
+must be 1–512 tokens, output 1–32, and nonnegative cache hits and misses
+must sum to input. The checker recomputes all four token totals and the
+usage count. Missing usage on a possibly sent request leaves its cost
+unknown. A row without a write or response and without usage counts as
+unsent. Both disqualify the pair. A failed call can still carry known
+usage. No failure qualifies for the comparison.
+
+The regressions use temporary copies. Replacing Release workflow 3
+with workflow 2 without changing the length and separately deleting
+`http.calls[2].usage` both passed the earlier audit. Both now exit with
+status 1. Independently permuting the lists still passes.
+
 All timestamps use the arm's monotonic microsecond clock. A workflow's
 `submitted_us` precedes its A1 submission. Its `completed_us` marks receipt
 of successful A2 termination during measurement. A failed, cancelled or
@@ -74,51 +115,7 @@ unfinished workflow has a non-`ok` result and a null completion time.
 Completion during shutdown is excluded. `latency_samples` counts measured
 successes. The nearest-rank percentile at p uses element
 `ceil(p × latency_samples / 100)` of the sorted latencies, counting from
-one. Both percentiles are null with no samples. A stopped or incomplete
-arm disqualifies the pair regardless of the number of successes.
-
-To repeat this offline audit, use Python 3 from the repository root.
-For a future complete pair, replace the input path with its two reviewed
-JSON records in order, removing only the test runner's line prefixes.
-Never mix API and loopback rows.
-
-```python
-import json
-from collections import Counter
-from pathlib import Path
-
-path = Path("docs/deepseek-high-loopback.jsonl")
-pair = list(map(json.loads, path.read_text().splitlines()))
-assert len(pair) == 2 and {a["arm"] for a in pair} == {"hold", "release"}
-assert len({(a["n"], a["stream_cap"], a["http"]["source"]) for a in pair}) == 1
-for a in pair:
-    h = a["http"]
-    assert a["pass"] and a["timeline_complete"] and h["complete"]
-    assert a["git_ok"] and not h["cost_unknown"]
-    assert a["n"] == a["ok"] == a["latency_samples"] == len(a["workflows"])
-    assert a["n"] == h["eof_windows"] == h["usage_count"] == len(h["calls"])
-    durations, delta = [], Counter()
-    for w, c in zip(a["workflows"], h["calls"]):
-        start, finish = w["submitted_us"], w["completed_us"]
-        left, right = c["flushed_us"], c["eof_us"]
-        assert w["result"] == "ok" and start <= left < right <= finish
-        durations.append(finish - start)
-        delta[left] += 1
-        delta[right] -= 1
-    durations.sort()
-    for p in (50, 95):
-        rank = (p * len(durations) + 99) // 100
-        assert durations[rank - 1] == a[f"p{p}_us"]
-    spans = Counter()
-    previous = active = 0
-    for t in sorted(delta):
-        spans[active] += t - previous
-        active += delta[t]
-        previous = t
-    peak = max(spans)
-    assert active == 0 and peak <= a["stream_cap"]
-    assert (peak, spans[peak]) == (h["eof_peak"], h["eof_peak_us"])
-```
+one. Both percentiles are null with no samples.
 
 The HTTP calculation sums disjoint spans at the maximum overlap of
 half-open intervals. It excludes queueing, connection setup and the

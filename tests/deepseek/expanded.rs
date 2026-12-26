@@ -135,19 +135,25 @@ async fn loopback_high_pair() {
         assert_eq!(row["samples"][1]["submitted"], 32);
         assert_eq!(row["terminal_events"], 65);
         assert_eq!(row["latency_samples"], 32);
+        for records in [&row["workflows"], &row["http"]["calls"]] {
+            let mut indices: Vec<_> = records
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["index"].as_u64().unwrap())
+                .collect();
+            indices.sort_unstable();
+            assert!(indices.into_iter().eq(0..32));
+        }
         let mut times = Vec::new();
-        for (w, call) in row["workflows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .zip(row["http"]["calls"].as_array().unwrap())
-        {
+        for w in row["workflows"].as_array().unwrap() {
             let start = w["submitted_us"].as_u64().unwrap();
             let end = w["completed_us"].as_u64().unwrap();
             assert_eq!(w["result"], "ok");
-            assert!(start <= call["flushed_us"].as_u64().unwrap());
-            assert!(end >= call["eof_us"].as_u64().unwrap());
             times.push(end - start);
+        }
+        for call in row["http"]["calls"].as_array().unwrap() {
+            assert!(call["flushed_us"].as_u64().unwrap() < call["eof_us"].as_u64().unwrap());
         }
         times.sort_unstable();
         assert_eq!(times.len(), 32);
@@ -251,8 +257,16 @@ async fn stop_and_redact() {
             assert_eq!(row["terminal_events"], 1025);
         }
         if reply == Reply::Gated {
-            assert_eq!(row["workflows"][0]["result"], "a_cancelled");
-            assert_eq!(row["http"]["calls"][0]["error"], "interrupted");
+            assert!(row["workflows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["index"] == 0 && w["result"] == "a_cancelled"));
+            assert!(row["http"]["calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["error"] == "interrupted"));
         }
         if !matches!(reply, Reply::Invalid(_)) {
             assert_eq!(row["http"]["cost_unknown"], true);
