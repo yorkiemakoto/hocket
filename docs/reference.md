@@ -34,9 +34,11 @@ Arrays, unknown fields and missing or mistyped fields return `400 invalid_spec`.
 The `auto`, `gix` and `git-cli` backends require the readable root of a Git
 working tree, linked worktree or bare repository. The daemon checks the
 canonical path and resolves `base_ref` to one commit. A subdirectory,
-unreadable repository, exclusion or invalid revision returns `400 invalid_spec`
-before a task is created. The `plain` test backend skips Git checks. Provider
-quotas are checked when `llm_wait_ms > 0`.
+unreadable repository (including inaccessible Git metadata), exclusion or
+invalid revision returns `400 invalid_spec` before a task is created. Corrupt
+Git data encountered during validation and failures to start Git return
+`500 worktree_error`. The `plain` test backend skips Git checks. Provider quotas
+are checked when `llm_wait_ms > 0`.
 
 Errors are RFC 9457 problem details with
 `content-type: application/problem+json`:

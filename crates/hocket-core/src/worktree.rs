@@ -67,8 +67,7 @@ fn prepare_root(root: &Path) -> Result<PathBuf> {
 
 fn check_repo_directory(repo: &Path) -> Result<()> {
     use std::io::ErrorKind;
-    // Opening the directory also checks read access, unlike metadata alone.
-    std::fs::read_dir(repo).map_err(|err| match err.kind() {
+    let read_error = |err: std::io::Error| match err.kind() {
         ErrorKind::NotFound
         | ErrorKind::PermissionDenied
         | ErrorKind::NotADirectory
@@ -77,7 +76,36 @@ fn check_repo_directory(repo: &Path) -> Result<()> {
             HocketError::InvalidSpec(format!("cannot read repo {}: {err}", repo.display()))
         }
         _ => HocketError::Io(err),
-    })?;
+    };
+    // Opening "." inside the directory requires both read and search access.
+    std::fs::read_dir(repo.join(".")).map_err(read_error)?;
+
+    // Git may report an inaccessible object database as "not a repository".
+    // Check actual access before either backend interprets the repository.
+    // Linked worktrees have a gitfile and share objects and refs with the main checkout.
+    let dot_git = repo.join(".git");
+    let git_dir = if dot_git.is_file() {
+        gix::discover::path::from_gitdir_file(&dot_git).map_err(|_| invalid_repo(repo))?
+    } else if dot_git.is_dir() {
+        dot_git
+    } else if repo.join("HEAD").is_file() {
+        repo.to_path_buf()
+    } else {
+        return Err(invalid_repo(repo));
+    };
+    let common = gix::discover::path::from_plain_file_relative_to_file(&git_dir.join("commondir"))
+        .transpose()
+        .map_err(read_error)?
+        .unwrap_or(git_dir);
+    for name in ["objects", "refs"] {
+        std::fs::read_dir(common.join(name).join(".")).map_err(read_error)?;
+    }
+    for name in ["config", "packed-refs"] {
+        let path = common.join(name);
+        if path.is_file() {
+            std::fs::File::open(path).map_err(read_error)?;
+        }
+    }
     Ok(())
 }
 
@@ -149,7 +177,14 @@ impl GixBackend {
             repository.workdir().unwrap_or_else(|| repository.git_dir()),
         )?;
         let revision_error = |err: gix::Error| {
-            if err.is_resource_exhausted() || err.is_corrupted() || err.can_retry() {
+            // A missing name (including an unborn HEAD) is a bad revision.
+            // A real ref pointing to an absent object is a damaged repository.
+            let broken_ref = err.is_not_found()
+                && repository
+                    .find_reference(base_ref)
+                    .and_then(|mut r| r.follow_to_object())
+                    .is_ok_and(|id| matches!(repository.try_find_object(id), Ok(None)));
+            if broken_ref || err.is_resource_exhausted() || err.is_corrupted() || err.can_retry() {
                 HocketError::Worktree(format!("gix could not resolve base_ref {base_ref}: {err}"))
             } else {
                 invalid_revision(base_ref)
@@ -277,19 +312,21 @@ impl GitCliBackend {
 
         let resolve_one = |spec: &str| {
             let output = rev_parse(&["--verify", "--quiet", "--end-of-options", spec])?;
-            match output.status.code() {
-                // Out-of-range reflog lookups can exit 128 even in a healthy repository.
-                Some(1 | 128) => Err(invalid_revision(base_ref)),
-                // Exclusions like ^HEAD can succeed but print a caret before the ID.
-                Some(0) => gix::ObjectId::from_hex(
-                    output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout),
-                )
-                .map_err(|_| invalid_revision(base_ref)),
-                _ => Err(HocketError::Worktree(format!(
+            if !output.status.success() {
+                // Git uses 1 and 128 for both bad revisions and corrupt data.
+                // Use typed errors to diagnose those failures without parsing
+                // localized stderr. If the source checks out, Git itself failed.
+                if matches!(output.status.code(), Some(1 | 128)) {
+                    GixBackend::resolve(repo, base_ref)?;
+                }
+                return Err(HocketError::Worktree(format!(
                     "git rev-parse failed: {}",
                     output.status
-                ))),
+                )));
             }
+            // Exclusions like ^HEAD can succeed but print a caret before the ID.
+            gix::ObjectId::from_hex(output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout))
+                .map_err(|_| invalid_revision(base_ref))
         };
         // Resolve the original expression first. Appending a peel operator to
         // e.g. :/message would change the pattern being searched for.
@@ -405,9 +442,15 @@ impl FallbackWorktreeBackend {
 
 impl WorktreeBackend for FallbackWorktreeBackend {
     fn validate_source(&self, repo: &Path, base_ref: &str) -> Result<()> {
-        self.primary
-            .validate_source(repo, base_ref)
-            .or_else(|_| self.fallback.validate_source(repo, base_ref))
+        let Err(primary) = self.primary.validate_source(repo, base_ref) else {
+            return Ok(());
+        };
+        // The fallback may support more revisions. If both fail, preserve
+        // storage errors even when the other backend reports a bad spec.
+        match self.fallback.validate_source(repo, base_ref) {
+            Err(HocketError::InvalidSpec(_)) => Err(primary),
+            result => result,
+        }
     }
 
     fn create(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf> {

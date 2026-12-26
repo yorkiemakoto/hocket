@@ -103,6 +103,118 @@ async fn git_backends_distinguish_revision_and_repository_errors() {
 }
 
 #[tokio::test]
+async fn corrupt_repository_data_is_not_a_bad_revision() {
+    if !common::git_available() {
+        return;
+    }
+    for kind in [WorktreeKind::Gix, WorktreeKind::GitCli, WorktreeKind::Auto] {
+        let harness = HarnessBuilder::new().worktree_kind(kind).build();
+        let (base, server) = spawn_server(harness.scheduler.clone()).await;
+        let client = http_client();
+        let spec = harness.spec(&[], 0);
+        let submit = || {
+            client
+                .post(format!("{base}/v1/tasks"))
+                .header("Idempotency-Key", "repair")
+                .json(&spec)
+                .send()
+        };
+        let id = common::git(&harness.repo, &["rev-parse", "HEAD"]);
+        let (prefix, suffix) = id.trim().split_at(2);
+        let git_dir = harness.repo.join(".git");
+        let object = git_dir.join("objects").join(prefix).join(suffix);
+        common::git(&harness.repo, &["pack-refs", "--all", "--prune"]);
+        for (file, bytes) in [
+            (
+                git_dir.join("packed-refs"),
+                Some(b"invalid packed ref\n".as_slice()),
+            ),
+            (object.clone(), Some(b"corrupt object")),
+            (object.clone(), Some(b"")),
+            (object, None),
+        ] {
+            // Replace the loose object rather than writing through a read-only file.
+            let backup = git_dir.join("backup");
+            std::fs::rename(&file, &backup).unwrap();
+            if let Some(bytes) = bytes {
+                std::fs::write(&file, bytes).unwrap();
+            }
+            let response = submit().await.unwrap();
+            std::fs::rename(&backup, &file).unwrap();
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                "{kind:?} {file:?}"
+            );
+            assert_eq!(
+                response.headers()["content-type"],
+                "application/problem+json"
+            );
+            let problem: ProblemDetails = response.json().await.unwrap();
+            assert_eq!(problem.status, 500);
+            assert_eq!(problem.code.as_deref(), Some("worktree_error"));
+            assert!(harness.scheduler.tasks().is_empty());
+        }
+        let repaired: CreateTaskResponse = submit().await.unwrap().json().await.unwrap();
+        harness.wait(&repaired.id, TaskState::Completed).await;
+        server.abort();
+        harness.shutdown().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_git_metadata_is_rejected_before_admission() {
+    use std::os::unix::fs::PermissionsExt;
+    if !common::git_available() {
+        return;
+    }
+    for kind in [WorktreeKind::Gix, WorktreeKind::GitCli, WorktreeKind::Auto] {
+        let harness = HarnessBuilder::new().worktree_kind(kind).build();
+        let (base, server) = spawn_server(harness.scheduler.clone()).await;
+        let client = http_client();
+        let submit = || {
+            client
+                .post(format!("{base}/v1/tasks"))
+                .header("Idempotency-Key", "readable")
+                .json(&harness.spec(&[], 0))
+                .send()
+        };
+        for (entry, mode) in [
+            ("objects", 0),
+            ("objects", 0o444),
+            ("refs", 0),
+            ("refs", 0o444),
+            ("config", 0),
+        ] {
+            let path = harness.repo.join(".git").join(entry);
+            let original = path.metadata().unwrap().permissions();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            // Some privileged runners retain access even after chmod.
+            let probe = if mode == 0o444 {
+                path.join("probe")
+            } else {
+                path.clone()
+            };
+            let denied = std::fs::File::open(probe)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+            if !denied {
+                std::fs::set_permissions(&path, original).unwrap();
+                continue;
+            }
+            let response = submit().await;
+            std::fs::set_permissions(&path, original).unwrap();
+            assert_bad_request(response.unwrap(), "invalid_spec").await;
+            assert!(harness.scheduler.tasks().is_empty());
+        }
+        let restored: CreateTaskResponse = submit().await.unwrap().json().await.unwrap();
+        harness.wait(&restored.id, TaskState::Completed).await;
+        server.abort();
+        harness.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn missing_and_mistyped_fields_are_bad_requests() {
     let harness = HarnessBuilder::new()
         .without_repo()
