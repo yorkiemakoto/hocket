@@ -1,7 +1,7 @@
 # Architecture
 
-One process, no database: `hocketd` (axum) on top of the scheduler in
-`hocket-core`. This page follows a task from `POST /v1/tasks` to a terminal
+The axum daemon `hocketd` and the scheduler in `hocket-core` share one
+process. This page follows a task from `POST /v1/tasks` to a terminal
 state and describes the pieces that make it schedulable. Wire formats are in
 [Reference](reference.md); what each piece costs is in
 [Benchmarks](benchmarks.md).
@@ -12,11 +12,11 @@ state and describes the pieces that make it schedulable. Wire formats are in
      POST /v1/tasks       GET /v1/tasks/{id}     GET /metrics
          |                        |                    |
  +-------v------------------------v--------------------v---------+
- |  hocketd  (axum, 127.0.0.1:8787, no auth, no database)        |
+ |  hocketd  (axum, 127.0.0.1:8787, no auth)                     |
  +------------------------------+-------------------------------+
                                 |
  +------------------------------v-------------------------------+
- |  TaskScheduler                                               |
+ |  TaskScheduler  (memory or local SQLite)                      |
  |    admission loop  ->  task future  ->  state machine         |
  +------+---------------+---------------+---------------+-------+
         |               |               |               |
@@ -33,8 +33,8 @@ state and describes the pieces that make it schedulable. Wire formats are in
 1. `POST /v1/tasks` checks the spec and any active LLM provider. Git backends
    verify the repository and resolve `base_ref` to a commit before the task
    enters the queue. This runs on a blocking thread outside the scheduler and
-   idempotency locks. The daemon rechecks the idempotency key and the scheduler
-   checks for shutdown before storing the task as `Admitted` and queueing it.
+   idempotency locks. The scheduler rechecks the key and the shutdown flag
+   before storing the task as `Admitted` and queueing it.
 2. The admission loop keeps tasks in FIFO order until a CPU + I/O pair is
    available. It removes the head and registers its worker under one lock,
    so cancellation can always find the task.
@@ -54,6 +54,37 @@ state and describes the pieces that make it schedulable. Wire formats are in
    metrics. `Failed`: release every lease and record the error; the worktree is
    kept for post-mortem. `Cancelled`: reachable from any non-terminal state via
    `POST /v1/tasks/{id}/cancel`, shutdown or a task deadline.
+
+## Durable admission and recovery
+
+With [`--database`](reference.md#durable-tasks) the scheduler owns one SQLite
+connection in exclusive locking mode, WAL journal mode and FULL synchronous
+mode. A task row records acceptance. Its initial snapshot contains the
+immutable decoded spec, ID, timestamps and `Admitted` state. The same INSERT
+stores the absolute deadline and optional key with a uniqueness constraint on
+`(scope, retry_key)`. Retries compare every decoded field including the exact
+repository spelling. The scheduler rebuilds the retry index from those rows.
+
+HTTP and MCP run validation and admission on blocking threads. The scheduler
+serializes the final key check, commit and publication. It reserves admission
+under the lifecycle lock, releases that lock for the transaction and only
+then publishes to the registry and FIFO. Shutdown waits for a reserved
+admission. Client disconnects cannot interrupt publication. A future queue
+limit (#6) belongs at that reservation point after replay lookup, with the
+reservation released on rollback.
+
+Each worker commits `Provisioning` before creating a checkout and commits
+`Running` before commands. It checkpoints suspension, resumption and terminal
+states before publishing them. No connection or queue lock spans execution,
+model calls or cleanup. Database writes run outside Tokio runtime threads.
+Lease-only updates and SSE events are transient.
+
+Startup reads rows in insertion order and commits reconciliation in one
+transaction before starting the loop. Unexpired, pristine `Admitted` rows
+rejoin the FIFO with the remaining original budget. Expired ones become
+`Cancelled`. Provisioning checks the current provider and source again.
+A crash between commit and HTTP response can therefore leave a valid
+accepted task. Retry with the original key to find it.
 
 ## Worktree cleanup
 

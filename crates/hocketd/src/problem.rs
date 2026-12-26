@@ -85,6 +85,14 @@ impl From<HocketError> for ApiError {
     fn from(err: HocketError) -> Self {
         let detail = err.to_string();
         match &err {
+            HocketError::IdempotencyConflict => Self::conflict("idempotency_conflict", detail)
+                .with_instance("/v1/tasks"),
+            HocketError::Storage(_) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+                "Service Unavailable",
+                "Task storage is unavailable. Check the task or retry with the same key after recovery.",
+            ),
             HocketError::ShuttingDown => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "shutting_down",

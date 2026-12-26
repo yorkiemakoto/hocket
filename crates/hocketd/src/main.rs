@@ -17,6 +17,9 @@ struct Args {
     /// Address to listen on.
     #[arg(long, default_value = "127.0.0.1:8787")]
     addr: SocketAddr,
+    /// Persist tasks and retry keys in this single-owner SQLite file.
+    #[arg(long, value_name = "PATH")]
+    database: Option<PathBuf>,
     /// Directory that holds one worktree per task.
     #[arg(long, default_value = ".hocket/worktrees")]
     worktrees_root: PathBuf,
@@ -83,7 +86,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let listener = tokio::net::TcpListener::bind(args.addr).await?;
     let addr = listener.local_addr()?;
-    let scheduler = TaskScheduler::start(config, backends);
+    let scheduler = match args.database {
+        Some(path) => TaskScheduler::start_durable(config, backends, path).await?,
+        None => TaskScheduler::start(config, backends),
+    };
     let state = AppState::new(scheduler.clone()).with_mcp(args.enable_mcp);
     tracing::info!(
         %addr,
@@ -93,12 +99,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shutdown = scheduler.clone();
     let served = axum::serve(listener, router(state))
         .with_graceful_shutdown(async move {
-            shutdown_signal().await;
+            tokio::select! {
+                _ = shutdown_signal() => {}
+                _ = shutdown.storage_failure() => {}
+            }
             // SSE connections drain only after their tasks reach a terminal state.
             shutdown.begin_shutdown();
         })
         .await;
     scheduler.shutdown().await;
+    scheduler.check_storage()?;
     served?;
     Ok(())
 }
@@ -207,6 +217,7 @@ mod tests {
     fn args() -> Args {
         Args {
             addr: "127.0.0.1:8787".parse().expect("address"),
+            database: None,
             worktrees_root: PathBuf::from("worktrees"),
             outputs_root: PathBuf::from("outputs"),
             cpu_slots: 1,

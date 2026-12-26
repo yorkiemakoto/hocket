@@ -5,10 +5,8 @@
 //! OpenAPI document is served at `/openapi.json`; an optional stateless MCP
 //! endpoint is mounted at `/mcp` when the daemon enables MCP.
 
-use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
@@ -19,7 +17,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
-use hocket_core::scheduler::PreparedSubmission;
 use hocket_core::{HocketError, MetricsSnapshot, Task, TaskScheduler, TaskSpec, TaskState};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -35,12 +32,6 @@ pub use problem::{ApiError, ProblemDetails};
 
 const OPENAPI_JSON: &str = include_str!("../../../openapi.json");
 
-#[derive(Debug, Clone)]
-struct IdempotencyEntry {
-    fingerprint: String,
-    task_id: String,
-}
-
 /// Shared daemon state.
 #[derive(Clone)]
 pub struct AppState {
@@ -48,16 +39,14 @@ pub struct AppState {
     pub scheduler: TaskScheduler,
     /// Whether the MCP endpoint is mounted at `/mcp`.
     pub mcp_enabled: bool,
-    idempotency: Arc<Mutex<HashMap<String, IdempotencyEntry>>>,
 }
 
 impl AppState {
-    /// Build state with MCP disabled and an empty idempotency table.
+    /// Build state with MCP disabled. HTTP and MCP share scheduler retry keys.
     pub fn new(scheduler: TaskScheduler) -> Self {
         Self {
             scheduler,
             mcp_enabled: false,
-            idempotency: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -67,84 +56,36 @@ impl AppState {
         self
     }
 
-    async fn prepare_submission(&self, spec: TaskSpec) -> Result<PreparedSubmission, ApiError> {
-        let scheduler = self.scheduler.clone();
-        tokio::task::spawn_blocking(move || scheduler.prepare_submission(spec))
-            .await
-            .map_err(|err| HocketError::Worktree(format!("source validation failed: {err}")))?
-            .map_err(ApiError::from)
-    }
-
-    /// Validate and submit a task, honouring an optional idempotency key.
+    /// HTTP and MCP both enter the same local trust domain. Validation and
+    /// commit run off the runtime threads, including for keyless requests.
     pub(crate) async fn submit_task(
         &self,
         spec: TaskSpec,
         idempotency_key: Option<&str>,
     ) -> Result<(String, TaskState), ApiError> {
-        let Some(key) = idempotency_key.map(str::trim) else {
-            let id = self.prepare_submission(spec).await?.enqueue()?;
-            return Ok(self.submission_status(id));
-        };
-        if key.is_empty() {
+        let key = idempotency_key.map(str::trim);
+        if key == Some("") {
             return Err(ApiError::bad_request(
                 "invalid_idempotency_key",
                 "Idempotency-Key must not be empty",
             ));
         }
-        if key.len() > 255 {
+        if key.is_some_and(|key| key.len() > 255) {
             return Err(ApiError::bad_request(
                 "invalid_idempotency_key",
                 "Idempotency-Key must be at most 255 bytes",
             ));
         }
-
-        let fingerprint = serde_json::to_string(&spec).map_err(|err| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "Internal error",
-                err.to_string(),
-            )
-        })?;
-        let replay = |entry: &IdempotencyEntry| {
-            if entry.fingerprint != fingerprint {
-                return Err(ApiError::conflict(
-                    "idempotency_conflict",
-                    "Idempotency-Key was reused with a different request body",
-                )
-                .with_instance("/v1/tasks"));
-            }
-            Ok(self.submission_status(entry.task_id.clone()))
-        };
-        let entries = || self.idempotency.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = entries().get(key) {
-            return replay(entry);
-        }
-        // Never hold the idempotency lock across Git I/O. A concurrent
-        // submission may have committed this key while we were validating.
-        let prepared = self.prepare_submission(spec).await;
-        let mut guard = entries();
-        if let Some(entry) = guard.get(key) {
-            return replay(entry);
-        }
-        let id = prepared?.enqueue()?;
-        guard.insert(
-            key.to_string(),
-            IdempotencyEntry {
-                fingerprint,
-                task_id: id.clone(),
-            },
-        );
-        Ok(self.submission_status(id))
-    }
-
-    fn submission_status(&self, id: String) -> (String, TaskState) {
-        let state = self
-            .scheduler
-            .task(&id)
-            .map(|task| task.state)
-            .unwrap_or(TaskState::Admitted);
-        (id, state)
+        let scheduler = self.scheduler.clone();
+        let key = key.map(str::to_owned);
+        let id = tokio::task::spawn_blocking(move || match key {
+            Some(key) => scheduler.submit_with_key(spec, &key),
+            None => scheduler.submit(spec),
+        })
+        .await
+        .map_err(|err| HocketError::Worktree(format!("submission failed: {err}")))??;
+        let task = self.scheduler.task(&id).expect("published submission");
+        Ok((id, task.state))
     }
 
     /// Build one page of the task list.
@@ -429,7 +370,11 @@ async fn task_events(
             task
         } else {
             loop {
-                match event_state.rx.recv().await {
+                let event = tokio::select! {
+                    _ = event_state.app.scheduler.storage_failure() => return None,
+                    event = event_state.rx.recv() => event,
+                };
+                match event {
                     Ok(task) if task.id == event_state.id => break task,
                     Ok(_) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {

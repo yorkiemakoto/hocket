@@ -11,6 +11,12 @@ pub enum HocketError {
     /// The scheduler no longer accepts new tasks.
     #[error("scheduler is shutting down")]
     ShuttingDown,
+    /// A submission key already refers to a different spec.
+    #[error("Idempotency-Key was reused with a different request body")]
+    IdempotencyConflict,
+    /// The task database could not be opened, recovered or written.
+    #[error("task storage unavailable: {0}")]
+    Storage(String),
     /// The requested task id is not known to the scheduler.
     #[error("unknown task: {0}")]
     UnknownTask(String),
