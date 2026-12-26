@@ -132,7 +132,12 @@ stream quota. Outputs land in `<outputs-root>/<task-id>/`:
 stdout.log   one section per command, with exit code and duration
 stderr.log   the same sections for standard error
 llm.txt      the model response, when the task took an LLM step
+home/        task-local HOME, created when a command runs
 ```
+
+Commands start with a fixed `PATH`, a task-local `HOME` and `LANG=C`.
+See [Command environment](docs/reference.md#command-environment) for details
+on using tools and scripts that rely on user settings.
 
 ## Documentation
 

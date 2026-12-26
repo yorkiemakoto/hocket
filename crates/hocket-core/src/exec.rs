@@ -99,16 +99,23 @@ impl CommandExecutor for TokioCommandExecutor {
         timeout: Duration,
     ) -> Result<CommandResult> {
         self.isolation.prepare(scope)?;
-        tokio::fs::create_dir_all(output_dir).await?;
+        // Commands change cwd, and the daemon accepts relative output roots.
+        // Keep user configuration outside the checkout and local to this task.
+        let home = std::path::absolute(output_dir)?.join("home");
+        tokio::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&home)
+            .await?;
 
         let started = Instant::now();
         let argv = plain_argv(command);
-        let mut child = match spawn(&argv, command, worktree) {
+        let mut child = match spawn(&argv, command, worktree, &home) {
             Ok(child) => child,
             // The shell resolves what this process cannot see and reports a
             // missing program as exit 127, so it decides whenever the direct
             // execve fails.
-            Err(_) if argv.is_some() => spawn(&None, command, worktree)
+            Err(_) if argv.is_some() => spawn(&None, command, worktree, &home)
                 .map_err(|err| HocketError::Command(format!("failed to spawn sh: {err}")))?,
             Err(err) => return Err(HocketError::Command(format!("failed to spawn sh: {err}"))),
         };
@@ -291,6 +298,7 @@ fn spawn(
     argv: &Option<Vec<String>>,
     command: &str,
     worktree: &Path,
+    home: &Path,
 ) -> std::io::Result<tokio::process::Child> {
     let mut cmd = match argv {
         Some(argv) => {
@@ -299,12 +307,16 @@ fn spawn(
             cmd
         }
         None => {
-            let mut cmd = tokio::process::Command::new("sh");
+            let mut cmd = tokio::process::Command::new("/bin/sh");
             cmd.arg("-c").arg(command);
             cmd
         }
     };
-    cmd.current_dir(worktree)
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home)
+        .env("LANG", "C")
+        .current_dir(worktree)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -453,6 +465,87 @@ mod tests {
                 "{command:?} must stay on the shell"
             );
         }
+    }
+
+    // Re-run just this test in a disposable process. Only synthetic values
+    // can reach the commands and their logs, even on a regression.
+    #[cfg(unix)]
+    fn in_isolated_process(test: &str) -> bool {
+        if std::env::var("HOCKET_EXEC_TEST_MARKER").as_deref() == Ok(test) {
+            return true;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("exec::tests::{test}")])
+            .current_dir(&root)
+            .env_clear()
+            .env("HOCKET_EXEC_TEST_MARKER", test)
+            .env("HOME", &root)
+            .env("XDG_CONFIG_HOME", &root)
+            .env("LANG", "POSIX")
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains(test), "{stdout}");
+        false
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn task_environment_is_built_from_scratch() {
+        const TEST: &str = "task_environment_is_built_from_scratch";
+        if !in_isolated_process(TEST) {
+            return;
+        }
+
+        let parent = std::env::current_dir().unwrap();
+        std::os::unix::fs::symlink("/bin/sh", "parent-only-tool").unwrap();
+        let home = parent.join("out/home");
+        std::fs::create_dir("worktree").unwrap();
+        let executor = executor();
+        let run = |command| {
+            executor.run(
+                "task-1",
+                Path::new("worktree"),
+                command,
+                Path::new("out"),
+                Duration::from_secs(10),
+            )
+        };
+
+        let direct = run("env").await.unwrap();
+        assert_eq!(direct.exit_code, Some(0));
+        let mut vars: Vec<_> = direct.stdout.lines().collect();
+        vars.sort_unstable();
+        assert_eq!(
+            vars,
+            [
+                format!("HOME={}", home.display()),
+                "LANG=C".into(),
+                "PATH=/usr/bin:/bin".into()
+            ]
+        );
+
+        let shell = run(r#"COLOR=blue sh -c '
+            test -d "$HOME" &&
+            test -z "${HOCKET_EXEC_TEST_MARKER+x}${XDG_CONFIG_HOME+x}" &&
+            printf "%s\n" "$HOME" "$PATH" "$LANG" "$COLOR"
+        '"#)
+        .await
+        .unwrap();
+        assert_eq!(shell.exit_code, Some(0));
+        assert_eq!(
+            shell.stdout,
+            format!("{}\n/usr/bin:/bin\nC\nblue\n", home.display())
+        );
+
+        // Neither the direct lookup nor its shell fallback may find a
+        // program installed only on the parent's PATH.
+        assert_eq!(run("parent-only-tool").await.unwrap().exit_code, Some(127));
+        assert_eq!(std::env::var("HOCKET_EXEC_TEST_MARKER").unwrap(), TEST);
+        assert_eq!(std::env::var_os("HOME").unwrap(), parent);
     }
 
     #[tokio::test]
@@ -607,11 +700,18 @@ mod tests {
         use std::io::Write;
         use std::os::fd::OwnedFd;
 
+        // Other tests can fork while the pipe is open and briefly hold a
+        // copy of the reader until exec, racing the BrokenPipe assertion.
+        if !in_isolated_process("deadline_drops_a_pipe_held_outside_the_process_group") {
+            return;
+        }
+
         // Keep the writer here to model a descendant in a different session.
         // Killing the command group cannot cause EOF on this pipe.
         let (reader, mut writer) = io::pipe().expect("pipe");
         writer.write_all(b"abcdef").expect("write");
-        let mut child = spawn(&None, "printf err >&2", Path::new(".")).expect("spawn");
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn(&None, "printf err >&2", dir.path(), dir.path()).expect("spawn");
         let stdout = std::process::ChildStdout::from(OwnedFd::from(reader));
         child.stdout = Some(tokio::process::ChildStdout::from_std(stdout).expect("stdout"));
         let group = ProcessGroup::new(child, "task-1", &NoopBackend);
@@ -751,7 +851,8 @@ mod tests {
     #[tokio::test]
     async fn capture_error_reaps_the_child_before_returning() {
         let isolation = TestIsolation::new();
-        let mut child = spawn(&None, "exec sleep 10", Path::new(".")).expect("spawn");
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn(&None, "exec sleep 10", dir.path(), dir.path()).expect("spawn");
         isolation.attach("task-1", child.id().unwrap()).unwrap();
         child.stderr.take();
         let group = ProcessGroup::new(child, "task-1", &isolation);

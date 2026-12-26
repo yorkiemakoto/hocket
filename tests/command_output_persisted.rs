@@ -1,10 +1,58 @@
 mod common;
 
+use std::sync::Arc;
+
 use common::{
-    get_task_http, http_client, spawn_server, submit_http, wait_for_state_http, HarnessBuilder,
+    get_task_http, http_client, spawn_server, submit_http, wait_for_state_http, CountingExecutor,
+    HarnessBuilder,
 };
-use hocket_core::TaskState;
+use hocket_core::{NoopBackend, TaskState, TokioCommandExecutor};
 use hocketd::ProblemDetails;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_tasks_keep_separate_git_config_between_commands() {
+    if !common::git_available() {
+        eprintln!("SKIPPED: git is not available");
+        return;
+    }
+
+    // Hold both tasks in Running while seeding their temporary homes.
+    let executor = CountingExecutor::gated(
+        Arc::new(TokioCommandExecutor::new(Arc::new(NoopBackend))),
+        Arc::new(tokio::sync::Semaphore::new(0)),
+    );
+    let harness = HarnessBuilder::new().executor(executor.clone()).build();
+    let commands = [
+        "git config --get hocket.color",
+        "git status --porcelain && git config --get hocket.color",
+    ];
+    let tasks = ["blue", "green"].map(|color| (harness.submit(&commands, 0), color));
+    for (id, color) in &tasks {
+        let task = harness.wait(id, TaskState::Running).await;
+        let home = task.output_dir.unwrap().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join(".gitconfig"),
+            format!("[hocket]\ncolor = {color}\n"),
+        )
+        .unwrap();
+    }
+    executor.release(tasks.len() * commands.len());
+    for (id, color) in tasks {
+        let task = harness.wait(&id, TaskState::Completed).await;
+        let log = std::fs::read_to_string(task.output_dir.unwrap().join("stdout.log")).unwrap();
+        let lines: Vec<_> = log
+            .lines()
+            .filter(|line| !line.starts_with("=== "))
+            .collect();
+        assert_eq!(
+            lines,
+            [color, color],
+            "expected only this task's color and a clean checkout"
+        );
+    }
+    harness.shutdown().await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn command_output_persisted() {
