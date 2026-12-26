@@ -442,6 +442,7 @@ impl CountingExecutor {
 impl CommandExecutor for CountingExecutor {
     async fn run(
         &self,
+        scope: &str,
         worktree: &Path,
         command: &str,
         output_dir: &Path,
@@ -452,7 +453,9 @@ impl CommandExecutor for CountingExecutor {
             let permit = gate.acquire().await.expect("gate closed");
             permit.forget();
         }
-        self.inner.run(worktree, command, output_dir, timeout).await
+        self.inner
+            .run(scope, worktree, command, output_dir, timeout)
+            .await
     }
 }
 

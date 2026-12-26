@@ -50,6 +50,16 @@ state and describes the pieces that make it schedulable. Wire formats are in
    kept for post-mortem. `Cancelled`: reachable from any non-terminal state via
    `POST /v1/tasks/{id}/cancel`, shutdown or a task deadline.
 
+## Command execution
+
+The scheduler passes the task id to the executor as the isolation scope.
+One command timeout covers waiting for the process and reading both output
+streams. A background process can keep a pipe open after the shell exits.
+At the deadline the executor closes both readers, kills the process group
+and reaps the direct child. It saves the output captured up to that point
+and reports a timeout. A process that starts a new session can escape the
+group, but its open pipes cannot delay completion.
+
 ## Cancellation and shutdown
 
 A queued cancellation removes the task immediately. For an in-flight task,
