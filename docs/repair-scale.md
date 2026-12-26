@@ -3,7 +3,8 @@
 [Inputs and stopping rules](../scripts/bench/repair/scale/PROTOCOL.md) ·
 [Per-arm and per-developer tables](repair-scale/rounds.md) ·
 [Scale archive](repair-scale/) · [Independent follow-up](repair-extension/rounds.md) ·
-[4,096 and 10,000 archive](repair-extension/)
+[4,096 and 10,000 archive](repair-extension/) · [Key-only comparison](repair-mapping/rounds.md) ·
+[Contention retest](repair-contention/rounds.md)
 
 **At 10,000 repairs and four mixed producers**, planned busy Git p95
 was **447 ms on asyncio and 496 ms on Hocket**. Both passed the one-second
@@ -166,6 +167,81 @@ Batch rotates actual submissions. With four producers bypassing the
 queue, planned p95 was 2.633 s on asyncio, 2.652 s on Hocket and
 30.047 s on fixed. No other process was submitting work to these backends.*
 
+### Keeping the two bulk calls fixed and changing only their keys
+
+In this [separate experiment](../scripts/bench/repair/scale/MAPPING.md)
+dev0 and dev1 each sent 64 repairs in a single call, 28 timed Git
+checks and seven digests. Git 0 was dev0's additional receipt 129.
+Seed 0, the two batch boundaries, per-ID delays and schedule were
+identical. The only input change within each policy was the key map.
+The first letter is dev0's key and the second is dev1's. There was
+one pre-arm pause for host load. No observed arm was repeated.
+
+| Policy | Keys | Git p95, asyncio / Hocket / fixed, ms | Git 0 dispatch, same order |
+|---|---|---:|---:|
+| Direct | ab | 2575 / 2582 / 30409 | 129 / 129 / 129 |
+| Source | ab | 5177 / 4329 / 29994 | 240 / 235 / 129 |
+| Source | ba | 4313 / 4383 / 31156 | 229 / 233 / 147 |
+| Source | aa | 4357 / 4398 / 30686 | 235 / 235 / 129 |
+| Batch | aa | 212 / 235 / 1146 | 3 / 3 / 3 |
+| Batch | ba | 240 / 266 / 1283 | 5 / 4 / 4 |
+| Batch | ab | 225 / 230 / 1443 | 3 / 3 / 4 |
+
+Both producers were busy. Exchanging their names could not move an
+item through its own fresh FIFO. Keeping two identifiable calls inside
+one key was enough for call rotation to help. All 56 timed Git commands
+finished within one second on each releasing path under every batch
+mapping. Digest p95 ranged from 188 to 276 ms across those six arms.
+Fixed had a p95 above a second already at two producers here. These
+21 observations stand apart from the scale and fan-in series.
+
+[Per-producer permits and waits](repair-mapping/rounds.md#producer-detail)
+show the trade. On Hocket with merged keys, dev1's first four permits
+were 107, 109, 111 and 113 under source FIFO and 2, 5, 7 and 9 with
+call rotation. Its short-command p95 from receipt to entry fell from
+4,366 to 196 ms. Its read p95 on the same clock rose from 4,369 to
+5,835 ms. In direct mode its short dispatch p95 was just 0.126 ms,
+yet entry took 2,562 ms at p95. An early POST can move the backlog
+inside the daemon. See the [raw order](repair-mapping/) for all turns.
+
+### Increasing the number of active producers
+
+The original 128-repair controls tested one, four and sixteen producers.
+With call rotation, sixteen was the first of those widths at which both
+releasing paths exceeded a second. Each later command had to wait for
+service by its own developer. At that width even receipt 129 waited
+for dispatch positions 46 and 47 on asyncio and Hocket.
+
+The [experimental queue](../scripts/bench/repair/scale/REMEDY.md)
+shares observed permit time between first turns of calls and work
+already making progress, then between producers. Initial bulk calls
+also get first turns. The rule never looks at the payload. These
+[separate results](repair-contention/rounds.md) use one trial per cell
+and the earlier controls. Each pair of columns shows the original
+batch policy followed by the experiment. All 56 timed arrivals count.
+
+| Producers | Path | Git p95, ms | Digest p95, ms | Oldest first wait, s | Repairs by 8 s |
+|---:|---|---:|---:|---:|---:|
+| 4 | asyncio | 356 → 90 | 473 → 70 | 6.077 → 5.956 | 128 → 128 |
+| 4 | Hocket | 470 → 92 | 613 → 66 | 7.097 → 5.827 | 128 → 128 |
+| 4 | Fixed | 2661 → 3408 | 2822 → 3362 | 31.879 → 31.978 | 26 → 25 |
+| 16 | asyncio | 1676 → 427 | 2155 → 825 | 6.648 → 5.705 | 128 → 128 |
+| 16 | Hocket | 1939 → 451 | 2204 → 940 | 7.697 → 5.861 | 126 → 128 |
+| 16 | Fixed | 11545 → 10186 | 13078 → 9618 | 31.914 → 31.901 | 28 → 30 |
+
+**Git 0 got worse at sixteen.** It moved from 881 to 1,126 ms on
+asyncio and from 993 to 1,228 ms on Hocket, dispatched 56th and 60th
+in the follow-up. All subsequent timed Git checks on those two paths
+were under a second. Fixed still had 0/56 under a second. One fixed
+producer had no completed repair by 8 s, though it eventually finished
+all eight. The policy can reward splitting calls and alter source shares.
+The controls ran earlier under different host conditions. This experiment
+stays outside the SDK and the primary results.
+
+At sixteen producers there were only fourteen digest calls. All producers
+had bulk and Git work, and two had no digest observation. A dash in
+those per-producer cells means no sample.
+
 ## Try it
 
 Use the [Python SDK](../sdk/python/README.md#rotate-through-calls-from-the-same-producer)
@@ -211,6 +287,8 @@ commands. Python 3.9+ and its standard library suffice.
 dir=scripts/bench/repair/scale
 python3 -B "$dir/verify.py" docs/repair-scale --check
 python3 -B "$dir/verify.py" docs/repair-extension --check
+python3 -B "$dir/verify.py" docs/repair-mapping --check
+python3 -B "$dir/verify.py" docs/repair-contention --check
 python3 -B "$dir/test_scale.py"
 python3 -B sdk/python/tests/test_batches.py
 python3 -B scripts/bench/repair/fair/verify.py docs/repair-fair --check
@@ -285,6 +363,11 @@ repositories. There were **zero paid requests and zero live model calls**.
 
 ### Reading the evidence
 
+- Across these four archives there are 66 serial trials and 212,413
+  stage records. There were 63 complete trials, two planned cutoffs
+  and one host stop in flight. A separate pause before a key comparison
+  is recorded in its [manifest](repair-mapping/series.json). The
+  nine smoke trials do not contribute to these counts.
 - The [serial manifest](repair-scale/series.json) lists each case as
   arm, N, seed, policy and number of producers. The mapping study appends
   a key map. Process boundaries are Unix nanoseconds. Driver, payload,

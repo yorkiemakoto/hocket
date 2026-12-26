@@ -81,8 +81,10 @@ def summarize(data, records):
             unseen=sum(x["start"] is None for x in starts),
             oldest=max((x["start"] or 0 for x in starts), default=0),
             read=q([elapsed(x, "submit", "dispatch") for x in starts]),
+            read_entry=q([elapsed(x, "submit", "start") for x in starts]),
             git=q([elapsed(x) for x in checks]), digest=q([elapsed(x) for x in d]),
             short=q([elapsed(x, "submit", "dispatch") for x in checks+d]),
+            short_entry=q([elapsed(x, "submit", "start") for x in checks+d]),
             fix=max((x["done"] for x in complete), default=0)))
     counts = [s["by_t"] for s in r["sources"]]
     r["jain"] = sum(counts)**2/(len(counts)*sum(x*x for x in counts)) if sum(counts) else None
@@ -224,18 +226,21 @@ def report(meta, trials):
             f"{r['jain']:.4f}" if r["jain"] is not None else "—",
             fmt(max(x["git"] for x in r["sources"])))
     table("Producer detail", "First four actual dispatch numbers and last number for each original "
-          "producer. Sort the raw permit_no column for every turn. Read and short waits end at dispatch. "
+          "producer. Sort the raw permit_no column for every turn. Read and short waits show "
+          "two p95s from receipt, through dispatch and through command entry. "
+          "In direct mode the second includes any waiting after an early POST. "
           "Short includes Git and digest. Git and digest p95s are planned-to-finish. All exclude Git 0. "
           "Max first and last fix use observed arrivals and completions. Pending counts all "
           "undispatched items. Unstarted counts repairs with no command entry.",
-          "Case|Owner → key|First permits … last|By T|Repairs|Pending|Unstarted|Read wait p95|Max first s|Last fix s|"
-          "Short wait p95|Git p95|Digest p95")
+          "Case|Owner → key|First permits … last|By T|Repairs|Pending|Unstarted|Read dispatch / entry|"
+          "Max first s|Last fix s|Short dispatch / entry|Git p95|Digest p95")
     for r in trials:
         for s in r["sources"]:
             turns = s["turns"]
             row(tag(r), f"{s['owner']} → {s['key']}", ", ".join(map(str, turns[:4]))+
                 (f" … {turns[-1]}" if turns else "—"), s["by_t"], "%d/%d" % s["counts"],
-                s["pending"], s["unseen"], fmt(s["read"]), fmt(s["oldest"], US), fmt(s["fix"], US), fmt(s["short"]),
+                s["pending"], s["unseen"], f"{fmt(s['read'])} / {fmt(s['read_entry'])}",
+                fmt(s["oldest"], US), fmt(s["fix"], US), f"{fmt(s['short'])} / {fmt(s['short_entry'])}",
                 fmt(s["git"]), fmt(s["digest"]))
     return "\n".join(out)+"\n"
 
