@@ -16,7 +16,7 @@ out, how to build and test it, and what CI runs on a change.
 | `scripts/` | `bench-tools.sh` and the three measurement drivers behind [Comparison](docs/comparison.md) |
 | `openapi.json` | the OpenAPI 3.1 contract the daemon serves at `/openapi.json` |
 | `docs/` | the documents linked from the [README](README.md) |
-| `.github/workflows/` | the four CI workflows described in [CI](#ci) |
+| `.github/workflows/` | the workflows described in [CI](#ci) |
 
 ## Build and run
 
@@ -31,14 +31,21 @@ reads it back.
 ## Testing
 
 ```bash
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all
+cargo fmt --all --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo clippy --all-targets --locked --all-features -- -D warnings
+git --version
+cargo test --all --locked
+cargo test --workspace --all-features --locked
+cargo doc --workspace --all-features --no-deps --locked
 ```
 
-CI runs the same four gates on every push and pull request, on Linux; see
-[CI](#ci).
+CI runs these checks on Linux for pull requests and pushes to `main`.
+The all-feature tests check how the cgroup backend handles a missing mount
+and exercise the cgroup v2 file protocol in a temporary directory. Testing
+real process tracking requires a writable cgroup v2 hierarchy on Linux.
+The backend [does not enforce resource limits](docs/limitations.md).
+The `http-llm` test checks for an `Unsupported` error. It contacts no provider.
 
 The integration tests live in `tests/`.
 
@@ -58,27 +65,29 @@ The integration tests live in `tests/`.
 | `smoke` | the core state machine is reachable and rejects illegal transitions |
 
 Tests that initialize real repositories skip their Git checks when the
-`git` binary is unavailable. Run with Git on `PATH` to exercise all three
-Git backends. Tests use local processes and temporary directories. The
+`git` binary is unavailable. CI checks for Git on `PATH` before running
+either suite. Tests use local processes and temporary directories. The
 suite needs no network access or elevated privileges.
 
 ## CI
 
-Four workflows live in `.github/workflows/`:
+All workflows in `.github/workflows/` also support manual runs.
 
-| Workflow | Trigger | What it runs |
+| Workflow | Automatic triggers | What it runs |
 | --- | --- | --- |
-| `ci.yml` | push to `main`, pull requests | `cargo fmt --all --check`, `cargo clippy --all-targets` with and without `--all-features` under `-D warnings`, and `cargo test --all` on Linux |
-| `benchmark.yml` | weekly, manual | `hocket-bench` with the competitor toolchains when they install; the report becomes a step summary and an artifact |
+| `ci.yml` | push to `main`, pull requests | rustfmt, Clippy and workspace tests (default and all features), and Rust docs (all features). See [Testing](#testing) |
+| `benchmark.yml` | weekly | `hocket-bench` with available competitor toolchains, with the report saved as a step summary and an artifact |
 | `audit.yml` | push to `main`, pull requests, weekly | `cargo audit` against the RustSec advisory database |
 | `checks.yml` | push to `main`, pull requests | `shellcheck` on `scripts/bench-tools.sh`, Python and Node syntax checks, and `scripts/check_readme_links.py` on the Markdown docs |
+| `sdk-python.yml` | matching paths on push to `main` and pull requests | build and install the local wheel, test the Python SDK and agent example against `hocketd`, and check README links |
+| `sdk-web.yml` | matching paths on push to `main` and pull requests | Web SDK unit tests, TypeScript checks, integration tests against `hocketd` and the browser example |
 
 Benchmarks never gate a change: a slow machine, or a toolchain that fails to
 download, changes the numbers rather than the exit code.
 
 ## Guidelines
 
-Run the four gates in [Testing](#testing) before opening a pull request; [CI](#ci)
+Run the checks in [Testing](#testing) before opening a pull request. [CI](#ci)
 runs them again, plus `cargo audit` and the script and doc checks. Keep OS side
 effects behind the existing traits so tests stay hermetic, and prefer a small
 focused change over a refactor. New behaviour comes with a test: a unit test in
