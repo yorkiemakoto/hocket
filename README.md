@@ -92,8 +92,9 @@ process overhead. Timings apply to this workload only.*
 
 [Measurements and reproduction](docs/benchmarks.md)
 
-[Review the offline 1,024-repair comparison](docs/repair-replay.md)
-for Git latency under load with a fixed worker pool, tuned asyncio and Hocket.
+[In the original offline 1,024-repair comparison](docs/repair-replay.md)
+the fixed pool, Python 3.9.6 asyncio and Hocket all missed the one-second
+busy Git p95 target. The asyncio warm-up selected between two subprocess launchers.
 
 ### One command across runtimes
 

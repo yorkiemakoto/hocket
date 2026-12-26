@@ -2,14 +2,16 @@
 
 **All three schedulers missed the one-second busy Git p95 target.** Each
 completed 3,072 repairs and 483 Git checks across three matched rounds.
-Hocket had a lower pooled p95 than tuned asyncio, but took longer in two
-of the three rounds. No Hocket probe finished in under a second. The workload
+Hocket had a lower pooled p95 than Python 3.9.6 asyncio, but took longer in two
+of the three rounds and had a higher paced-phase p95 in all three.
+Only the asyncio subprocess launcher was selected by warm-up.
+No Hocket probe finished in under a second. The workload
 uses real local commands and deterministic offline model waits.
 
 | Scheduler | Round 1 p95 | Round 2 p95 | Round 3 p95 | Pooled p95 | Under 1 s | Repairs/s |
 |---|---:|---:|---:|---:|---:|---:|
 | Fixed | 250.786 s | 251.888 s | 241.183 s | 251.073 s | 0/480 | 4.056 |
-| Tuned asyncio | 19.678 s | 35.641 s | 18.426 s | 34.562 s | 102/480 | 16.639 |
+| asyncio 3.9.6 | 19.678 s | 35.641 s | 18.426 s | 34.562 s | 102/480 | 16.639 |
 | Hocket | 31.801 s | 33.445 s | 19.855 s | 33.234 s | 0/480 | 18.192 |
 
 Every scheduled probe arrived while repairs were outstanding. The three
@@ -20,6 +22,10 @@ unfinished jobs. The sampled stream peaks were 2, 16 and 16 respectively.
 All runs passed the export, lease and cleanup checks.
 
 ![Busy Git completion p95, subsecond success counts and repair throughput](repair-replay/busy.svg)
+
+*Original FIFO replay on a shared host. Points pool 480 timed probes per arm.
+Lines span three round p95s. All arms missed. Git 0 is separate.
+Asyncio used Python 3.9.6 with one of two launchers chosen in warm-up.*
 
 [Every round and metric](repair-replay/rounds.md) ·
 [Raw records and exports](repair-replay/) ·
@@ -109,16 +115,18 @@ or real model latency on these repair prompts.
   stream or timer. After waiting, a coroutine reacquires compute to remove the
   old directory. It then enqueues the fix. Separate warm trials chose threaded
   Popen over native asyncio subprocesses by summed Git completion p95. Both
-  Python arms used the selected launcher. This is the faster of these two
-  tuned variants on the predeclared warm metric.
+  Python arms used the selected launcher. The warm-up compared only those
+  launchers on Python 3.9.6. It did not vary the queue or event loop.
 - **Hocket** runs the stock daemon on loopback with two CPU and two I/O slots,
   two Tokio workers, the plain backend and 16 mock streams. The driver uses
   [v1 tasks, task events and metrics](reference.md#http-api). The scheduler
   runs the read command, releases compute during `llm_wait_ms`, invokes its
   mock provider, reacquires compute and cleans up. The harness supplies the
   fixture answer after terminal observation and submits the fix as a second
-  task. Hocket's internal mock output is unused. The extra local HTTP, shell,
-  task bookkeeping, mock-output write and SSE overhead are included. Python
+  task. Hocket's internal mock output is unused. Local HTTP,
+  task bookkeeping, mock-output writes and SSE observation are included.
+  The [executor](../crates/hocket-core/src/exec.rs) first attempts direct
+  execution for these simple arguments. Shell fallbacks were unmeasured. Python
   invokes the same payload directly. This compares whole paths through these
   adapters and cannot isolate scheduler overhead.
 
@@ -151,6 +159,10 @@ reject incomplete comparisons. Use the one-based nearest rank
 
 ![Median probe latency at each planned arrival for all three arms](repair-replay/arrivals.svg)
 
+*Each point is the median of three matched submit-to-finish times.
+The panels have different scales. Asyncio used the warm-selected threaded
+launcher on Python 3.9.6.*
+
 ## Where time went
 
 1. **Waiting to start dominated.** Hocket's pooled start p95 was 33.197 s.
@@ -158,7 +170,9 @@ reject incomplete comparisons. Use the one-based nearest rank
    only 1.154 ms p95 arrival lag and 0.984 ms p95 submission-to-acknowledgement.
    Position 1,025 took 19.627–32.164 s to finish. With two execution slots,
    the initial 1,024 reads made even an early short command wait for many
-   command launches.
+   command launches. This archive lacks dispatch, lease acquisition, process
+   launch and command exit markers. Pure queueing, startup, command execution
+   and cleanup times cannot be recovered separately.
 2. **The order of returning work mattered.** Hocket submitted its first
    fix within 450 ms in all three rounds. At the 24 s probe it had submitted
    1,009, 720 and 1,020 fixes. The first asyncio fix submissions came at
@@ -173,7 +187,11 @@ reject incomplete comparisons. Use the one-based nearest rank
    with a 93.452 s batch against 47.117 and 44.055 s in the other rounds.
    Hocket batches took 57.885, 66.573 and 44.408 s. At the long end, 202
    Hocket repairs exceeded 60 s compared with 674 on asyncio. The shared
-   host and different execution paths limit attribution.
+   host and different execution paths limit attribution. Pairing by probe ID,
+   Hocket was faster for 0/160, 43/160 and 0/160 observations, all its wins
+   coming from IDs 1–43 in round 2. In the paced phase, Hocket's three p95s
+   were 31.866, 33.539 and 19.871 s versus 15.736, 32.055 and 14.466 s on
+   asyncio (pooled 33.320 vs 29.510 s). The 480 probes share three backlogs.
 
 **Next experiment.** Keep the existing FIFO comparison. Test the same bounded
 admission policy on both releasing arms, alternating the oldest ready item
