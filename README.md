@@ -92,6 +92,9 @@ process overhead. Timings apply to this workload only.*
 
 [Measurements and reproduction](docs/benchmarks.md)
 
+[Review the offline 1,024-repair comparison](docs/repair-replay.md)
+for Git latency under load with a fixed worker pool, tuned asyncio and Hocket.
+
 ### One command across runtimes
 
 On the same runner, a Hocket task took **7.1 ms** at p50 with a gix
