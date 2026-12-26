@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 588" width="1040" height="588" role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, sans-serif">
+<title id="title">Time from Git submission to executor entry</title>
+<desc id="desc">32 workflows. release 0.588 ms, 3/3 checks passed, hold 9.00 s, 3/3 checks passed. 128 workflows. release 29.6 ms, 3/3 checks passed, hold 37.30 s, 3/3 checks passed. 256 workflows. release 318 ms, 3/3 checks passed, hold 73.54 s, 3/3 checks passed. 512 workflows. release 874 ms, 3/3 checks passed, hold 148.98 s, 3/3 checks passed. 1,024 workflows. release 1.83 s, 3/3 checks passed, hold 289.95 s, 3/3 checks passed.</desc>
+<rect x="1" y="1" width="1038" height="586" fill="#F7FAFC" rx="16" stroke="#CADAE6" stroke-width="2"/>
+<text x="32.00" y="46.00" fill="#152F48" text-anchor="start" font-size="31" font-weight="700">Time from Git submission to executor entry</text>
+<rect x="816.00" y="19.00" width="192.00" height="35.00" rx="8" fill="#DAF2EC"/>
+<text x="912.00" y="43.00" fill="#007565" text-anchor="middle" font-size="17" font-weight="700">DEEPSEEK API</text>
+<text x="32.00" y="81.00" fill="#405D75" text-anchor="start" font-size="19" font-weight="400">Each arm submitted all first stages before Git. The queue lengths differed at submission.</text>
+<path d="M32.00 104.00L1008.00 104.00" fill="none" stroke="#D8E3EB" stroke-width="1.5"/>
+<text x="32.00" y="139.00" fill="#405D75" text-anchor="start" font-size="17" font-weight="700">Workflows</text>
+<text x="382.00" y="139.00" fill="#405D75" text-anchor="middle" font-size="17" font-weight="700">Start delay · log scale</text>
+<circle cx="674.00" cy="133.00" r="7.5" fill="#007565" stroke="white" stroke-width="2"/>
+<text x="725.00" y="139.00" fill="#007565" text-anchor="middle" font-size="18" font-weight="700">Release</text>
+<rect x="785.00" y="125.00" width="16.00" height="16.00" rx="3" fill="white"/>
+<rect x="786.50" y="126.50" width="13.00" height="13.00" rx="2" fill="#284F84"/>
+<text x="844.00" y="139.00" fill="#284F84" text-anchor="middle" font-size="18" font-weight="700">Hold</text>
+<text x="956.00" y="139.00" fill="#405D75" text-anchor="middle" font-size="17" font-weight="700">Git passed</text>
+<text x="956.00" y="169.00" fill="#405D75" text-anchor="middle" font-size="16" font-weight="400">R   ·   H</text>
+<rect x="20.00" y="187.00" width="1000.00" height="50.00" rx="7" fill="#EDF3F8"/>
+<rect x="20.00" y="313.00" width="1000.00" height="50.00" rx="7" fill="#EDF3F8"/>
+<rect x="20.00" y="439.00" width="1000.00" height="50.00" rx="7" fill="#EDF3F8"/>
+<text x="154.00" y="169.00" fill="#405D75" text-anchor="middle" font-size="15" font-weight="400">0.1 ms</text>
+<path d="M154.00 179.00L154.00 489.00" fill="none" stroke="#D8E3EB" stroke-width="1.5"/>
+<text x="219.14" y="169.00" fill="#405D75" text-anchor="middle" font-size="15" font-weight="400">1 ms</text>
+<path d="M219.14 179.00L219.14 489.00" fill="none" stroke="#D8E3EB" stroke-width="1.5"/>
+<text x="284.29" y="169.00" fill="#405D75" text-anchor="middle" font-size="15" font-weight="400">10 ms</text>
+<path d="M284.29 179.00L284.29 489.00" fill="none" stroke="#D8E3EB" stroke-width="1.5"/>
+<text x="349.43" y="169.00" fill="#405D75" text-anchor="middle" font-size="15" font-weight="400">100 ms</text>
+<path d="M349.43 179.00L349.43 489.00" fill="none" stroke="#D8E3EB" stroke-width="1.5"/>
+<text x="414.57" y="169.00" fill="#405D75" text-anchor="middle" font-size="15" font-weight="400">1 s</text>
+<path d="M414.57 179.00L414.57 489.00" fill="none" stroke="#D8E3EB" stroke-width="1.5"/>
+<text x="479.71" y="169.00" fill="#405D75" text-anchor="middle" font-size="15" font-weight="400">10 s</text>
+<path d="M479.71 179.00L479.71 489.00" fill="none" stroke="#D8E3EB" stroke-width="1.5"/>
+<text x="544.86" y="169.00" fill="#405D75" text-anchor="middle" font-size="15" font-weight="400">100 s</text>
+<path d="M544.86 179.00L544.86 489.00" fill="none" stroke="#D8E3EB" stroke-width="1.5"/>
+<text x="610.00" y="169.00" fill="#405D75" text-anchor="middle" font-size="15" font-weight="400">1000 s</text>
+<path d="M610.00 179.00L610.00 489.00" fill="none" stroke="#D8E3EB" stroke-width="1.5"/>
+<text x="40.00" y="219.00" fill="#152F48" text-anchor="start" font-size="22" font-weight="700">32</text>
+<path d="M476.74 212.00L204.12 212.00" fill="none" stroke="#9BAFBE" stroke-width="3"/>
+<path d="M204.02 212.00L204.93 212.00" fill="none" stroke="#007565" stroke-width="4"/>
+<path d="M204.02 204.00L204.02 220.00" fill="none" stroke="#007565" stroke-width="2"/>
+<path d="M204.93 204.00L204.93 220.00" fill="none" stroke="#007565" stroke-width="2"/>
+<circle cx="204.12" cy="212.00" r="7.5" fill="#007565" stroke="white" stroke-width="2"/>
+<text x="718.00" y="219.00" fill="#007565" text-anchor="middle" font-size="20" font-weight="700">0.588 ms</text>
+<path d="M475.80 212.00L478.08 212.00" fill="none" stroke="#284F84" stroke-width="4"/>
+<path d="M475.80 204.00L475.80 220.00" fill="none" stroke="#284F84" stroke-width="2"/>
+<path d="M478.08 204.00L478.08 220.00" fill="none" stroke="#284F84" stroke-width="2"/>
+<rect x="468.74" y="204.00" width="16.00" height="16.00" rx="3" fill="white"/>
+<rect x="470.24" y="205.50" width="13.00" height="13.00" rx="2" fill="#284F84"/>
+<text x="837.00" y="219.00" fill="#284F84" text-anchor="middle" font-size="20" font-weight="700">9.00 s</text>
+<text x="956.00" y="219.00" fill="#152F48" text-anchor="middle" font-size="19" font-weight="700">3/3  ·  3/3</text>
+<text x="40.00" y="282.00" fill="#152F48" text-anchor="start" font-size="22" font-weight="700">128</text>
+<path d="M516.96 275.00L314.99 275.00" fill="none" stroke="#9BAFBE" stroke-width="3"/>
+<path d="M282.67 275.00L341.94 275.00" fill="none" stroke="#007565" stroke-width="4"/>
+<path d="M282.67 267.00L282.67 283.00" fill="none" stroke="#007565" stroke-width="2"/>
+<path d="M341.94 267.00L341.94 283.00" fill="none" stroke="#007565" stroke-width="2"/>
+<circle cx="314.99" cy="275.00" r="7.5" fill="#007565" stroke="white" stroke-width="2"/>
+<text x="718.00" y="282.00" fill="#007565" text-anchor="middle" font-size="20" font-weight="700">29.6 ms</text>
+<path d="M516.08 275.00L517.70 275.00" fill="none" stroke="#284F84" stroke-width="4"/>
+<path d="M516.08 267.00L516.08 283.00" fill="none" stroke="#284F84" stroke-width="2"/>
+<path d="M517.70 267.00L517.70 283.00" fill="none" stroke="#284F84" stroke-width="2"/>
+<rect x="508.96" y="267.00" width="16.00" height="16.00" rx="3" fill="white"/>
+<rect x="510.46" y="268.50" width="13.00" height="13.00" rx="2" fill="#284F84"/>
+<text x="837.00" y="282.00" fill="#284F84" text-anchor="middle" font-size="20" font-weight="700">37.30 s</text>
+<text x="956.00" y="282.00" fill="#152F48" text-anchor="middle" font-size="19" font-weight="700">3/3  ·  3/3</text>
+<text x="40.00" y="345.00" fill="#152F48" text-anchor="start" font-size="22" font-weight="700">256</text>
+<path d="M536.16 338.00L382.17 338.00" fill="none" stroke="#9BAFBE" stroke-width="3"/>
+<path d="M378.25 338.00L385.67 338.00" fill="none" stroke="#007565" stroke-width="4"/>
+<path d="M378.25 330.00L378.25 346.00" fill="none" stroke="#007565" stroke-width="2"/>
+<path d="M385.67 330.00L385.67 346.00" fill="none" stroke="#007565" stroke-width="2"/>
+<circle cx="382.17" cy="338.00" r="7.5" fill="#007565" stroke="white" stroke-width="2"/>
+<text x="718.00" y="345.00" fill="#007565" text-anchor="middle" font-size="20" font-weight="700">318 ms</text>
+<path d="M535.14 338.00L537.15 338.00" fill="none" stroke="#284F84" stroke-width="4"/>
+<path d="M535.14 330.00L535.14 346.00" fill="none" stroke="#284F84" stroke-width="2"/>
+<path d="M537.15 330.00L537.15 346.00" fill="none" stroke="#284F84" stroke-width="2"/>
+<rect x="528.16" y="330.00" width="16.00" height="16.00" rx="3" fill="white"/>
+<rect x="529.66" y="331.50" width="13.00" height="13.00" rx="2" fill="#284F84"/>
+<text x="837.00" y="345.00" fill="#284F84" text-anchor="middle" font-size="20" font-weight="700">73.54 s</text>
+<text x="956.00" y="345.00" fill="#152F48" text-anchor="middle" font-size="19" font-weight="700">3/3  ·  3/3</text>
+<text x="40.00" y="408.00" fill="#152F48" text-anchor="start" font-size="22" font-weight="700">512</text>
+<path d="M556.14 401.00L410.76 401.00" fill="none" stroke="#9BAFBE" stroke-width="3"/>
+<path d="M408.01 401.00L410.98 401.00" fill="none" stroke="#007565" stroke-width="4"/>
+<path d="M408.01 393.00L408.01 409.00" fill="none" stroke="#007565" stroke-width="2"/>
+<path d="M410.98 393.00L410.98 409.00" fill="none" stroke="#007565" stroke-width="2"/>
+<circle cx="410.76" cy="401.00" r="7.5" fill="#007565" stroke="white" stroke-width="2"/>
+<text x="718.00" y="408.00" fill="#007565" text-anchor="middle" font-size="20" font-weight="700">874 ms</text>
+<path d="M555.97 401.00L556.21 401.00" fill="none" stroke="#284F84" stroke-width="4"/>
+<path d="M555.97 393.00L555.97 409.00" fill="none" stroke="#284F84" stroke-width="2"/>
+<path d="M556.21 393.00L556.21 409.00" fill="none" stroke="#284F84" stroke-width="2"/>
+<rect x="548.14" y="393.00" width="16.00" height="16.00" rx="3" fill="white"/>
+<rect x="549.64" y="394.50" width="13.00" height="13.00" rx="2" fill="#284F84"/>
+<text x="837.00" y="408.00" fill="#284F84" text-anchor="middle" font-size="20" font-weight="700">148.98 s</text>
+<text x="956.00" y="408.00" fill="#152F48" text-anchor="middle" font-size="19" font-weight="700">3/3  ·  3/3</text>
+<text x="40.00" y="471.00" fill="#152F48" text-anchor="start" font-size="22" font-weight="700">1,024</text>
+<path d="M574.97 464.00L431.72 464.00" fill="none" stroke="#9BAFBE" stroke-width="3"/>
+<path d="M429.29 464.00L452.93 464.00" fill="none" stroke="#007565" stroke-width="4"/>
+<path d="M429.29 456.00L429.29 472.00" fill="none" stroke="#007565" stroke-width="2"/>
+<path d="M452.93 456.00L452.93 472.00" fill="none" stroke="#007565" stroke-width="2"/>
+<circle cx="431.72" cy="464.00" r="7.5" fill="#007565" stroke="white" stroke-width="2"/>
+<text x="718.00" y="471.00" fill="#007565" text-anchor="middle" font-size="20" font-weight="700">1.83 s</text>
+<path d="M574.90 464.00L577.06 464.00" fill="none" stroke="#284F84" stroke-width="4"/>
+<path d="M574.90 456.00L574.90 472.00" fill="none" stroke="#284F84" stroke-width="2"/>
+<path d="M577.06 456.00L577.06 472.00" fill="none" stroke="#284F84" stroke-width="2"/>
+<rect x="566.97" y="456.00" width="16.00" height="16.00" rx="3" fill="white"/>
+<rect x="568.47" y="457.50" width="13.00" height="13.00" rx="2" fill="#284F84"/>
+<text x="837.00" y="471.00" fill="#284F84" text-anchor="middle" font-size="20" font-weight="700">289.95 s</text>
+<text x="956.00" y="471.00" fill="#152F48" text-anchor="middle" font-size="19" font-weight="700">3/3  ·  3/3</text>
+<path d="M32.00 504.00L1008.00 504.00" fill="none" stroke="#D8E3EB" stroke-width="1.5"/>
+<text x="32.00" y="536.00" fill="#405D75" text-anchor="start" font-size="18" font-weight="400">Medians of three runs. Range bars can be shorter than the markers.</text>
+<text x="32.00" y="564.00" fill="#405D75" text-anchor="start" font-size="18" font-weight="400">R = Release slots during the call. H = Hold slots. Counts include only completed pairs.</text>
+</svg>

@@ -1,9 +1,9 @@
 # Command → model → command validation
 
-**DeepSeek remains unverified.** The test adapter has two opt-in HTTPS
-entry points. This revision used only local fixtures and timers. No paid
-sample or tier ran. There are no measured provider timings, token counts
-or charges. Budget and shared account headroom remain unconfirmed.
+The [DeepSeek API measurements](deepseek-live.md) cover a one-slot
+command chain and paired batches using two CPU and two I/O slots.
+The report includes the client request intervals, Git timings and token
+counts. The local fixtures and historical timer results below are separate.
 
 In [three offline pairs](#git-after-1024-submissions) on a shared host, Git
 was submission 1,025. Median time to enter the executor was 23.63 seconds
@@ -139,8 +139,9 @@ limits or rates.
   and allow for other users. The test cannot verify account state.
 - Supply upper rates from [pricing](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)
   as nano-CNY per token in `HOCKET_MISS_NCNY`, `HOCKET_HIT_NCNY` and
-  `HOCKET_OUTPUT_NCNY`. Set `HOCKET_BUDGET_MICRO_CNY` to the authorized
-  total in **micro**-CNY. Before any call the test requires
+  `HOCKET_OUTPUT_NCNY`. Set `HOCKET_BUDGET_MICRO_CNY` to at most the remaining
+  authorization in **micro**-CNY, rounded down. Track cumulative use across
+  invocations separately. Before any call the test requires
   `requests × (512 × max(miss, hit) + 32 × output) ≤ 1000 × budget`.
   This estimate assumes a conservative input ceiling for the fixed prompt.
   Input counts are checked on return. The estimate cannot enforce a
