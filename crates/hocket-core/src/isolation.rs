@@ -116,8 +116,36 @@ mod tests {
     #[cfg(feature = "cgroup")]
     #[test]
     fn cgroup_backend_reports_missing_mount() {
+        assert_eq!(
+            CgroupBackend::default_root(),
+            std::path::PathBuf::from("/sys/fs/cgroup")
+        );
         let backend = CgroupBackend::new("/nonexistent-cgroup-root");
         let err = backend.prepare("task-1").expect_err("must fail");
         assert!(matches!(err, crate::error::HocketError::Unsupported(_)));
+    }
+
+    #[cfg(feature = "cgroup")]
+    #[test]
+    fn cgroup_backend_uses_the_v2_file_protocol() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("cgroup.controllers"), "cpu").expect("controllers");
+        let backend = CgroupBackend::new(dir.path());
+        backend.prepare("task-1").expect("prepare");
+        backend.attach("task-1", 42).expect("attach");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("hocket/task-1/cgroup.procs")).expect("procs"),
+            "42"
+        );
+        std::fs::write(dir.path().join("hocket/task-1/cgroup.kill"), "").expect("kill file");
+        backend.kill("task-1").expect("cgroup.kill");
+
+        std::fs::remove_file(dir.path().join("hocket/task-1/cgroup.kill")).expect("remove kill");
+        std::fs::write(
+            dir.path().join("hocket/task-1/cgroup.procs"),
+            "not-a-pid\n999999999\n",
+        )
+        .expect("members");
+        backend.kill("task-1").expect("member fallback");
     }
 }

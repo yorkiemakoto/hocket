@@ -211,6 +211,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worktree_state_hash_requires_a_git_worktree() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(worktree_state_hash(dir.path()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn worktree_state_hash_changes_with_worktree_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        for args in [
+            ["init", "--quiet", "--initial-branch=main"].as_slice(),
+            ["config", "user.email", "test@example.invalid"].as_slice(),
+            ["config", "user.name", "test"].as_slice(),
+        ] {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .status()
+                .expect("git command");
+        }
+        std::fs::write(repo.join("file"), "one").expect("file");
+        std::process::Command::new("git")
+            .args(["add", "file"])
+            .current_dir(repo)
+            .status()
+            .expect("git add");
+        std::process::Command::new("git")
+            .args(["commit", "--quiet", "-m", "init"])
+            .current_dir(repo)
+            .status()
+            .expect("git commit");
+        let clean = worktree_state_hash(repo).await.expect("clean hash");
+        std::fs::write(repo.join("file"), "two").expect("change");
+        let dirty = worktree_state_hash(repo).await.expect("dirty hash");
+        assert_ne!(clean, dirty);
+    }
+
+    #[tokio::test]
     async fn concurrent_duplicates_run_once() {
         let metrics = Metrics::new();
         let sf: Singleflight<u32> = Singleflight::new(metrics.clone());

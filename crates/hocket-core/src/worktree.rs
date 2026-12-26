@@ -469,7 +469,88 @@ mod tests {
         assert_eq!(WorktreeKind::parse("auto"), Some(WorktreeKind::Auto));
         assert_eq!(WorktreeKind::parse("gix"), Some(WorktreeKind::Gix));
         assert_eq!(WorktreeKind::parse("git-cli"), Some(WorktreeKind::GitCli));
+        assert_eq!(WorktreeKind::parse("git"), Some(WorktreeKind::GitCli));
         assert_eq!(WorktreeKind::parse("plain"), Some(WorktreeKind::Plain));
         assert_eq!(WorktreeKind::parse("nope"), None);
+    }
+
+    #[test]
+    fn backend_factory_builds_each_kind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for kind in [
+            WorktreeKind::Gix,
+            WorktreeKind::GitCli,
+            WorktreeKind::Plain,
+            WorktreeKind::Auto,
+        ] {
+            build_worktree_backend(kind, &dir.path().join(format!("{kind:?}")))
+                .expect("backend construction");
+        }
+    }
+
+    #[test]
+    fn git_cli_reports_bad_repository_and_plain_remove_handles_missing_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = GitCliBackend::new(dir.path().join("worktrees")).expect("backend");
+        let error = backend
+            .create(Path::new("/path/that/does/not/exist"), "HEAD", "bad")
+            .expect_err("bad repo");
+        assert!(matches!(error, HocketError::Worktree(_)));
+
+        let plain = PlainWorktreeBackend::new(dir.path().join("plain")).expect("plain");
+        plain
+            .remove(&dir.path().join("missing"))
+            .expect("missing is fine");
+        let removable = dir.path().join("removable");
+        std::fs::create_dir_all(&removable).expect("removable directory");
+        backend.remove(&removable).expect("fallback removal");
+        assert!(!removable.exists());
+    }
+
+    #[test]
+    fn gix_reports_bad_repository_and_backend_roots_report_files() {
+        if !git_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bad = GixBackend::new(dir.path().join("gix-worktrees")).expect("backend");
+        let error = bad
+            .create(Path::new("/path/that/does/not/exist"), "HEAD", "bad")
+            .expect_err("bad gix repository");
+        assert!(error.to_string().contains("gix could not open"));
+
+        let file = dir.path().join("root-file");
+        std::fs::write(&file, "file").expect("root file");
+        assert!(GixBackend::new(&file).is_err());
+        assert!(GitCliBackend::new(&file).is_err());
+        assert!(PlainWorktreeBackend::new(&file).is_err());
+    }
+
+    #[test]
+    fn fallback_backend_uses_primary_when_it_succeeds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let primary =
+            Arc::new(PlainWorktreeBackend::new(dir.path().join("primary")).expect("primary"));
+        let fallback = FallbackWorktreeBackend::new(primary.clone(), Arc::new(AlwaysFails));
+        let path = fallback
+            .create(Path::new("/unused"), "HEAD", "primary")
+            .expect("primary create");
+        assert!(path.exists());
+        fallback.remove(&path).expect("primary remove");
+    }
+
+    #[test]
+    fn derive_main_repo_resolves_a_linked_worktree_and_rejects_plain_paths() {
+        if !git_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = init_repo(dir.path());
+        let backend = GitCliBackend::new(dir.path().join("worktrees")).expect("backend");
+        let worktree = backend.create(&repo, "main", "derive").expect("worktree");
+        let fresh_backend = GitCliBackend::new(dir.path().join("other")).expect("backend");
+        fresh_backend.remove(&worktree).expect("derive and remove");
+        assert_eq!(derive_main_repo(&repo), Some(repo.clone()));
+        assert!(derive_main_repo(Path::new("/definitely/not/a/repo")).is_none());
     }
 }

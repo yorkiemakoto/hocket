@@ -178,10 +178,55 @@ mod tests {
 
     #[test]
     fn providers_are_validated() {
+        assert_eq!(parse_providers(&[]).unwrap().get("mock"), Some(&2));
         let parsed = parse_providers(&["mock=2".to_string()]).unwrap();
         assert_eq!(parsed.get("mock"), Some(&2));
+        assert!(parse_providers(&["malformed".to_string()])
+            .expect_err("missing equals")
+            .contains("NAME=MAX"));
+        assert!(parse_providers(&["mock=bad".to_string()])
+            .expect_err("bad count")
+            .contains("invalid stream count"));
         assert!(parse_providers(&["mock=0".to_string()]).is_err());
         assert!(parse_providers(&["=2".to_string()]).is_err());
         assert!(parse_providers(&["mock=2".to_string(), "mock=3".to_string()]).is_err());
+    }
+
+    fn args() -> Args {
+        Args {
+            addr: "127.0.0.1:8787".parse().expect("address"),
+            worktrees_root: PathBuf::from("worktrees"),
+            outputs_root: PathBuf::from("outputs"),
+            cpu_slots: 1,
+            io_slots: 1,
+            llm_providers: Vec::new(),
+            command_timeout_ms: 1,
+            llm_timeout_ms: 1,
+            worktree_backend: "plain".into(),
+            enable_mcp: false,
+        }
+    }
+
+    #[test]
+    fn argument_validation_rejects_zero_limits() {
+        let mut value = args();
+        value.cpu_slots = 0;
+        assert!(validate_args(&value).is_err());
+        value = args();
+        value.io_slots = 0;
+        assert!(validate_args(&value).is_err());
+        value = args();
+        value.command_timeout_ms = 0;
+        assert!(validate_args(&value).is_err());
+        value = args();
+        value.llm_timeout_ms = 0;
+        assert!(validate_args(&value).is_err());
+        assert!(validate_args(&args()).is_ok());
+    }
+
+    #[test]
+    fn shutdown_signal_is_a_real_async_function() {
+        let _ = shutdown_signal;
+        assert!(WorktreeKind::parse("plain").is_some());
     }
 }

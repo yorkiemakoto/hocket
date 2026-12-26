@@ -153,9 +153,18 @@ mod tests {
         let clone = metrics.clone();
         metrics.inc_singleflight_hit();
         clone.inc_singleflight_hit();
+        clone.inc_singleflight_miss();
         clone.inc_commands_executed();
+        clone.inc_llm_queue_wait();
+        clone.inc_tasks_completed();
+        clone.inc_tasks_failed();
+        clone.inc_tasks_cancelled();
         assert_eq!(metrics.singleflight_hits(), 2);
+        assert_eq!(metrics.singleflight_misses(), 1);
         assert_eq!(metrics.commands_executed(), 1);
-        assert_eq!(metrics.singleflight_misses(), 0);
+        assert_eq!(metrics.llm_queue_waits(), 1);
+        assert_eq!(metrics.tasks_completed(), 1);
+        assert_eq!(metrics.tasks_failed(), 1);
+        assert_eq!(metrics.tasks_cancelled(), 1);
     }
 }

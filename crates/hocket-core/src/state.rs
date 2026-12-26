@@ -493,6 +493,54 @@ mod tests {
     }
 
     #[test]
+    fn store_basics_update_and_terminal_fail_keep_expected_values() {
+        let store = TaskStore::new();
+        assert!(store.is_empty());
+        assert_eq!(store.len(), 0);
+        let first = Task::new("first".into(), spec());
+        let second = Task::new("second".into(), spec());
+        store.insert(second);
+        store.insert(first);
+        assert!(!store.is_empty());
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.list().len(), 2);
+
+        store
+            .update("first", |task| task.error = Some("updated".into()))
+            .expect("update");
+        assert_eq!(
+            store.get("first").unwrap().error.as_deref(),
+            Some("updated")
+        );
+        assert!(matches!(
+            store.update("missing", |_| {}),
+            Err(HocketError::UnknownTask(_))
+        ));
+        assert!(matches!(
+            store.transition("missing", TaskState::Running),
+            Err(HocketError::UnknownTask(_))
+        ));
+
+        store
+            .transition("first", TaskState::Provisioning)
+            .expect("provisioning");
+        store
+            .transition("first", TaskState::Running)
+            .expect("running");
+        store
+            .transition("first", TaskState::Completed)
+            .expect("completed");
+        store
+            .fail("first", "late error")
+            .expect("record late error");
+        let task = store.get("first").unwrap();
+        assert_eq!(task.state, TaskState::Completed);
+        assert_eq!(task.error.as_deref(), Some("late error"));
+        assert_eq!(store.counts().completed, 1);
+        assert_eq!(store.counts().queued, 1);
+    }
+
+    #[test]
     fn update_with_commits_atomically_or_not_at_all() {
         let store = TaskStore::new();
         let id = "t-atomic".to_string();
@@ -560,5 +608,82 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, HocketError::Conflict { .. }));
+    }
+
+    #[tokio::test]
+    async fn wait_for_state_handles_unknown_task_and_zero_timeout() {
+        let store = TaskStore::new();
+        assert!(matches!(
+            store
+                .wait_for_state("missing", TaskState::Running, Duration::from_secs(1))
+                .await,
+            Err(HocketError::UnknownTask(_))
+        ));
+        let id = "zero-timeout".to_string();
+        store.insert(Task::new(id.clone(), spec()));
+        assert!(matches!(
+            store
+                .wait_for_state(&id, TaskState::Running, Duration::ZERO)
+                .await,
+            Err(HocketError::Timeout(0))
+        ));
+    }
+
+    #[tokio::test]
+    async fn wait_for_state_ignores_other_task_events_and_lagged_events() {
+        let store = TaskStore::new();
+        let id = "target".to_string();
+        store.insert(Task::new(id.clone(), spec()));
+        let other = "other".to_string();
+        store.insert(Task::new(other.clone(), spec()));
+
+        let waiting = {
+            let store = store.clone();
+            let id = id.clone();
+            tokio::spawn(async move {
+                store
+                    .wait_for_state(&id, TaskState::Running, Duration::from_secs(2))
+                    .await
+            })
+        };
+        store
+            .transition(&other, TaskState::Provisioning)
+            .expect("other event");
+        store
+            .transition(&id, TaskState::Provisioning)
+            .expect("target");
+        store
+            .transition(&id, TaskState::Running)
+            .expect("target running");
+        assert_eq!(
+            waiting.await.expect("waiter").expect("state").state,
+            TaskState::Running
+        );
+
+        // A receiver that falls behind is handled by resynchronizing from the
+        // store. The sender retains a bounded channel, so enough mutations
+        // force the Lagged branch deterministically.
+        let id = "lagged".to_string();
+        store.insert(Task::new(id.clone(), spec()));
+        let mut receiver = store.subscribe();
+        for _ in 0..1100 {
+            store.update(&id, |_| {}).expect("mutation");
+        }
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
+        store
+            .transition(&id, TaskState::Provisioning)
+            .expect("provisioning");
+        store.transition(&id, TaskState::Running).expect("running");
+        assert_eq!(
+            store
+                .wait_for_state(&id, TaskState::Running, Duration::from_secs(1))
+                .await
+                .expect("resynchronized")
+                .state,
+            TaskState::Running
+        );
     }
 }
