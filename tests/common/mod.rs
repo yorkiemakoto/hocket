@@ -143,6 +143,7 @@ pub struct HarnessBuilder {
     shared_worktree: bool,
     with_repo: bool,
     llm_timeout: Duration,
+    task_timeout: Option<Duration>,
 }
 
 impl HarnessBuilder {
@@ -225,6 +226,12 @@ impl HarnessBuilder {
         self
     }
 
+    /// Time budget including queueing.
+    pub fn task_timeout(mut self, timeout: Duration) -> Self {
+        self.task_timeout = Some(timeout);
+        self
+    }
+
     /// Build the harness and start the scheduler.
     pub fn build(self) -> Harness {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -267,6 +274,7 @@ impl HarnessBuilder {
             outputs_root: outputs_root.clone(),
             command_timeout: Duration::from_secs(30),
             llm_timeout: self.llm_timeout,
+            task_timeout: self.task_timeout,
         };
         let scheduler = TaskScheduler::start(
             config,

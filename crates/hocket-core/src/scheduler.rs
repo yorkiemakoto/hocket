@@ -1,10 +1,13 @@
 use std::collections::{HashMap, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use tokio::sync::{watch, Notify};
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use crate::error::{HocketError, Result};
 use crate::exec::{append_command_output, CommandExecutor, CommandPolicy, CommandResult};
@@ -40,6 +43,9 @@ pub struct SchedulerConfig {
     /// stream lease is released, so a hung client cannot hold a stream
     /// forever. Must be greater than zero.
     pub llm_timeout: Duration,
+    /// Optional time budget from submission, including the admission queue.
+    /// Expiry requests cancellation. Worktree operations still run to completion.
+    pub task_timeout: Option<Duration>,
 }
 
 impl SchedulerConfig {
@@ -54,6 +60,7 @@ impl SchedulerConfig {
             outputs_root: outputs_root.into(),
             command_timeout: Duration::from_secs(120),
             llm_timeout: Duration::from_secs(300),
+            task_timeout: None,
         }
     }
 }
@@ -78,12 +85,37 @@ struct SchedulerInner {
     metrics: Metrics,
     singleflight: Singleflight<CommandResult>,
     backends: Backends,
-    pending: Mutex<VecDeque<TaskId>>,
-    submit_notify: Notify,
-    shutdown_tx: watch::Sender<bool>,
-    shutdown_rx: watch::Receiver<bool>,
-    handles: Mutex<HashMap<TaskId, JoinHandle<()>>>,
-    admission: Mutex<Option<JoinHandle<()>>>,
+    lifecycle: Mutex<Lifecycle>,
+    wake_admission: Notify,
+    stopped: watch::Sender<bool>,
+}
+
+// Submission, dispatch, cancellation and closing the queue share one lock.
+// An accepted task is always either queued, registered here, or terminal.
+#[derive(Default)]
+struct Lifecycle {
+    started: bool,
+    closed: bool,
+    pending: VecDeque<QueuedTask>,
+    running: HashMap<TaskId, watch::Sender<bool>>,
+}
+
+struct QueuedTask {
+    id: TaskId,
+    deadline: Option<Instant>,
+}
+
+impl QueuedTask {
+    fn expired(&self) -> bool {
+        self.deadline.is_some_and(|at| Instant::now() >= at)
+    }
+}
+
+async fn wait_for_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Owns admission, the task state machine and every lease transition.
@@ -110,7 +142,6 @@ impl TaskScheduler {
             },
             metrics.clone(),
         );
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         Self {
             inner: Arc::new(SchedulerInner {
                 singleflight: Singleflight::new(metrics.clone()),
@@ -119,12 +150,9 @@ impl TaskScheduler {
                 store: TaskStore::new(),
                 metrics,
                 backends,
-                pending: Mutex::new(VecDeque::new()),
-                submit_notify: Notify::new(),
-                shutdown_tx,
-                shutdown_rx,
-                handles: Mutex::new(HashMap::new()),
-                admission: Mutex::new(None),
+                lifecycle: Mutex::default(),
+                wake_admission: Notify::new(),
+                stopped: watch::Sender::new(false),
             }),
         }
     }
@@ -140,15 +168,12 @@ impl TaskScheduler {
 
     /// Start the admission loop if it is not running yet.
     pub fn spawn_admission(&self) {
-        let mut admission = lock(&self.inner.admission);
-        if admission
-            .as_ref()
-            .is_some_and(|handle| !handle.is_finished())
-        {
+        let mut lifecycle = lock(&self.inner.lifecycle);
+        if lifecycle.started || lifecycle.closed {
             return;
         }
-        let handle = tokio::spawn(self.clone().admission_loop());
-        *admission = Some(handle);
+        lifecycle.started = true;
+        tokio::spawn(self.clone().admission_loop());
     }
 
     /// Queue a task and return its id. Never blocks on capacity.
@@ -157,11 +182,24 @@ impl TaskScheduler {
     /// repo path or a blank/option-like base_ref is rejected here instead of
     /// failing later during admission.
     pub fn submit(&self, spec: TaskSpec) -> Result<TaskId> {
+        let mut lifecycle = lock(&self.inner.lifecycle);
+        if lifecycle.closed {
+            return Err(HocketError::ShuttingDown);
+        }
         self.check_admission(&spec)?;
+        let deadline = self
+            .inner
+            .config
+            .task_timeout
+            .and_then(|budget| Instant::now().checked_add(budget));
         let id = uuid::Uuid::new_v4().to_string();
         self.inner.store.insert(Task::new(id.clone(), spec));
-        lock(&self.inner.pending).push_back(id.clone());
-        self.inner.submit_notify.notify_one();
+        lifecycle.pending.push_back(QueuedTask {
+            id: id.clone(),
+            deadline,
+        });
+        drop(lifecycle);
+        self.inner.wake_admission.notify_one();
         tracing::info!(task = %id, "task submitted");
         Ok(id)
     }
@@ -255,155 +293,105 @@ impl TaskScheduler {
 
     /// Cancel an admitted or in-flight task.
     ///
-    /// Pending tasks are removed from the admission queue. In-flight tasks are
-    /// aborted and awaited so their leases are released before this returns.
-    /// The worktree is removed unless the spec asked to keep it; the output
-    /// directory is retained for post-mortem.
+    /// The worker owns cleanup. Dropping an HTTP request after signalling it
+    /// cannot interrupt cleanup or leave a task without a terminal state.
     pub async fn cancel(&self, id: &str) -> Result<Task> {
-        let task = self
-            .inner
-            .store
-            .get(id)
-            .ok_or_else(|| HocketError::UnknownTask(id.to_string()))?;
-        if task.state.is_terminal() {
-            return Err(HocketError::NotCancellable {
-                task: id.to_string(),
-                state: task.state,
-            });
+        let cancel = {
+            let mut lifecycle = lock(&self.inner.lifecycle);
+            if let Some(cancel) = lifecycle.running.get(id) {
+                cancel.send_replace(true);
+                Some(cancel.clone())
+            } else {
+                self.mark_cancelled(id, false)?;
+                lifecycle.pending.retain(|queued| queued.id != id);
+                self.inner.wake_admission.notify_one();
+                None
+            }
+        };
+        if let Some(cancel) = cancel {
+            // The worker holds the only receiver until terminal publication.
+            cancel.closed().await;
         }
-        {
-            let mut pending = lock(&self.inner.pending);
-            pending.retain(|queued| queued != id);
-        }
-        // Abort first: dropping the task future releases every lease it holds,
-        // so the terminal snapshot below never claims a lease that is still
-        // taken.
-        let handle = lock(&self.inner.handles).remove(id);
-        if let Some(handle) = handle {
-            handle.abort();
-            let _ = handle.await;
-        }
-        self.inner
-            .store
-            .update_with(id, |task| {
-                task.state = task.state.transition(TaskState::Cancelled)?;
-                task.leases = LeaseSummary::default();
-                Ok(())
-            })
-            .map_err(|_| {
-                let state = self
-                    .inner
-                    .store
-                    .get(id)
-                    .map(|current| current.state)
-                    .unwrap_or(task.state);
-                HocketError::NotCancellable {
-                    task: id.to_string(),
-                    state,
-                }
-            })?;
-        if let Err(err) = self.finish(id, &task.spec).await {
-            tracing::warn!(task = id, error = %err, "cancelled task cleanup failed");
-        }
-        self.inner.metrics.inc_tasks_cancelled();
-        tracing::info!(task = id, "task cancelled");
         self.inner
             .store
             .get(id)
             .ok_or_else(|| HocketError::UnknownTask(id.to_string()))
     }
 
-    /// Stop admission and abort every in-flight task, releasing all leases.
-    pub async fn shutdown(&self) {
-        let _ = self.inner.shutdown_tx.send(true);
-        self.inner.submit_notify.notify_waiters();
-        if let Some(handle) = lock(&self.inner.admission).take() {
-            handle.abort();
+    /// Close admission and signal all workers before draining HTTP connections.
+    /// In particular, open event streams need a terminal event in order to end.
+    pub fn begin_shutdown(&self) {
+        let mut lifecycle = lock(&self.inner.lifecycle);
+        if lifecycle.closed {
+            return;
         }
-        let handles: Vec<(TaskId, JoinHandle<()>)> = {
-            let mut guard = lock(&self.inner.handles);
-            guard.drain().collect()
-        };
-        for (id, handle) in handles {
-            handle.abort();
-            let _ = handle.await;
-            // The future is gone and so are its leases: mirror that instead of
-            // leaving a snapshot that claims slots nobody holds.
-            let _ = self.inner.store.update(&id, |task| {
-                task.leases = LeaseSummary::default();
-            });
+        lifecycle.closed = true;
+        for cancel in lifecycle.running.values() {
+            cancel.send_replace(true);
+        }
+        for queued in lifecycle.pending.drain(..) {
+            let _ = self.mark_cancelled(&queued.id, false);
+        }
+        if lifecycle.started {
+            self.inner.wake_admission.notify_one();
+        } else {
+            self.inner.stopped.send_replace(true);
         }
     }
 
-    fn is_shutdown(&self) -> bool {
-        *self.inner.shutdown_rx.borrow()
+    /// Stop admission and wait for all workers, including worktree cleanup.
+    /// Concurrent callers wait for the same completion.
+    pub async fn shutdown(&self) {
+        self.begin_shutdown();
+        let mut stopped = self.inner.stopped.subscribe();
+        let _ = stopped.wait_for(|done| *done).await;
     }
 
     async fn admission_loop(self) {
+        let mut workers = JoinSet::new();
         loop {
-            if self.is_shutdown() {
-                return;
-            }
-            let next = { lock(&self.inner.pending).pop_front() };
-            let Some(id) = next else {
-                let mut shutdown = self.inner.shutdown_rx.clone();
-                tokio::select! {
-                    _ = self.inner.submit_notify.notified() => continue,
-                    _ = shutdown.changed() => {
-                        if *shutdown.borrow() {
-                            return;
-                        }
+            let (waiting, deadline) = {
+                let mut lifecycle = lock(&self.inner.lifecycle);
+                if lifecycle.closed {
+                    break;
+                }
+                if let Some(front) = lifecycle.pending.front() {
+                    // All tasks have the same budget, so deadlines are FIFO too.
+                    if front.expired() {
+                        let _ = self.mark_cancelled(&front.id, true);
+                        lifecycle.pending.pop_front();
                         continue;
                     }
+                    if let Some((cpu, io)) = self.inner.ledger.try_acquire_compute() {
+                        let queued = lifecycle.pending.pop_front().expect("queue has a front");
+                        let (cancel, rx) = watch::channel(false);
+                        lifecycle.running.insert(queued.id.clone(), cancel);
+                        workers.spawn(self.clone().run_task(queued, cpu, io, rx));
+                        continue;
+                    }
+                    (true, front.deadline)
+                } else {
+                    (false, None)
                 }
             };
 
-            let Some(task) = self.inner.store.get(&id) else {
-                continue;
-            };
-            if task.state != TaskState::Admitted {
-                // Cancelled while it was queued or between pop and admission.
-                continue;
-            }
-            if let Err(err) = self.check_admission(&task.spec) {
-                self.fail_task(&id, &err.to_string());
-                continue;
-            }
-
-            let leases: Option<(Lease, Lease)> = loop {
-                let still_admitted = self
-                    .inner
-                    .store
-                    .get(&id)
-                    .is_some_and(|current| current.state == TaskState::Admitted);
-                if !still_admitted {
-                    break None;
-                }
-                if let Some(pair) = self.inner.ledger.try_acquire_compute() {
-                    break Some(pair);
-                }
-                if self.is_shutdown() {
-                    return;
-                }
-                let mut shutdown = self.inner.shutdown_rx.clone();
-                tokio::select! {
-                    _ = self.inner.ledger.wait_for_capacity() => {}
-                    _ = shutdown.changed() => {
-                        if *shutdown.borrow() {
-                            return;
-                        }
+            tokio::select! {
+                _ = self.inner.wake_admission.notified() => {}
+                _ = self.inner.ledger.wait_for_capacity(), if waiting => {}
+                _ = wait_for_deadline(deadline) => {}
+                result = workers.join_next(), if !workers.is_empty() => {
+                    if let Some(Err(err)) = result {
+                        tracing::error!(error = %err, "task worker failed");
                     }
                 }
-            };
-            let Some((cpu, io)) = leases else {
-                continue;
-            };
-
-            let handle = tokio::spawn(self.clone().run_task(id.clone(), cpu, io));
-            let mut handles = lock(&self.inner.handles);
-            handles.retain(|_, handle| !handle.is_finished());
-            handles.insert(id, handle);
+            }
         }
+        while let Some(result) = workers.join_next().await {
+            if let Err(err) = result {
+                tracing::error!(error = %err, "task worker failed");
+            }
+        }
+        self.inner.stopped.send_replace(true);
     }
 
     fn check_admission(&self, spec: &TaskSpec) -> Result<()> {
@@ -414,87 +402,123 @@ impl TaskScheduler {
         Ok(())
     }
 
-    async fn run_task(self, id: TaskId, cpu: Lease, io: Lease) {
+    async fn run_task(
+        self,
+        queued: QueuedTask,
+        cpu: Lease,
+        io: Lease,
+        mut cancel: watch::Receiver<bool>,
+    ) {
+        let id = &queued.id;
         let mut leases = TaskLeases {
             cpu: Some(cpu),
             io: Some(io),
             llm: None,
         };
-        let outcome = match self.execute(&id, &mut leases).await {
-            Ok(spec) => self.finish(&id, &spec).await,
-            Err(err) => Err(err),
+        let spec = self.inner.store.get(id).expect("submitted task").spec;
+        // Keep the leases and cancellation receiver outside the backend
+        // future so a panicking plugin still goes through terminal publication.
+        let execution = self.execute(&queued, &spec, &mut leases, &mut cancel);
+        let failure = match AssertUnwindSafe(execution).catch_unwind().await {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(err.to_string()),
+            Err(_) => Some("task backend panicked".to_owned()),
         };
-        // Every lease is gone before the terminal snapshot is published, so the
-        // state and the lease summary can never disagree.
-        leases.release_all();
 
-        let cancelled = self
-            .inner
-            .store
-            .get(&id)
-            .is_some_and(|task| task.state == TaskState::Cancelled);
-        if cancelled {
-            self.record_leases(&id, &leases);
-        } else {
-            match outcome {
-                Ok(()) => match self.commit_state(&id, TaskState::Completed, &leases) {
-                    Ok(()) => {
-                        self.inner.metrics.inc_tasks_completed();
-                        tracing::info!(task = %id, "task completed");
-                    }
-                    Err(err) => self.fail_task_with_leases(&id, &err.to_string(), &leases),
-                },
-                Err(err) => self.fail_task_with_leases(&id, &err.to_string(), &leases),
+        // Ordinary failures retain the worktree for inspection. Decide under
+        // the same lock as cancel so an accepted cancellation always cleans up.
+        if let Some(error) = failure {
+            let mut lifecycle = lock(&self.inner.lifecycle);
+            if !*cancel.borrow() && !queued.expired() {
+                leases.release_all();
+                self.fail_task(id, &error);
+                lifecycle.running.remove(id);
+                return;
             }
         }
-        lock(&self.inner.handles).remove(&id);
+
+        // A cancelled LLM call must not hold a stream during filesystem I/O.
+        if leases.llm.take().is_some() {
+            self.record_leases(id, &leases);
+        }
+        let cleanup = self.finish(id, &spec).await;
+        leases.release_all();
+
+        let mut lifecycle = lock(&self.inner.lifecycle);
+        let cancelled = *cancel.borrow();
+        let expired = !cancelled && queued.expired();
+        if cancelled || expired {
+            if let Err(err) = cleanup {
+                tracing::warn!(task = %id, error = %err, "cancelled task cleanup failed");
+            }
+            let _ = self.mark_cancelled(id, expired);
+        } else {
+            match cleanup.and_then(|()| self.commit_state(id, TaskState::Completed, &leases)) {
+                Ok(()) => {
+                    self.inner.metrics.inc_tasks_completed();
+                    tracing::info!(task = %id, "task completed");
+                }
+                Err(err) => self.fail_task(id, &err.to_string()),
+            }
+        }
+        lifecycle.running.remove(id);
     }
 
-    /// Provision, run every command and take the optional LLM step.
-    async fn execute(&self, id: &str, leases: &mut TaskLeases) -> Result<TaskSpec> {
-        let spec = self
-            .inner
-            .store
-            .get(id)
-            .ok_or_else(|| HocketError::UnknownTask(id.to_string()))?
-            .spec;
-
-        // Publish the first state change together with the granted compute
-        // leases, so no reader sees Provisioning without its slots.
+    async fn execute(
+        &self,
+        queued: &QueuedTask,
+        spec: &TaskSpec,
+        leases: &mut TaskLeases,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<()> {
+        let id = &queued.id;
+        if *cancel.borrow() || queued.expired() {
+            return Ok(());
+        }
         self.commit_state(id, TaskState::Provisioning, leases)?;
-        let worktree = self.create_worktree(&spec, id).await?;
-        let output_dir = self.inner.config.outputs_root.join(id);
-        tokio::fs::create_dir_all(&output_dir).await?;
+        // A spawn_blocking call cannot be aborted. Always wait for the path
+        // and register it before allowing cancellation to skip the pipeline.
+        let worktree = self.create_worktree(spec, id).await?;
         self.inner.store.update(id, |task| {
             task.worktree_path = Some(worktree.clone());
-            task.output_dir = Some(output_dir.clone());
         })?;
-        self.inner.store.transition(id, TaskState::Running)?;
+        tokio::select! {
+            biased;
+            _ = cancel.changed() => Ok(()),
+            _ = wait_for_deadline(queued.deadline) => Ok(()),
+            result = self.run_steps(id, spec, &worktree, leases) => result,
+        }
+    }
 
+    async fn run_steps(
+        &self,
+        id: &str,
+        spec: &TaskSpec,
+        worktree: &Path,
+        leases: &mut TaskLeases,
+    ) -> Result<()> {
+        let output_dir = self.inner.config.outputs_root.join(id);
+        tokio::fs::create_dir_all(&output_dir).await?;
+        self.inner.store.update_with(id, |task| {
+            task.output_dir = Some(output_dir.clone());
+            task.state = task.state.transition(TaskState::Running)?;
+            Ok(())
+        })?;
         for command in &spec.commands {
-            self.run_command(id, command, &worktree, &output_dir)
-                .await?;
+            self.run_command(id, command, worktree, &output_dir).await?;
         }
-
         if spec.llm_wait_ms > 0 {
-            self.llm_step(id, &spec, &output_dir, leases).await?;
+            self.llm_step(id, spec, &output_dir, leases).await?;
         }
-        Ok(spec)
+        Ok(())
     }
 
     /// Remove the worktree unless the task asked to keep it.
-    ///
-    /// Runs while the task still holds its compute leases, so a slow removal is
-    /// visible as a Running task that occupies its slots.
     async fn finish(&self, id: &str, spec: &TaskSpec) -> Result<()> {
-        if spec.keep_worktree {
-            return Ok(());
-        }
-        let Some(task) = self.inner.store.get(id) else {
-            return Ok(());
-        };
-        if let Some(path) = task.worktree_path {
-            self.remove_worktree(&path).await?;
+        if !spec.keep_worktree {
+            if let Some(path) = self.inner.store.get(id).and_then(|task| task.worktree_path) {
+                self.remove_worktree(&path).await?;
+            }
         }
         Ok(())
     }
@@ -635,26 +659,37 @@ impl TaskScheduler {
             .map_err(|err| HocketError::Worktree(format!("worktree task failed: {err}")))?
     }
 
-    fn fail_task(&self, id: &str, error: &str) {
-        self.fail_with(id, error, LeaseSummary::default());
-    }
-
-    /// Fail a task and mirror the leases it just released in the same snapshot.
-    fn fail_task_with_leases(&self, id: &str, error: &str, leases: &TaskLeases) {
-        self.fail_with(id, error, leases.summary());
-    }
-
-    fn fail_with(&self, id: &str, error: &str, summary: LeaseSummary) {
-        let _ = self.inner.store.update_with(id, |task| {
-            task.error = Some(error.to_string());
-            if !task.state.is_terminal() {
-                task.state = TaskState::Failed;
+    fn mark_cancelled(&self, id: &str, expired: bool) -> Result<()> {
+        self.inner.store.update_with(id, |task| {
+            if task.state.is_terminal() {
+                return Err(HocketError::NotCancellable {
+                    task: id.to_string(),
+                    state: task.state,
+                });
             }
-            task.leases = summary;
+            task.state = task.state.transition(TaskState::Cancelled)?;
+            task.leases = LeaseSummary::default();
+            if expired {
+                task.error = Some("task deadline exceeded".into());
+            }
+            Ok(())
+        })?;
+        self.inner.metrics.inc_tasks_cancelled();
+        tracing::info!(task = id, expired, "task cancelled");
+        Ok(())
+    }
+
+    fn fail_task(&self, id: &str, error: &str) {
+        let result = self.inner.store.update_with(id, |task| {
+            task.state = task.state.transition(TaskState::Failed)?;
+            task.error = Some(error.to_string());
+            task.leases = LeaseSummary::default();
             Ok(())
         });
-        self.inner.metrics.inc_tasks_failed();
-        tracing::warn!(task = id, error, "task failed");
+        if result.is_ok() {
+            self.inner.metrics.inc_tasks_failed();
+            tracing::warn!(task = id, error, "task failed");
+        }
     }
 
     /// Publish a validated state transition and the lease summary in one
@@ -761,6 +796,7 @@ mod tests {
             outputs_root: dir.path().join("outputs"),
             command_timeout: Duration::from_secs(30),
             llm_timeout,
+            task_timeout: None,
         };
         let backends = Backends {
             worktree: Arc::new(PlainWorktreeBackend::new(&config.worktrees_root).expect("backend")),
@@ -1070,10 +1106,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         scheduler.shutdown().await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(scheduler.ledger().cpu_used(), 0);
         assert_eq!(scheduler.ledger().io_used(), 0);
-        let _ = id;
+        assert_eq!(scheduler.task(&id).unwrap().state, TaskState::Cancelled);
     }
 
     #[tokio::test]
@@ -1084,6 +1119,7 @@ mod tests {
         assert_eq!(config.io_slots, 2);
         assert_eq!(config.command_timeout, Duration::from_secs(120));
         assert_eq!(config.llm_timeout, Duration::from_secs(300));
+        assert_eq!(config.task_timeout, None);
 
         let backends = Backends {
             worktree: Arc::new(PlainWorktreeBackend::new(&config.worktrees_root).expect("backend")),
@@ -1166,6 +1202,7 @@ mod tests {
             outputs_root: dir.path().join("outputs"),
             command_timeout: Duration::from_secs(30),
             llm_timeout: Duration::from_secs(30),
+            task_timeout: None,
         };
         let started = Arc::new(tokio::sync::Notify::new());
         let cancel_scheduler = TaskScheduler::start(
@@ -1190,6 +1227,31 @@ mod tests {
         let cancelled = cancel_scheduler.cancel(&id).await.expect("cancel");
         assert_eq!(cancelled.state, TaskState::Cancelled);
         cancel_scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn backend_panic_cannot_strand_a_suspended_task() {
+        struct PanickingLlm;
+
+        #[async_trait::async_trait]
+        impl LlmClient for PanickingLlm {
+            async fn complete(&self, _: &str, _: &str) -> Result<String> {
+                panic!("backend panic");
+            }
+        }
+
+        let (scheduler, _dir) = harness_with(1, 1, Arc::new(PanickingLlm), Duration::from_secs(30));
+        let id = scheduler.submit(spec(&[], 1)).unwrap();
+        let task = scheduler
+            .wait_for_state(&id, TaskState::Failed, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(task.leases, LeaseSummary::default());
+        scheduler.shutdown().await;
+        let metrics = scheduler.metrics_snapshot();
+        assert_eq!(metrics.active_tasks, 0);
+        assert_eq!(metrics.llm_streams_used, 0);
+        assert_eq!(metrics.tasks_failed, 1);
     }
 
     /// A client whose call never returns, so only a timeout can end it.

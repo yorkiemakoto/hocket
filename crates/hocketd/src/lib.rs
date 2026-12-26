@@ -366,11 +366,13 @@ async fn task_events(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    // Subscribe first so a terminal transition cannot fall between the
+    // initial snapshot and the very first event.
+    let rx = state.scheduler.store().subscribe();
     let initial = state
         .scheduler
         .task(&id)
         .ok_or_else(|| ApiError::from(HocketError::UnknownTask(id.clone())))?;
-    let rx = state.scheduler.store().subscribe();
     let initial_state = EventState {
         app: state,
         id,
@@ -482,6 +484,7 @@ mod tests {
             llm_streams: std::collections::HashMap::from([("mock".into(), 1)]),
             worktrees_root: root.join("worktrees"),
             outputs_root: root.join("outputs"),
+            task_timeout: None,
             command_timeout: Duration::from_secs(1),
             llm_timeout: Duration::from_secs(1),
         };

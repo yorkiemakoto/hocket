@@ -103,7 +103,7 @@ impl std::fmt::Display for TaskState {
 pub struct TaskCounts {
     /// Tasks known to the store.
     pub total: usize,
-    /// Tasks that are neither `Completed` nor `Failed`.
+    /// Tasks in a non-terminal state.
     pub active: usize,
     /// Tasks waiting in `SuspendedLlm` or `SuspendedTool`.
     pub suspended: usize,

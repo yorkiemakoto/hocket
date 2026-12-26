@@ -62,3 +62,7 @@ path = "../../tests/api_v1.rs"
 [[test]]
 name = "mcp_api"
 path = "../../tests/mcp_api.rs"
+
+[[test]]
+name = "task_lifecycle"
+path = "../../tests/task_lifecycle.rs"
