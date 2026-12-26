@@ -65,11 +65,21 @@ async fn command_output_persisted() {
     let (base, server) = spawn_server(harness.scheduler.clone()).await;
     let client = http_client();
 
-    let spec = harness.spec(&["echo hello-hocket", "echo oops >&2"], 0);
+    let spec = harness.spec(
+        &[
+            r#"echo hello-hocket > "$HOME/message""#,
+            r#"cat "$HOME/message""#,
+            "echo oops >&2",
+        ],
+        0,
+    );
     let id = submit_http(&client, &base, &spec).await;
     let task = wait_for_state_http(&client, &base, &id, TaskState::Completed).await;
     assert_eq!(task.id, id);
     assert_eq!(task.spec.commands, spec.commands);
+    assert!(!harness.worktrees_root.join(&id).exists());
+    let message = harness.outputs_root.join(&id).join("home/message");
+    assert_eq!(std::fs::read_to_string(message).unwrap(), "hello-hocket\n");
 
     let stdout_response = client
         .get(format!("{base}/v1/tasks/{id}/logs/stdout"))
@@ -78,7 +88,10 @@ async fn command_output_persisted() {
         .expect("get stdout log");
     assert_eq!(stdout_response.status(), reqwest::StatusCode::OK);
     let stdout = stdout_response.text().await.expect("stdout body");
-    assert!(stdout.contains("hello-hocket"), "stdout: {stdout}");
+    assert!(
+        stdout.lines().any(|line| line == "hello-hocket"),
+        "stdout: {stdout}"
+    );
     assert!(stdout.contains("=== command:"), "stdout: {stdout}");
 
     let stderr = client

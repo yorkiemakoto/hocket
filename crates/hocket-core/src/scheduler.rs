@@ -63,6 +63,31 @@ impl SchedulerConfig {
             task_timeout: None,
         }
     }
+
+    /// Create missing roots and reject layouts where removing a checkout
+    /// would also remove the task's outputs.
+    pub fn prepare_roots(&self) -> Result<()> {
+        for (flag, root) in [
+            ("--worktrees-root", &self.worktrees_root),
+            ("--outputs-root", &self.outputs_root),
+        ] {
+            if !root.is_dir() {
+                std::fs::create_dir_all(root).map_err(|err| {
+                    HocketError::Worktree(format!("cannot prepare {flag} directory: {err}"))
+                })?;
+            }
+        }
+        // Each task gets one immediate child of each root with the same ID.
+        // Compare directory identities, not path prefixes or spellings.
+        if same_file::is_same_file(&self.worktrees_root, &self.outputs_root)? {
+            return Err(HocketError::Worktree(
+                "--worktrees-root and --outputs-root resolve to the same directory. \
+                 Choose separate directories so worktree cleanup preserves task outputs."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Every OS side effect the scheduler needs, injected.
@@ -431,7 +456,7 @@ impl TaskScheduler {
         if spec.llm_wait_ms > 0 && !self.inner.ledger.llm().is_configured(&spec.llm_provider) {
             return Err(HocketError::UnknownProvider(spec.llm_provider.clone()));
         }
-        Ok(())
+        self.inner.config.prepare_roots()
     }
 
     async fn run_task(
@@ -849,6 +874,42 @@ mod tests {
         assert!(owns_worktree(&Path::new("/wt").join(id), id));
         assert!(!owns_worktree(Path::new("/wt/shared"), id));
         assert!(!owns_worktree(Path::new("/"), id));
+    }
+
+    #[test]
+    fn distinct_roots_can_be_siblings_or_nested() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tasks");
+        let nested = root.join("outputs");
+        for (trees, outputs) in [
+            (&root, &dir.path().join("tasks-out")),
+            (&root, &nested),
+            (&nested, &root),
+        ] {
+            SchedulerConfig::new(trees, outputs)
+                .prepare_roots()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn scheduler_rejects_shared_roots_before_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("worktrees");
+        let config = SchedulerConfig::new(&root, root.join("../worktrees"));
+        let backends = Backends {
+            worktree: Arc::new(PlainWorktreeBackend::new(&root).unwrap()),
+            executor: Arc::new(TokioCommandExecutor::new(Arc::new(NoopBackend))),
+            llm: Arc::new(MockLlmClient::new()),
+            policy: Arc::new(AllowAllPolicy),
+        };
+        let scheduler = TaskScheduler::new(config, backends);
+        let error = scheduler
+            .submit(spec(&["echo unreachable"], 0))
+            .unwrap_err();
+        assert!(error.to_string().contains("same directory"));
+        assert!(scheduler.tasks().is_empty());
+        assert_eq!(scheduler.metrics_snapshot().queued_tasks, 0);
     }
 
     #[tokio::test]
