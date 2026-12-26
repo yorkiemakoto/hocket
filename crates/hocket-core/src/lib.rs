@@ -5,6 +5,7 @@
 //! worktree plus its LLM stream lease. Every OS side effect is behind a trait
 //! so tests can inject in-memory, noop or gated doubles.
 
+mod database;
 pub mod error;
 pub mod exec;
 #[cfg(feature = "http-llm")]

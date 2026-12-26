@@ -22,5 +22,13 @@ tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 [dev-dependencies]
+nix = { version = "0.32.0", features = ["signal"] }
+reqwest = { version = "0.13.3", default-features = false, features = ["json"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 tempfile = "3.27.0"
 tower = { version = "0.5.3", features = ["util"] }
+
+# This process test needs Cargo to supply CARGO_BIN_EXE_hocketd.
+[[test]]
+name = "durable_tasks"
+path = "../../tests/durable_tasks.rs"

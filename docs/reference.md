@@ -12,10 +12,10 @@ served at `GET /openapi.json`.
 
 | Method | Path | Result |
 | --- | --- | --- |
-| `POST` | `/v1/tasks` | `202` with `Location` header and `{"id", "state"}`; `400` for an invalid spec; `409` on an idempotency-key conflict, `503` for new submissions during shutdown |
+| `POST` | `/v1/tasks` | `202` with `Location` header and `{"id", "state"}`; `400` for an invalid spec; `409` on an idempotency-key conflict, `503` during shutdown or on a storage failure |
 | `GET` | `/v1/tasks` | `200` with `{"items": [TaskResource], "next_cursor": ...}`; `state`, `limit` (1-200, default 50) and `cursor` query parameters |
 | `GET` | `/v1/tasks/{id}` | `200` with the task resource; `404` when unknown |
-| `POST` | `/v1/tasks/{id}/cancel` | `200` with the cancelled task resource; `409` when terminal; `404` when unknown |
+| `POST` | `/v1/tasks/{id}/cancel` | `200` with the cancelled task resource; `409` when terminal; `404` when unknown; `503` if cancellation cannot be persisted |
 | `POST` | `/v1/tasks/{id}/resume` | reserved: `501` for `SuspendedTool`, `409` for other states, `404` when unknown |
 | `GET` | `/v1/tasks/{id}/events` | `200` `text/event-stream` of `event: task` snapshots ending at the terminal state |
 | `GET` | `/v1/tasks/{id}/logs/{stream}` | `200` `text/plain` for `stdout`, `stderr` or `llm`; `404` when not available |
@@ -161,11 +161,58 @@ cancelled, so it includes suspended and queued tasks), `suspended_tasks`,
 | `metrics` | Print the metrics snapshot |
 | `resume <id>` | Reserved for `SuspendedTool` (currently returns `501`) |
 
+## Durable tasks
+
+By default, task history and retry keys last for the daemon process. To
+retain them, start the daemon with a persistent local SQLite path each time.
+
+```bash
+umask 077
+mkdir -p .hocket
+hocketd --database .hocket/tasks.db
+```
+
+Use the same working directory, database, output and worktree roots and
+backend settings on every start. The parent directory must exist. SQLite
+creates the file on first use. An incorrect new path starts empty. The
+daemon rejects a changed working directory because paths may be relative.
+One process owns the file exclusively. Keep the database and its WAL
+sidecars together on local storage, outside task checkouts. Stop the daemon
+before copying its storage. Preserve outputs separately for log retrieval.
+
+HTTP, MCP and both SDKs share one trusted caller domain. No client-supplied
+identity selects the key scope. Anyone with access can submit commands and
+read all tasks. Protect the listener, database, logs and worktrees accordingly.
+Keys, command strings, errors and paths are stored in clear text. Records
+last for the lifetime of the database with no automatic expiration. Omitting
+the flag or switching files loses access to those keys and risks duplicates.
+
+| Last durable state | After restart |
+| --- | --- |
+| `admitted` without signs of execution | Queue again in admission order, or cancel if the original deadline passed during downtime |
+| `provisioning`, `running`, `suspended_llm`, `suspended_tool` or inconsistent admission | Mark `failed`, clear leases and put the previous state and `outcome unknown` in `status.error` |
+| `completed`, `failed`, `cancelled` | Preserve the terminal resource and original key |
+
+SIGTERM and Ctrl-C still cancel queued and active work. A crash can leave
+children running or partial worktrees and logs. Hocket leaves those for
+inspection. Check the host for surviving processes, inspect the worktree
+under its task ID and reconcile external changes before retrying with a new
+key. Never infer absence of external effects from a failed task. An identical
+retry with the old key returns the original ID, even for a failed task.
+
+If the database cannot open or recovery fails, startup fails. A write error
+stops admission, signals workers and exits the daemon with an error.
+Failed admission writes return `503 storage_unavailable`. A status stream
+can end early. Repair storage and restart with the same file, then query the
+ID or retry with the same key and spec. A lost response does not tell you
+whether the transaction committed. See [the commit sequence](architecture.md#durable-admission-and-recovery).
+
 ## Daemon flags
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
 | `--addr` | `127.0.0.1:8787` | Listen address |
+| `--database PATH` | off | Persist task snapshots and retry keys in a single-owner SQLite file |
 | `--worktrees-root` | `.hocket/worktrees` | One worktree per task |
 | `--outputs-root` | `.hocket/outputs` | One output directory per task |
 | `--cpu-slots` | `4` | CPU slots shared by all tasks |

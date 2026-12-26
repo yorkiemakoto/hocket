@@ -302,3 +302,114 @@ async fn shutdown_ends_open_event_streams_and_joins_a_concurrent_cancel() {
     assert!(body.contains("\"state\":\"cancelled\""));
     server.abort();
 }
+
+// A current-thread runtime makes the crash point deterministic. Between
+// block_on calls the admission loop cannot dispatch another task.
+#[cfg(unix)]
+#[test]
+fn invalid_roots_leave_durable_admissions_keys_and_history_intact() {
+    use common::CountingExecutor;
+    use hocket_core::{
+        AllowAllPolicy, Backends, HocketError, MockLlmClient, NoopBackend, PlainWorktreeBackend,
+        SchedulerConfig, TaskScheduler, TaskSpec, TokioCommandExecutor,
+    };
+    use std::{fs, os::unix::fs::symlink, path::Path, sync::Arc};
+
+    let dir = tempfile::tempdir().unwrap();
+    let trees = dir.path().join("trees");
+    let outputs = dir.path().join("outputs");
+    let db = dir.path().join("tasks.db");
+    let executor =
+        CountingExecutor::new(Arc::new(TokioCommandExecutor::new(Arc::new(NoopBackend))));
+    let backends = Backends {
+        worktree: Arc::new(PlainWorktreeBackend::new(&trees).unwrap()),
+        executor: executor.clone(),
+        llm: Arc::new(MockLlmClient::new()),
+        policy: Arc::new(AllowAllPolicy),
+    };
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let start = |out: &Path, path: &Path| {
+        TaskScheduler::start_durable(
+            SchedulerConfig::new(&trees, out),
+            backends.clone(),
+            path.into(),
+        )
+    };
+    let mut spec = TaskSpec::new(dir.path(), "HEAD");
+    spec.commands.push("echo once".into());
+
+    let (previous, queued) = {
+        let rt = runtime();
+        let scheduler = rt.block_on(start(&outputs, &db)).unwrap();
+        let id = scheduler.submit_with_key(spec.clone(), "done").unwrap();
+        let previous = rt
+            .block_on(scheduler.wait_for_state(&id, TaskState::Completed, WAIT))
+            .unwrap();
+        let queued = scheduler.submit_with_key(spec.clone(), "queued").unwrap();
+        assert_eq!(scheduler.task(&queued).unwrap().state, TaskState::Admitted);
+        (previous, queued)
+    };
+    assert_eq!(executor.runs(), 1);
+    let database_files = || {
+        ["tasks.db", "tasks.db-wal", "tasks.db-shm"].map(|name| {
+            let path = dir.path().join(name);
+            path.try_exists().unwrap().then(|| fs::read(path).unwrap())
+        })
+    };
+    let before = database_files();
+    let rt = runtime();
+    let alias = dir.path().join("alias");
+    symlink(&trees, &alias).unwrap();
+    let fresh = dir.path().join("unused.db");
+    for out in [&trees, &alias] {
+        for path in [&db, &fresh] {
+            assert!(matches!(
+                rt.block_on(start(out, path)),
+                Err(HocketError::Worktree(_))
+            ));
+        }
+        assert!(database_files() == before);
+        assert!(!fresh.exists());
+        assert!(!trees.join(&queued).exists());
+        assert_eq!(executor.runs(), 1);
+    }
+
+    let scheduler = rt.block_on(start(&outputs, &db)).unwrap();
+    let different = TaskSpec::new(dir.path(), "HEAD");
+    for (key, id) in [("queued", &queued), ("done", &previous.id)] {
+        assert_eq!(scheduler.submit_with_key(spec.clone(), key).unwrap(), *id);
+        assert!(matches!(
+            scheduler.submit_with_key(different.clone(), key),
+            Err(HocketError::IdempotencyConflict)
+        ));
+    }
+    rt.block_on(scheduler.wait_for_state(&queued, TaskState::Completed, WAIT))
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(scheduler.task(&previous.id).unwrap()).unwrap(),
+        serde_json::to_value(previous).unwrap()
+    );
+    assert_eq!(executor.runs(), 2);
+
+    // A rejected fresh submission must not consume its key either.
+    let saved = dir.path().join("saved");
+    fs::rename(&outputs, &saved).unwrap();
+    symlink(&trees, &outputs).unwrap();
+    assert!(matches!(
+        scheduler.submit_with_key(spec, "new"),
+        Err(HocketError::Worktree(_))
+    ));
+    assert_eq!(scheduler.tasks().len(), 2);
+    fs::remove_file(&outputs).unwrap();
+    fs::rename(saved, &outputs).unwrap();
+    let new = scheduler.submit_with_key(different, "new").unwrap();
+    rt.block_on(scheduler.wait_for_state(&new, TaskState::Completed, WAIT))
+        .unwrap();
+    rt.block_on(scheduler.shutdown());
+    assert_eq!(executor.runs(), 2);
+}

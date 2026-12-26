@@ -118,7 +118,9 @@ Choose a non-empty ASCII key of up to 255 bytes before submitting and keep it
 with the request. Within the same daemon process, retrying the same body and
 key returns the original ID. Changing the body yields HTTP 409 with code
 `idempotency_conflict`. Rejected submissions leave the key available.
-Task history and keys are in memory and are lost on daemon restart.
+By default, restart loses task history and keys. A daemon started with
+`--database PATH` retains both across restarts using the same database.
+Inspect interrupted tasks for external effects before choosing a new key.
 
 ## Test an installed wheel
 

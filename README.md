@@ -12,8 +12,8 @@ and keeps only its worktree and its LLM stream lease. Another task can use the
 freed slots immediately.
 
 > **Status: MVP.** Runnable, tested and deliberately small. It is not a
-> production kernel: no authentication, no database, and no container or VM
-> isolation by default. See [Known limitations](docs/limitations.md).
+> production kernel. It lacks authentication and container or VM isolation
+> by default. See [Known limitations](docs/limitations.md).
 
 ## Why
 
@@ -29,10 +29,10 @@ Hocket inverts the reservation:
   worktree and takes one LLM stream lease from a per-provider quota.
 - **While a task waits in the admission queue** it holds nothing at all.
 
-One process, no database, no container runtime: `hocketd` plus the scheduler
-in `hocket-core`. Isolation comes from git worktrees, quotas come from a
-ledger with RAII leases, and every OS side effect sits behind a trait so the
-whole kernel is testable without touching the host.
+The scheduler in `hocket-core` runs inside `hocketd`. Git worktrees separate
+checkouts and a ledger with RAII leases enforces quotas. Task state lives in
+memory by default. Enable [SQLite storage](docs/reference.md#durable-tasks)
+to retain tasks and retry keys across restarts on a single host.
 
 ## What that buys
 
@@ -84,8 +84,8 @@ Method, the numbers published by others and the sources:
 
 ## Quickstart
 
-Requirements: Rust stable (edition 2021; developed against 1.100) and `git` on
-`PATH`.
+Building requires stable Rust (edition 2021, developed against 1.100), a C
+compiler for bundled SQLite and `git` on `PATH`.
 
 ```bash
 cargo build --workspace
@@ -124,6 +124,11 @@ curl -s localhost:8787/openapi.json
 `{"id", "state"}`; send an `Idempotency-Key` header to make retries safe. The
 machine-readable contract lives in [`openapi.json`](openapi.json), served by the
 daemon at `/openapi.json`.
+
+For restart-safe submissions, add `--database .hocket/tasks.db` on every
+daemon start, from the same directory. Use a private local directory and
+one daemon per database. After a crash, only unstarted tasks resume.
+Check interrupted tasks for external effects before submitting new work.
 
 A task with `llm_wait_ms: 0` skips the LLM step entirely: no suspension, no
 stream quota. Outputs land in `<outputs-root>/<task-id>/`:

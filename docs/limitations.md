@@ -14,9 +14,8 @@ it does not do yet, and the order the benchmarks and the code point at next.
   or cancellation. Task completion leaves the directory in place. Operators
   must clean up unused scopes under `/sys/fs/cgroup/hocket/` manually.
   Namespaces, Landlock and seccomp are also unimplemented.
-- **No auth, no multi-tenancy, no billing, no database.** The task store is
-  in-memory, so tasks are lost when the daemon restarts. Commands run as the
-  daemon user with its full privileges, so keep the listener on localhost.
+- **No auth, multi-tenancy or billing.** Commands run as the daemon user
+  with its full privileges. Keep the listener on localhost in a trusted domain.
 - **Not an LLM gateway.** Hocket owns quotas and the suspend window; it never
   proxies model traffic. `http-llm` is a skeleton that sends no request.
 - **Prompt synthesis.** `TaskSpec` has no prompt field, so the scheduler builds a
@@ -41,8 +40,14 @@ it does not do yet, and the order the benchmarks and the code point at next.
   and resolve `base_ref` at submission. They resolve it again when creating
   the worktree. A branch can move in the meantime, and a repository or ref
   that disappears can still fail the task. Use a commit ID for a fixed revision.
-- **Idempotency is in-memory.** The `Idempotency-Key` table lives in the daemon
-  process and is lost on restart, like the task store.
+- **Durability is opt-in.** [SQLite storage](reference.md#durable-tasks)
+  retains all records on disk and loads the entire history into memory.
+  There is no queue bound, disk budget or automatic expiration. Startup cost
+  grows with history. Cumulative metric counters reset on restart.
+- **External effects can outlive the daemon.** A crash can leave orphaned
+  commands or worktrees. Interrupted work needs manual reconciliation.
+  Exactly-once external effects, log durability and event replay are outside
+  the task transaction.
 - **MCP is a stateless tools subset.** `/mcp` implements initialize, ping,
   tools/list and tools/call over JSON-RPC 2.0; resources, prompts and
   server-initiated SSE streams are not implemented.
@@ -55,7 +60,7 @@ Not committed work, in the order the benchmarks and the code point at:
 2. Real isolation behind `IsolationBackend`: cgroup v2 limits, then namespaces.
 3. A `prompt` field on `TaskSpec` and a real `LlmClient` behind `http-llm`.
 4. `SuspendedTool` with a working `resume`, for tool approvals and human input.
-5. Durable task state, so a daemon restart does not lose the queue.
+5. Bound admission and add retention controls for task history, keys and outputs.
 6. A `CommandPolicy` backed by a real shell parser.
 
 Back to the [README](../README.md).

@@ -111,8 +111,9 @@ while (true) {
   the original spec and `idempotencyKey` (nonempty ASCII, up to 255 bytes).
   A matching retry returns the original ID and current state. A changed spec
   returns HTTP 409 with `problem.code` equal to `idempotency_conflict`.
-  Keys and tasks live in daemon memory. Retrying after a daemon restart can
-  execute a second task.
+  By default, restart loses tasks and keys. A daemon started with
+  `--database PATH` retains both across restarts using the same database.
+  Inspect interrupted tasks for external effects before choosing a new key.
 - `streamTaskEvents` yields the current snapshot and subsequent `task`
   events through `completed`, `failed` or `cancelled`. Lease changes can
   repeat a state. An early EOF raises an error. There is no automatic

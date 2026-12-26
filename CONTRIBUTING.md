@@ -20,8 +20,8 @@ out, how to build and test it, and what CI runs on a change.
 
 ## Build and run
 
-Requirements: Rust stable (edition 2021; developed against 1.100) and `git` on
-`PATH`.
+Building requires stable Rust (edition 2021, developed against 1.100), a C
+compiler for bundled SQLite and `git` on `PATH`.
 ```bash
 cargo build --workspace
 ```
@@ -51,6 +51,7 @@ The integration tests live in `tests/`.
 
 | Test | Asserts |
 | --- | --- |
+| `durable_tasks` | Unix process tests for SQLite restart, crash recovery, concurrent HTTP and MCP retries, exclusive ownership and failed writes. This target belongs to `hocketd` for access to its binary |
 | `task_lifecycle` | shutdown, cancellation of running processes, deadlines, worktree cleanup, HTTP rejection and terminal SSE events |
 | `suspend_releases_cpu_slot` | `cpu_used == 0` and one LLM stream while `SuspendedLlm`; `cpu_used > 0` after resume |
 | `llm_quota_queue` | `max_streams = 2` with three tasks: the third queues, then enters after one release |
