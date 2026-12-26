@@ -26,7 +26,36 @@ served at `GET /openapi.json`.
 
 `POST /v1/tasks` accepts an optional `Idempotency-Key` header (up to 255
 bytes): replaying the same key with the same body returns the original task id
-and state; reusing it with a different body returns `409`.
+and state without checking the repository again. Reusing it with a different
+body returns `409`. A rejected submission leaves the key available for retry.
+
+Send a JSON object with exactly the fields in the OpenAPI `TaskSpec` schema.
+Malformed or truncated JSON returns `400 invalid_json`. In a complete JSON
+document, arrays, duplicate or unknown fields, and missing or mistyped
+fields return `400 invalid_spec`.
+
+The `auto`, `gix` and `git-cli` backends require the readable root of a Git
+working tree, linked worktree or bare repository. The daemon checks the
+canonical path and resolves `base_ref` to one commit. A subdirectory,
+unreadable repository (including inaccessible Git metadata), exclusion or
+invalid revision returns `400 invalid_spec` before a task is created. Corrupt
+Git data encountered during validation and failures to start Git return
+`500 worktree_error`. The `plain` test backend skips Git checks. Provider quotas
+are checked when `llm_wait_ms > 0`.
+
+For commit-message searches such as `:/fix.*bug` and `HEAD^{/fix.*bug}`,
+use Git's extended regular expression syntax. The pattern sees the subject
+and body together, so `.` can match a newline. Both search forms preserve
+regex escapes. For example, `HEAD^{/A\{2\}}` matches the literal `A{2}`.
+Double each backslash when writing the pattern in a JSON string.
+
+The gix backend uses the system POSIX matcher where the Rust libc bindings
+provide it. With thread-local locale support, the matcher reads the
+daemon's character locale from `LC_ALL`, `LC_CTYPE` or `LANG`,
+in that order. For example, `.` matches one character in a UTF-8 locale
+and one byte in the C locale. Platforms without POSIX regex bindings,
+including illumos, use a Rust regex fallback. Its syntax and handling of
+multibyte characters can differ from the system Git.
 
 Errors are RFC 9457 problem details with
 `content-type: application/problem+json`:
@@ -44,8 +73,10 @@ Errors are RFC 9457 problem details with
 
 `UnknownTask` maps to `404`, `Conflict` and `NotCancellable` to `409`,
 `UnknownProvider`, `InvalidSpec` and `Policy` to `400`, `Unsupported` to `501`,
-and worktree/internal errors to `500`. Malformed JSON, invalid query strings,
-unknown routes and wrong methods also return problem details.
+and worktree/internal errors to `500`. Malformed JSON returns `400 invalid_json`
+and invalid UTF-8 in path parameters returns `400 invalid_path`. Invalid query
+strings, oversized bodies (`413`), unsupported content types (`415`), unknown
+routes and wrong methods also return problem details.
 
 A task resource separates immutable `spec` from mutable `status`; host-local
 paths are not exposed. Logs are read through the logs endpoint.

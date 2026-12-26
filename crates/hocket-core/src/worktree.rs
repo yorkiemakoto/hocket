@@ -8,10 +8,23 @@ use std::sync::Arc;
 use crate::error::{HocketError, Result};
 
 mod ownership;
+mod revision;
 use ownership::{check_checkout, registration, reserve, Reservation, STATE_DIR};
 
 /// Creates and removes the isolated worktree of a task.
 pub trait WorktreeBackend: Send + Sync {
+    /// Check the source without creating a worktree. Backends that do not
+    /// consume a repository (e.g. plain directories) need no extra checks.
+    fn validate_source(&self, _repo: &Path, _base_ref: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// Provision an admitted task. Backends that discover parent repositories
+    /// must ensure the submitted root still names a repository after queueing.
+    fn create_from_root(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf> {
+        self.create(repo, base_ref, task_id)
+    }
+
     /// Create a worktree for the task and return its path. On error, roll back
     /// this attempt before returning so another backend can retry safely.
     fn create(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf>;
@@ -61,6 +74,89 @@ pub fn build_worktree_backend(kind: WorktreeKind, root: &Path) -> Result<Arc<dyn
 fn prepare_root(root: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(root)?;
     Ok(std::fs::canonicalize(root)?)
+}
+
+fn check_repo_directory(repo: &Path) -> Result<()> {
+    let read_error = |err: std::io::Error| match err.kind() {
+        ErrorKind::NotFound
+        | ErrorKind::PermissionDenied
+        | ErrorKind::NotADirectory
+        | ErrorKind::InvalidInput
+        | ErrorKind::InvalidFilename => {
+            HocketError::InvalidSpec(format!("cannot read repo {}: {err}", repo.display()))
+        }
+        _ => HocketError::Io(err),
+    };
+    // Opening "." inside the directory requires both read and search access.
+    fs::read_dir(repo.join(".")).map_err(read_error)?;
+
+    // Git may report an inaccessible object database as "not a repository".
+    // Check actual access before either backend interprets the repository.
+    // Linked worktrees have a gitfile and share objects and refs with the main checkout.
+    let dot_git = repo.join(".git");
+    let git_dir = if dot_git.is_file() {
+        gix::discover::path::from_gitdir_file(&dot_git).map_err(|_| invalid_repo(repo))?
+    } else if dot_git.is_dir() {
+        dot_git
+    } else if repo.join("HEAD").is_file() {
+        repo.to_path_buf()
+    } else {
+        return Err(invalid_repo(repo));
+    };
+    let common = gix::discover::path::from_plain_file_relative_to_file(&git_dir.join("commondir"))
+        .transpose()
+        .map_err(read_error)?
+        .unwrap_or(git_dir);
+    for name in ["objects", "refs"] {
+        fs::read_dir(common.join(name).join(".")).map_err(read_error)?;
+    }
+    for name in ["config", "packed-refs"] {
+        let path = common.join(name);
+        if path.is_file() {
+            fs::File::open(path).map_err(read_error)?;
+        }
+    }
+    Ok(())
+}
+
+fn invalid_repo(repo: &Path) -> HocketError {
+    HocketError::InvalidSpec(format!(
+        "expected a readable Git repository root at {}",
+        repo.display()
+    ))
+}
+
+// A repository with a valid layout can still fail to open, e.g. when its
+// configuration is corrupt. Keep those failures distinct from bad paths.
+fn open_failure(repo: &Path, detail: impl std::fmt::Display) -> HocketError {
+    if gix::discover::is_git(&repo.join(".git")).is_ok() || gix::discover::is_git(repo).is_ok() {
+        HocketError::Worktree(format!("cannot open repo {}: {detail}", repo.display()))
+    } else {
+        invalid_repo(repo)
+    }
+}
+
+fn check_root(repo: &Path, actual: &Path) -> Result<()> {
+    if repo.canonicalize()? != actual.canonicalize()? {
+        return Err(invalid_repo(repo));
+    }
+    Ok(())
+}
+
+fn invalid_revision(base_ref: &str) -> HocketError {
+    HocketError::InvalidSpec(format!("base_ref {base_ref} must resolve to one commit"))
+}
+
+fn open_gix(repo: &Path) -> gix::Result<gix::Repository> {
+    // The daemon can itself be launched from a Git hook. Open the requested
+    // repository independently of that hook's worktree, index and namespace.
+    let mut permissions = gix::open::Permissions::default();
+    permissions.config.env = false;
+    permissions.env.objects = gix::sec::Permission::Deny;
+    let options = gix::open::Options::default()
+        .permissions(permissions)
+        .clone_without_trust();
+    gix::open_opts(repo, options)
 }
 
 // A task owns one immediate child of the canonical root. Check the parent
@@ -130,6 +226,22 @@ impl GixBackend {
         })
     }
 
+    fn resolve(repo: &Path, base_ref: &str) -> Result<(gix::Repository, gix::ObjectId)> {
+        let repository = open_gix(repo).map_err(|err| {
+            if err.is_permission_denied() {
+                invalid_repo(repo)
+            } else {
+                open_failure(repo, err)
+            }
+        })?;
+        check_root(
+            repo,
+            repository.workdir().unwrap_or_else(|| repository.git_dir()),
+        )?;
+        let id = revision::resolve(&repository, base_ref)?;
+        Ok((repository, id))
+    }
+
     fn prune(&self, repo: &gix::Repository, destination: &Path) -> Result<()> {
         let worktrees = repo
             .worktrees()
@@ -160,16 +272,19 @@ impl GixBackend {
 }
 
 impl WorktreeBackend for GixBackend {
+    fn validate_source(&self, repo: &Path, base_ref: &str) -> Result<()> {
+        check_repo_directory(repo)?;
+        Self::resolve(repo, base_ref).map(|_| ())
+    }
+
     fn create(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf> {
-        let repository = gix::open(repo).map_err(|err| {
-            HocketError::Worktree(format!("gix could not open {}: {err}", repo.display()))
+        let (repository, id) = Self::resolve(repo, base_ref).map_err(|err| match err {
+            HocketError::InvalidSpec(detail) => {
+                HocketError::Worktree(format!("gix could not open source: {detail}"))
+            }
+            other => other,
         })?;
-        // Peel to a commit so tags and revisions work like git worktree add --detach.
-        let spec = format!("{base_ref}^{{commit}}");
-        let id = repository.rev_parse_single(spec.as_str()).map_err(|err| {
-            HocketError::Worktree(format!("gix could not resolve {base_ref}: {err}"))
-        })?;
-        let head = gix::worktree::add::Head::Detached(id.detach());
+        let head = gix::worktree::add::Head::Detached(id);
         let mut reservation = reserve(&self.root, task_id)?;
         let destination = reservation.path.clone();
         let interrupt = AtomicBool::new(false);
@@ -212,7 +327,7 @@ impl WorktreeBackend for GixBackend {
         let reservation = Reservation::acquire(&self.root, path)?;
         let git_dir = registration(path)?;
         reservation.verify(&git_dir)?;
-        let repository = gix::open(git_dir).map_err(|err| {
+        let repository = open_gix(&git_dir).map_err(|err| {
             HocketError::Worktree(format!("gix could not open {}: {err}", path.display()))
         })?;
         let target = repository.prepare_remove_worktree(path).map_err(|err| {
@@ -255,19 +370,125 @@ impl GitCliBackend {
     }
 }
 
+// Keep the Git directory selected by discovery for the entire operation.
+// Re-running discovery for each subprocess can silently select a parent
+// repository if a nested checkout disappears between commands.
+struct GitSource<'a> {
+    cwd: &'a Path,
+    git_dir: PathBuf,
+}
+
+impl<'a> GitSource<'a> {
+    fn open(repo: &'a Path, require_root: bool) -> Result<Self> {
+        let info = git_rev_parse(
+            git_command(repo),
+            &["--is-bare-repository", "--absolute-git-dir"],
+        )?;
+        if !info.status.success() {
+            return Err(open_failure(repo, info.status));
+        }
+        let mut fields = info.stdout.splitn(2, |&byte| byte == b'\n');
+        let bare = fields.next() == Some(b"true");
+        let git_dir = git_output_path(repo, fields.next().unwrap_or_default())?.to_owned();
+        if require_root {
+            if bare {
+                check_root(repo, &git_dir)?;
+            } else {
+                // --show-prefix is also empty inside Git's metadata directories.
+                let root = git_rev_parse(git_command(repo), &["--show-toplevel"])?;
+                if !root.status.success() {
+                    return Err(invalid_repo(repo));
+                }
+                check_root(repo, git_output_path(repo, &root.stdout)?)?;
+            }
+        }
+        Ok(Self { cwd: repo, git_dir })
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = git_command(self.cwd);
+        cmd.arg("--git-dir").arg(&self.git_dir);
+        cmd
+    }
+
+    fn resolve(&self, base_ref: &str) -> Result<gix::ObjectId> {
+        let resolve_one = |spec: &str| {
+            let output = git_rev_parse(
+                self.command(),
+                &["--verify", "--quiet", "--end-of-options", spec],
+            )?;
+            if !output.status.success() {
+                // Git uses 1 and 128 for both bad revisions and corrupt data.
+                // Use typed errors to diagnose those failures without parsing
+                // localized stderr. If the source checks out, Git itself failed.
+                if matches!(output.status.code(), Some(1 | 128)) {
+                    GixBackend::resolve(self.cwd, base_ref)?;
+                }
+                return Err(HocketError::Worktree(format!(
+                    "git rev-parse failed: {}",
+                    output.status
+                )));
+            }
+            // Exclusions like ^HEAD can succeed but print a caret before the ID.
+            gix::ObjectId::from_hex(output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout))
+                .map_err(|_| invalid_revision(base_ref))
+        };
+        // Resolve the original expression first. Appending a peel operator to
+        // e.g. :/message would change the pattern being searched for.
+        let object = resolve_one(base_ref)?;
+        resolve_one(&format!("{object}^{{commit}}"))
+    }
+}
+
 impl WorktreeBackend for GitCliBackend {
+    fn validate_source(&self, repo: &Path, base_ref: &str) -> Result<()> {
+        check_repo_directory(repo)?;
+        GitSource::open(repo, true)?.resolve(base_ref).map(|_| ())
+    }
+
+    fn create_from_root(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf> {
+        self.add(repo, base_ref, task_id, true)
+    }
+
     fn create(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf> {
+        // Direct callers can also use a subdirectory.
+        self.add(repo, base_ref, task_id, false)
+    }
+
+    fn remove(&self, path: &Path) -> Result<()> {
+        let reservation = Reservation::acquire(&self.root, path)?;
+        let git_dir = registration(path)?;
+        reservation.verify(&git_dir)?;
+        git_remove(&GitSource { cwd: path, git_dir }, path)?;
+        reservation.removed();
+        Ok(())
+    }
+}
+
+impl GitCliBackend {
+    fn add(
+        &self,
+        repo: &Path,
+        base_ref: &str,
+        task_id: &str,
+        require_root: bool,
+    ) -> Result<PathBuf> {
+        let provisioning_error = |err| match err {
+            HocketError::InvalidSpec(detail) => HocketError::Worktree(detail),
+            other => other,
+        };
+        let source = GitSource::open(repo, require_root).map_err(provisioning_error)?;
+        let commit = source.resolve(base_ref).map_err(provisioning_error)?;
         let mut reservation = reserve(&self.root, task_id)?;
         let destination = reservation.path.clone();
         let checkout = reservation.create_directory()?;
         // One --force reclaims a missing registration at this exact path
         // while preserving locks and unrelated worktrees.
-        let result = Command::new("git")
-            .arg("-C")
-            .arg(repo)
+        let result = source
+            .command()
             .args(["worktree", "add", "--detach", "--force", "--"])
             .arg(&destination)
-            .arg(base_ref)
+            .arg(commit.to_string())
             .output();
         let add = check_git(result, "worktree add")
             .and_then(|()| registration(&destination))
@@ -275,29 +496,23 @@ impl WorktreeBackend for GitCliBackend {
         if let Err(err) = add {
             return Err(rollback_error(
                 err,
-                self.rollback(repo, &destination, &checkout),
+                self.rollback(&source, &destination, &checkout),
             ));
         }
         Ok(destination)
     }
 
-    fn remove(&self, path: &Path) -> Result<()> {
-        let reservation = Reservation::acquire(&self.root, path)?;
-        reservation.verify(&registration(path)?)?;
-        git_remove(path, path)?;
-        reservation.removed();
-        Ok(())
-    }
-}
-
-impl GitCliBackend {
     // A failing post-checkout hook may leave a missing or corrupt .git link.
     // Only remove our own checkout and its exact, unlocked registration.
-    fn rollback(&self, repo: &Path, path: &Path, checkout: &same_file::Handle) -> Result<()> {
+    fn rollback(
+        &self,
+        source: &GitSource<'_>,
+        path: &Path,
+        checkout: &same_file::Handle,
+    ) -> Result<()> {
         validate_path(&self.root, path)?;
-        let list = Command::new("git")
-            .arg("-C")
-            .arg(repo)
+        let list = source
+            .command()
             .args(["worktree", "list", "--porcelain", "-z"])
             .output();
         if path.try_exists()? {
@@ -305,7 +520,7 @@ impl GitCliBackend {
         }
         if list.is_ok_and(|out| out.status.success() && unlocked_registration(&out.stdout, path)) {
             remove_directory(&self.root, path)?;
-            return git_remove(repo, path);
+            return git_remove(source, path);
         }
         // If Git never registered the worktree, or refused a locked
         // destination, only the empty directory we reserved can be removed.
@@ -327,11 +542,10 @@ fn unlocked_registration(list: &[u8], path: &Path) -> bool {
             .any(|f| f == b"locked" || f.starts_with(b"locked "))
 }
 
-fn git_remove(repo: &Path, path: &Path) -> Result<()> {
+fn git_remove(source: &GitSource<'_>, path: &Path) -> Result<()> {
     check_git(
-        Command::new("git")
-            .arg("-C")
-            .arg(repo)
+        source
+            .command()
             .args(["worktree", "remove", "--force", "--"])
             .arg(path)
             .output(),
@@ -341,10 +555,7 @@ fn git_remove(repo: &Path, path: &Path) -> Result<()> {
 
 #[cfg(test)]
 fn git(repo: &Path, args: &[&str]) -> Result<()> {
-    check_git(
-        Command::new("git").arg("-C").arg(repo).args(args).output(),
-        &args.join(" "),
-    )
+    check_git(git_command(repo).args(args).output(), &args.join(" "))
 }
 
 fn check_git(result: std::io::Result<std::process::Output>, operation: &str) -> Result<()> {
@@ -407,23 +618,42 @@ impl FallbackWorktreeBackend {
     pub fn new(primary: Arc<dyn WorktreeBackend>, fallback: Arc<dyn WorktreeBackend>) -> Self {
         Self { primary, fallback }
     }
+
+    fn create_with(
+        &self,
+        task_id: &str,
+        create: impl Fn(&dyn WorktreeBackend) -> Result<PathBuf>,
+    ) -> Result<PathBuf> {
+        create(self.primary.as_ref()).or_else(|err| {
+            tracing::warn!(error = %err, task = task_id, "primary worktree backend failed, using fallback");
+            create(self.fallback.as_ref()).map_err(|fallback| {
+                HocketError::Worktree(format!("primary failed ({err}), fallback failed ({fallback})"))
+            })
+        })
+    }
 }
 
 impl WorktreeBackend for FallbackWorktreeBackend {
-    fn create(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf> {
-        match self.primary.create(repo, base_ref, task_id) {
-            Ok(path) => Ok(path),
-            Err(err) => {
-                tracing::warn!(error = %err, task = task_id, "primary worktree backend failed, using fallback");
-                self.fallback
-                    .create(repo, base_ref, task_id)
-                    .map_err(|fallback| {
-                        HocketError::Worktree(format!(
-                            "primary failed ({err}), fallback failed ({fallback})"
-                        ))
-                    })
-            }
+    fn validate_source(&self, repo: &Path, base_ref: &str) -> Result<()> {
+        let Err(primary) = self.primary.validate_source(repo, base_ref) else {
+            return Ok(());
+        };
+        // The fallback may support more revisions. If both fail, preserve
+        // storage errors even when the other backend reports a bad spec.
+        match self.fallback.validate_source(repo, base_ref) {
+            Err(HocketError::InvalidSpec(_)) => Err(primary),
+            result => result,
         }
+    }
+
+    fn create_from_root(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf> {
+        self.create_with(task_id, |backend| {
+            backend.create_from_root(repo, base_ref, task_id)
+        })
+    }
+
+    fn create(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf> {
+        self.create_with(task_id, |backend| backend.create(repo, base_ref, task_id))
     }
 
     fn remove(&self, path: &Path) -> Result<()> {
@@ -435,6 +665,53 @@ impl WorktreeBackend for FallbackWorktreeBackend {
             }
         }
     }
+}
+
+fn git_output_path<'a>(repo: &Path, bytes: &'a [u8]) -> Result<&'a Path> {
+    let path = bytes
+        .strip_suffix(b"\n")
+        .ok_or_else(|| invalid_repo(repo))?;
+    let path = gix::path::from_byte_slice(path).map_err(|_| invalid_repo(repo))?;
+    if !path.is_absolute() {
+        return Err(invalid_repo(repo));
+    }
+    Ok(path)
+}
+
+fn git_rev_parse(mut command: Command, args: &[&str]) -> Result<std::process::Output> {
+    command
+        .arg("rev-parse")
+        .args(args)
+        .output()
+        .map_err(|err| HocketError::Worktree(format!("failed to run git: {err}")))
+}
+
+fn git_command(repo: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(repo);
+    // Repository-local variables inherited from a parent Git process can
+    // override -C. Apply the same selection to validation, checkout and cleanup.
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_GRAFT_FILE",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+    ] {
+        command.env_remove(name);
+    }
+    command
 }
 
 #[cfg(test)]

@@ -66,10 +66,103 @@ async fn shutdown_drains_the_queue_and_cancels_all_lease_holders() {
 }
 
 #[tokio::test]
+async fn concurrent_validation_rechecks_idempotency_and_shutdown_before_enqueueing() {
+    use hocket_core::{PlainWorktreeBackend, WorktreeBackend};
+    use hocketd::CreateTaskResponse;
+    use std::path::{Path, PathBuf};
+    use std::sync::{mpsc, Arc};
+
+    struct DelayedValidation {
+        entered: tokio::sync::mpsc::UnboundedSender<mpsc::Sender<()>>,
+        creates: mpsc::Sender<String>,
+        inner: PlainWorktreeBackend,
+    }
+
+    impl WorktreeBackend for DelayedValidation {
+        fn validate_source(&self, _: &Path, _: &str) -> hocket_core::Result<()> {
+            let (release, wait) = mpsc::channel();
+            self.entered.send(release).unwrap();
+            wait.recv_timeout(WAIT).unwrap();
+            Ok(())
+        }
+
+        fn create(&self, repo: &Path, rev: &str, id: &str) -> hocket_core::Result<PathBuf> {
+            self.creates.send(id.to_owned()).unwrap();
+            self.inner.create(repo, rev, id)
+        }
+
+        fn remove(&self, path: &Path) -> hocket_core::Result<()> {
+            self.inner.remove(path)
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let (entered, mut pending) = tokio::sync::mpsc::unbounded_channel();
+    let (creates, created) = mpsc::channel();
+    let h = plain()
+        .worktree(Arc::new(DelayedValidation {
+            entered,
+            creates,
+            inner: PlainWorktreeBackend::new(root.path()).unwrap(),
+        }))
+        .build();
+    let (base, server) = spawn_server(h.scheduler.clone()).await;
+    let client = http_client();
+    let submit = |key: Option<&str>| {
+        let mut request = client
+            .post(format!("{base}/v1/tasks"))
+            .json(&h.spec(&[], 0));
+        if let Some(key) = key {
+            request = request.header("Idempotency-Key", key);
+        }
+        tokio::spawn(request.send())
+    };
+    let mut overlap = async || {
+        tokio::time::timeout(WAIT, async {
+            (pending.recv().await.unwrap(), pending.recv().await.unwrap())
+        })
+        .await
+        .expect("both requests should enter validation concurrently")
+    };
+    // Both requests must be inside validation before either can publish a task.
+    let first = submit(Some("same"));
+    let second = submit(Some("same"));
+    let (a, b) = overlap().await;
+    assert!(h.scheduler.tasks().is_empty());
+    a.send(()).unwrap();
+    b.send(()).unwrap();
+    let first: CreateTaskResponse = first.await.unwrap().unwrap().json().await.unwrap();
+    let second: CreateTaskResponse = second.await.unwrap().unwrap().json().await.unwrap();
+    assert_eq!(first.id, second.id);
+    h.wait(&first.id, TaskState::Completed).await;
+
+    let keyed = submit(Some("new"));
+    let unkeyed = submit(None);
+    let (a, b) = overlap().await;
+    h.shutdown().await;
+    a.send(()).unwrap();
+    b.send(()).unwrap();
+    for request in [keyed, unkeyed] {
+        let response = request.await.unwrap().unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    }
+    assert_eq!(h.scheduler.tasks().len(), 1);
+    assert!(!root.path().join(&first.id).exists());
+    assert_eq!(created.try_iter().collect::<Vec<_>>(), [first.id]);
+    server.abort();
+}
+
+#[tokio::test]
 async fn closed_scheduler_rejects_new_tasks() {
     let h = plain().build();
     let (base, server) = spawn_server(h.scheduler.clone()).await;
+    let checked = h.scheduler.prepare_submission(h.spec(&[], 0)).unwrap();
+    assert!(h.scheduler.tasks().is_empty());
     h.shutdown().await;
+    assert!(matches!(
+        checked.enqueue(),
+        Err(hocket_core::HocketError::ShuttingDown)
+    ));
     h.scheduler.spawn_admission();
     let spec = h.spec(&[], 0);
     assert!(h.scheduler.submit(spec.clone()).is_err());

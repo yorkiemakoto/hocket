@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use common::{git, git_available, init_repo, HarnessBuilder};
 use hocket_core::{
-    build_worktree_backend, FallbackWorktreeBackend, GitCliBackend, GixBackend, TaskState,
-    WorktreeBackend, WorktreeKind,
+    build_worktree_backend, FallbackWorktreeBackend, GitCliBackend, GixBackend, HocketError,
+    TaskState, WorktreeBackend, WorktreeKind,
 };
 
 async fn assert_isolation(kind: WorktreeKind) {
@@ -341,4 +341,391 @@ fn failed_checkout_rolls_back_before_fallback() {
     let path = backend.create(&repo, "HEAD", "task").expect("fallback");
     assert!(path.join("README.md").exists());
     backend.remove(&path).unwrap();
+}
+
+#[test]
+fn git_backends_require_a_readable_repo_and_a_commit_before_creation() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    let nested = repo.join("subdir");
+    fs::create_dir(&nested).unwrap();
+    git(&repo, &["tag", "-a", "release", "-m", "test"]);
+    let commit = git(&repo, &["rev-parse", "HEAD"]);
+    let tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
+    for kind in [WorktreeKind::Gix, WorktreeKind::GitCli, WorktreeKind::Auto] {
+        let root = dir.path().join(format!("{kind:?}"));
+        let backend = build_worktree_backend(kind, &root).unwrap();
+        for revision in ["HEAD", "main", "release", commit.trim()] {
+            backend.validate_source(&repo, revision).unwrap();
+        }
+        for revision in [
+            "no-such-ref",
+            tree.trim(),
+            "HEAD~1",
+            "^HEAD",
+            "HEAD..HEAD",
+            "HEAD@{999}",
+        ] {
+            assert!(
+                matches!(
+                    backend.validate_source(&repo, revision),
+                    Err(HocketError::InvalidSpec(_))
+                ),
+                "{kind:?} accepted {revision}"
+            );
+        }
+        for source in [&nested, &dir.path().join("missing"), dir.path()] {
+            assert!(
+                matches!(
+                    backend.validate_source(source, "HEAD"),
+                    Err(HocketError::InvalidSpec(_))
+                ),
+                "{kind:?} accepted {source:?}"
+            );
+        }
+        assert_eq!(root.read_dir().unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn git_backends_accept_only_the_actual_worktree_or_bare_root() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    git(&repo, &["worktree", "add", "--detach", "../linked", "HEAD"]);
+    git(&repo, &["clone", "--bare", ".", "../bare"]);
+    let linked = dir.path().join("linked");
+    let bare = dir.path().join("bare");
+    let private = git(&linked, &["rev-parse", "--absolute-git-dir"]);
+    for kind in [WorktreeKind::Gix, WorktreeKind::GitCli, WorktreeKind::Auto] {
+        let backend = build_worktree_backend(kind, &dir.path().join(format!("{kind:?}"))).unwrap();
+        for valid in [&repo, &linked, &bare] {
+            backend.validate_source(valid, "HEAD").unwrap();
+        }
+        for invalid in [
+            repo.join(".git"),
+            repo.join(".git/objects"),
+            bare.join("refs"),
+            private.trim().into(),
+        ] {
+            let result = backend.validate_source(&invalid, "HEAD");
+            assert!(
+                matches!(result, Err(HocketError::InvalidSpec(_))),
+                "{kind:?} {invalid:?}: {result:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn provisioning_cannot_switch_to_a_parent_repository_after_validation() {
+    if !git_available() {
+        return;
+    }
+    for kind in [WorktreeKind::Gix, WorktreeKind::GitCli, WorktreeKind::Auto] {
+        let harness = HarnessBuilder::new().worktree_kind(kind).build();
+        let nested = init_repo(&harness.repo);
+        let mut spec = harness.spec_keep(&[], 0);
+        spec.repo = nested.clone();
+        let checked = harness.scheduler.prepare_submission(spec).unwrap();
+        fs::rename(nested.join(".git"), harness.dir.path().join("moved")).unwrap();
+        let id = checked.enqueue().unwrap();
+        let task = harness.wait(&id, TaskState::Failed).await;
+        assert!(task.worktree_path.is_none());
+        assert!(registrations(&harness.repo).is_empty());
+        harness.shutdown().await;
+    }
+}
+
+#[test]
+fn inherited_git_environment_cannot_select_a_different_repo() {
+    // Isolate the inherited environment from other tests in this process.
+    const SOURCE: &str = "HOCKET_TEST_REQUESTED_REPO";
+    let dir = tempfile::tempdir().unwrap();
+    if let Some(repo) = std::env::var_os(SOURCE) {
+        let repo = std::path::Path::new(&repo);
+        for kind in [WorktreeKind::Gix, WorktreeKind::GitCli, WorktreeKind::Auto] {
+            let backend =
+                build_worktree_backend(kind, &dir.path().join(format!("{kind:?}"))).unwrap();
+            backend.validate_source(repo, "HEAD").unwrap();
+            let path = backend.create(repo, "HEAD", "selected").unwrap();
+            assert_eq!(
+                fs::read_to_string(path.join("README.md")).unwrap(),
+                "requested"
+            );
+            backend.remove(&path).unwrap();
+        }
+        return;
+    }
+    if !git_available() {
+        return;
+    }
+    let repo = init_repo(dir.path());
+    let other = init_repo(&dir.path().join("other"));
+    fs::write(repo.join("README.md"), "requested").unwrap();
+    git(&repo, &["commit", "-am", "requested"]);
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "inherited_git_environment_cannot_select_a_different_repo",
+        ])
+        .env(SOURCE, &repo)
+        .env("GIT_DIR", other.join(".git"))
+        .env("GIT_WORK_TREE", &other)
+        .env("GIT_COMMON_DIR", other.join(".git"))
+        .env("GIT_INDEX_FILE", other.join(".git/index"))
+        .env("GIT_OBJECT_DIRECTORY", other.join(".git/objects"))
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn git_commands_stay_in_the_checked_repository_when_metadata_disappears() {
+    use std::os::unix::fs::PermissionsExt;
+    const SOURCE: &str = "HOCKET_NESTED_REPO";
+    if let Some(child) = std::env::var_os(SOURCE) {
+        let repo = Path::new(&child);
+        let parent = repo.parent().unwrap();
+        let root = parent.join("tasks");
+        for kind in [WorktreeKind::GitCli, WorktreeKind::Auto] {
+            let backend = build_worktree_backend(kind, &root).unwrap();
+            // Force Auto to fall back to the CLI. The wrapper restores .git
+            // immediately before the CLI's first command.
+            if kind == WorktreeKind::Auto {
+                fs::rename(repo.join(".git"), repo.join("saved")).unwrap();
+            }
+            let result = backend.create_from_root(repo, "HEAD", "task");
+            assert!(repo.join("moved").is_dir(), "{kind:?}: {result:?}");
+            assert!(
+                result.is_err(),
+                "{kind:?} switched to the parent repository"
+            );
+            assert!(registrations(parent).is_empty());
+            assert!(!root.join("task").exists());
+            fs::rename(repo.join("moved"), repo.join(".git")).unwrap();
+        }
+        return;
+    }
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let parent = init_repo(dir.path());
+    // Both repositories contain the same commit, so pinning just the SHA
+    // cannot prevent creation in the wrong repository.
+    git(&parent, &["clone", "--quiet", ".", "child"]);
+    let wrapper = dir.path().join("git");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+set -e
+cd "$HOCKET_NESTED_REPO"
+if test -d saved; then mv saved .git; fi
+PATH="$HOCKET_ORIGINAL_PATH" git "$@"
+case " $* " in
+    *" $HOCKET_MOVE_AFTER "*) mv .git moved ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let paths = std::iter::once(dir.path().to_path_buf()).chain(std::env::split_paths(&path));
+    let wrapped_path = std::env::join_paths(paths).unwrap();
+    let id = git(&parent, &["rev-parse", "HEAD"]);
+    for after in ["--show-toplevel", &format!("{}^{{commit}}", id.trim())] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "git_commands_stay_in_the_checked_repository_when_metadata_disappears",
+            ])
+            .env(SOURCE, parent.join("child"))
+            .env("HOCKET_MOVE_AFTER", after)
+            .env("HOCKET_ORIGINAL_PATH", &path)
+            .env("PATH", &wrapped_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{after}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+#[test]
+fn commit_search_checks_out_the_matching_revision() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    fs::write(repo.join("README.md"), "first").unwrap();
+    git(&repo, &["commit", "-am", "alpha"]);
+    fs::write(repo.join("README.md"), "latest").unwrap();
+    git(&repo, &["commit", "-am", "beta"]);
+    git(&repo, &["tag", "-a", "release", "-m", "release"]);
+    for kind in [WorktreeKind::Gix, WorktreeKind::Auto, WorktreeKind::GitCli] {
+        let backend = build_worktree_backend(kind, &dir.path().join(format!("{kind:?}"))).unwrap();
+        for rev in [
+            ":/alpha",
+            "HEAD^{/beta}^",
+            "HEAD^{/}^",
+            "release^{tag}^{/alph[a]}",
+            "HEAD^{/!-beta}",
+        ] {
+            backend.validate_source(&repo, rev).unwrap();
+            let checkout = backend.create_from_root(&repo, rev, "search").unwrap();
+            assert_eq!(
+                fs::read_to_string(checkout.join("README.md")).unwrap(),
+                "first",
+                "{kind:?} {rev}"
+            );
+            backend.remove(&checkout).unwrap();
+        }
+    }
+}
+
+#[test]
+fn shallow_boundary_is_not_a_missing_object() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    git(&repo, &["commit", "--allow-empty", "-m", "tip"]);
+    git(
+        &repo,
+        &["clone", "--no-local", "--depth=1", ".", "../shallow"],
+    );
+    let shallow = dir.path().join("shallow");
+    for kind in [WorktreeKind::Gix, WorktreeKind::Auto, WorktreeKind::GitCli] {
+        let backend = build_worktree_backend(kind, &dir.path().join(format!("{kind:?}"))).unwrap();
+        backend.validate_source(&shallow, "HEAD^{/tip}").unwrap();
+        for rev in ["HEAD^", "HEAD~1", "HEAD^{/init}", ":/init"] {
+            assert!(
+                matches!(
+                    backend.validate_source(&shallow, rev),
+                    Err(HocketError::InvalidSpec(_))
+                ),
+                "{kind:?} {rev}"
+            );
+        }
+    }
+}
+
+fn version_commit(repo: &Path, date: &str, message: &str, version: &str) {
+    fs::write(repo.join("version.txt"), format!("{version}\n")).unwrap();
+    git(repo, &["add", "version.txt"]);
+    let result = std::process::Command::new("git")
+        .current_dir(repo)
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .args(["commit", "-qm", message])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+async fn assert_search_matches_git(h: &common::Harness, rev: &str) {
+    let expected = git(&h.repo, &["rev-parse", "--verify", "--end-of-options", rev]);
+    let version = git(
+        &h.repo,
+        &["show", &format!("{}:version.txt", expected.trim())],
+    );
+    let mut spec = h.spec_keep(&["cat version.txt"], 0);
+    spec.base_ref = rev.into();
+    let id = h.submit_spec(spec);
+    let task = h.wait(&id, TaskState::Completed).await;
+    let checkout = task.worktree_path.unwrap();
+    assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), expected, "{rev}");
+    let stdout = fs::read_to_string(task.output_dir.unwrap().join("stdout.log")).unwrap();
+    assert!(
+        stdout.lines().any(|line| line == version.trim()),
+        "{rev}: {stdout}"
+    );
+}
+
+#[tokio::test]
+async fn message_patterns_match_the_whole_commit_message() {
+    if !git_available() {
+        return;
+    }
+    for kind in [WorktreeKind::Auto, WorktreeKind::Gix, WorktreeKind::GitCli] {
+        let h = HarnessBuilder::new().worktree_kind(kind).build();
+        version_commit(&h.repo, "1700000000 +0000", "fix older bug 12", "old");
+        version_commit(
+            &h.repo,
+            "1700000100 +0000",
+            "fix latest change\n\nbug 34",
+            "new",
+        );
+        for rev in [":/fix.*bug", "HEAD^{/fix.*bug}", ":/bug [[:digit:]]+"] {
+            assert_search_matches_git(&h, rev).await;
+        }
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn message_search_ties_match_git_for_loose_and_packed_refs() {
+    if !git_available() {
+        return;
+    }
+    for kind in [WorktreeKind::Auto, WorktreeKind::Gix, WorktreeKind::GitCli] {
+        let h = HarnessBuilder::new().worktree_kind(kind).build();
+        for branch in ["red", "green"] {
+            git(&h.repo, &["checkout", "-qb", branch, "main"]);
+            version_commit(
+                &h.repo,
+                "1700000100 +0000",
+                &format!("pick {branch}"),
+                branch,
+            );
+        }
+        git(&h.repo, &["checkout", "-q", "main"]);
+        assert_search_matches_git(&h, ":/pick").await;
+        git(&h.repo, &["pack-refs", "--all", "--prune"]);
+        assert_search_matches_git(&h, ":/pick").await;
+        git(&h.repo, &["checkout", "-q", "green"]);
+        assert_search_matches_git(&h, ":/pick").await;
+        h.shutdown().await;
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_repo_is_invalid_even_if_git_can_search_the_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    let backend =
+        build_worktree_backend(WorktreeKind::Auto, &dir.path().join("worktrees")).unwrap();
+    let original = repo.metadata().unwrap().permissions();
+    fs::set_permissions(&repo, fs::Permissions::from_mode(0o111)).unwrap();
+    let unreadable = repo.read_dir().is_err();
+    let result = backend.validate_source(&repo, "HEAD");
+    fs::set_permissions(&repo, original).unwrap();
+    // Privileged test runners can still read a mode 0111 directory.
+    if unreadable {
+        assert!(matches!(result, Err(HocketError::InvalidSpec(_))));
+    }
 }

@@ -10,6 +10,7 @@ pub type TaskId = String;
 
 /// The user supplied description of one agent task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskSpec {
     /// Repository the worktree is created from.
     pub repo: PathBuf,
@@ -52,6 +53,11 @@ impl TaskSpec {
         if base_ref.starts_with('-') {
             return Err(HocketError::InvalidSpec(
                 "base_ref must not start with '-'".into(),
+            ));
+        }
+        if base_ref.contains('\0') {
+            return Err(HocketError::InvalidSpec(
+                "base_ref must not contain a NUL byte".into(),
             ));
         }
         if self.llm_wait_ms > 0 && self.llm_provider.trim().is_empty() {
@@ -169,11 +175,11 @@ mod tests {
     }
 
     #[test]
-    fn validation_rejects_blank_or_option_like_base_refs() {
-        let mut spec = TaskSpec::new("/repo", "  ");
-        assert!(matches!(spec.validate(), Err(HocketError::InvalidSpec(_))));
-        spec.base_ref = "--bad".into();
-        assert!(matches!(spec.validate(), Err(HocketError::InvalidSpec(_))));
+    fn validation_rejects_invalid_base_refs() {
+        for base_ref in ["  ", "--bad", "HEAD\0"] {
+            let spec = TaskSpec::new("/repo", base_ref);
+            assert!(matches!(spec.validate(), Err(HocketError::InvalidSpec(_))));
+        }
     }
 
     #[test]

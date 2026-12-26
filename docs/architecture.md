@@ -30,13 +30,18 @@ state and describes the pieces that make it schedulable. Wire formats are in
 
 ## Task lifecycle
 
-1. `POST /v1/tasks` validates the spec synchronously (empty repo, empty or
-   option-like `base_ref`, unknown provider), stores the task as `Admitted` and
-   queues it.
+1. `POST /v1/tasks` checks the spec and any active LLM provider. Git backends
+   verify the repository and resolve `base_ref` to a commit before the task
+   enters the queue. This runs on a blocking thread outside the scheduler and
+   idempotency locks. The daemon rechecks the idempotency key and the scheduler
+   checks for shutdown before storing the task as `Admitted` and queueing it.
 2. The admission loop keeps tasks in FIFO order until a CPU + I/O pair is
    available. It removes the head and registers its worker under one lock,
    so cancellation can always find the task.
-3. `Provisioning`: create the worktree and the output directory.
+3. `Provisioning`: recheck the repository root, resolve the revision again,
+   and create the worktree and output directory. The Git CLI backend uses
+   the same explicit Git directory for revision lookup, checkout and rollback
+   so a disappearing nested repository cannot redirect a task to its parent.
 4. `Running`: run each command through `CommandPolicy`, singleflight and the
    executor. A non-zero exit or a timeout fails the task.
 5. LLM step (`llm_wait_ms > 0`): move to `SuspendedLlm` and drop the CPU and

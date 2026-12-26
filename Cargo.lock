@@ -1631,6 +1631,7 @@ dependencies = [
  "futures-util",
  "gix",
  "nix",
+ "regex",
  "same-file",
  "serde",
  "tempfile",

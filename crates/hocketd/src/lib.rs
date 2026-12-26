@@ -11,7 +11,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
-use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -19,8 +19,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
+use hocket_core::scheduler::PreparedSubmission;
 use hocket_core::{HocketError, MetricsSnapshot, Task, TaskScheduler, TaskSpec, TaskState};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 
 pub mod dto;
 pub mod mcp;
@@ -65,31 +67,37 @@ impl AppState {
         self
     }
 
+    async fn prepare_submission(&self, spec: TaskSpec) -> Result<PreparedSubmission, ApiError> {
+        let scheduler = self.scheduler.clone();
+        tokio::task::spawn_blocking(move || scheduler.prepare_submission(spec))
+            .await
+            .map_err(|err| HocketError::Worktree(format!("source validation failed: {err}")))?
+            .map_err(ApiError::from)
+    }
+
     /// Validate and submit a task, honouring an optional idempotency key.
-    pub(crate) fn submit_task(
+    pub(crate) async fn submit_task(
         &self,
         spec: TaskSpec,
         idempotency_key: Option<&str>,
     ) -> Result<(String, TaskState), ApiError> {
-        let key = match idempotency_key {
-            Some(raw) => {
-                let key = raw.trim();
-                if key.is_empty() {
-                    return Err(ApiError::bad_request(
-                        "invalid_idempotency_key",
-                        "Idempotency-Key must not be empty",
-                    ));
-                }
-                if key.len() > 255 {
-                    return Err(ApiError::bad_request(
-                        "invalid_idempotency_key",
-                        "Idempotency-Key must be at most 255 bytes",
-                    ));
-                }
-                Some(key.to_string())
-            }
-            None => None,
+        let Some(key) = idempotency_key.map(str::trim) else {
+            let id = self.prepare_submission(spec).await?.enqueue()?;
+            return Ok(self.submission_status(id));
         };
+        if key.is_empty() {
+            return Err(ApiError::bad_request(
+                "invalid_idempotency_key",
+                "Idempotency-Key must not be empty",
+            ));
+        }
+        if key.len() > 255 {
+            return Err(ApiError::bad_request(
+                "invalid_idempotency_key",
+                "Idempotency-Key must be at most 255 bytes",
+            ));
+        }
+
         let fingerprint = serde_json::to_string(&spec).map_err(|err| {
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -98,43 +106,45 @@ impl AppState {
                 err.to_string(),
             )
         })?;
-        let mut guard = self
-            .idempotency
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(key) = key.as_deref() {
-            if let Some(entry) = guard.get(key) {
-                if entry.fingerprint != fingerprint {
-                    return Err(ApiError::conflict(
-                        "idempotency_conflict",
-                        "Idempotency-Key was reused with a different request body",
-                    )
-                    .with_instance("/v1/tasks"));
-                }
-                let state = self
-                    .scheduler
-                    .task(&entry.task_id)
-                    .map(|task| task.state)
-                    .unwrap_or(TaskState::Admitted);
-                return Ok((entry.task_id.clone(), state));
+        let replay = |entry: &IdempotencyEntry| {
+            if entry.fingerprint != fingerprint {
+                return Err(ApiError::conflict(
+                    "idempotency_conflict",
+                    "Idempotency-Key was reused with a different request body",
+                )
+                .with_instance("/v1/tasks"));
             }
+            Ok(self.submission_status(entry.task_id.clone()))
+        };
+        let entries = || self.idempotency.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = entries().get(key) {
+            return replay(entry);
         }
-        let id = self.scheduler.submit(spec).map_err(ApiError::from)?;
+        // Never hold the idempotency lock across Git I/O. A concurrent
+        // submission may have committed this key while we were validating.
+        let prepared = self.prepare_submission(spec).await;
+        let mut guard = entries();
+        if let Some(entry) = guard.get(key) {
+            return replay(entry);
+        }
+        let id = prepared?.enqueue()?;
+        guard.insert(
+            key.to_string(),
+            IdempotencyEntry {
+                fingerprint,
+                task_id: id.clone(),
+            },
+        );
+        Ok(self.submission_status(id))
+    }
+
+    fn submission_status(&self, id: String) -> (String, TaskState) {
         let state = self
             .scheduler
             .task(&id)
             .map(|task| task.state)
             .unwrap_or(TaskState::Admitted);
-        if let Some(key) = key {
-            guard.insert(
-                key,
-                IdempotencyEntry {
-                    fingerprint,
-                    task_id: id.clone(),
-                },
-            );
-        }
-        Ok((id, state))
+        (id, state)
     }
 
     /// Build one page of the task list.
@@ -234,12 +244,39 @@ pub async fn serve(addr: SocketAddr, state: AppState) -> std::io::Result<()> {
     serve_listener(listener, state).await
 }
 
+// Serde's default struct representation also accepts positional arrays.
+// The v1 wire format requires an object. Deserialize directly from the map
+// so duplicate fields and field-specific errors are preserved.
+struct TaskBody(TaskSpec);
+
+impl<'de> Deserialize<'de> for TaskBody {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Object;
+
+        impl<'de> serde::de::Visitor<'de> for Object {
+            type Value = TaskBody;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a task specification object")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<TaskBody, M::Error> {
+                TaskSpec::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(TaskBody)
+            }
+        }
+        deserializer.deserialize_map(Object)
+    }
+}
+
 async fn create_task(
     State(state): State<AppState>,
     headers: HeaderMap,
-    payload: Result<Json<TaskSpec>, JsonRejection>,
+    payload: Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(spec) = payload.map_err(ApiError::from)?;
+    // Check the whole document before a field/type error can stop decoding.
+    // RawValue preserves duplicate keys for the subsequent TaskSpec check.
+    let Json(TaskBody(spec)) = Json::from_bytes(payload?.get().as_bytes())?;
     let idempotency_key = match headers.get("idempotency-key") {
         Some(value) => Some(
             value
@@ -254,7 +291,7 @@ async fn create_task(
         ),
         None => None,
     };
-    let (id, task_state) = state.submit_task(spec, idempotency_key.as_deref())?;
+    let (id, task_state) = state.submit_task(spec, idempotency_key.as_deref()).await?;
     let location = format!("/v1/tasks/{id}");
     let mut response = (
         StatusCode::ACCEPTED,
@@ -280,8 +317,9 @@ async fn create_task(
 
 async fn get_task(
     State(state): State<AppState>,
-    Path(id): Path<String>,
+    path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<TaskResource>, ApiError> {
+    let Path(id) = path?;
     state
         .scheduler
         .task(&id)
@@ -326,16 +364,18 @@ async fn list_tasks(
 
 async fn cancel_task(
     State(state): State<AppState>,
-    Path(id): Path<String>,
+    path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<TaskResource>, ApiError> {
+    let Path(id) = path?;
     let task = state.scheduler.cancel(&id).await.map_err(ApiError::from)?;
     Ok(Json(TaskResource::from(task)))
 }
 
 async fn resume_task(
     State(state): State<AppState>,
-    Path(id): Path<String>,
+    path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<ResumeResponse>, ApiError> {
+    let Path(id) = path?;
     let task = state
         .scheduler
         .task(&id)
@@ -364,8 +404,9 @@ struct EventState {
 
 async fn task_events(
     State(state): State<AppState>,
-    Path(id): Path<String>,
+    path: Result<Path<String>, PathRejection>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let Path(id) = path?;
     // Subscribe first so a terminal transition cannot fall between the
     // initial snapshot and the very first event.
     let rx = state.scheduler.store().subscribe();
@@ -417,8 +458,9 @@ async fn task_events(
 
 async fn task_log(
     State(state): State<AppState>,
-    Path((id, stream)): Path<(String, String)>,
+    path: Result<Path<(String, String)>, PathRejection>,
 ) -> Result<Response, ApiError> {
+    let Path((id, stream)) = path?;
     let bytes = state.read_task_log(&id, &stream).await?;
     let mut response = Response::new(Body::from(bytes));
     response.headers_mut().insert(
@@ -562,15 +604,25 @@ mod tests {
         let state = AppState::new(scheduler(directory.path()));
         let task = state.scheduler.submit(spec()).expect("submit");
 
-        assert!(state.submit_task(spec(), Some(" ")).is_err());
-        assert!(state.submit_task(spec(), Some(&"x".repeat(256))).is_err());
-        let (first, _) = state.submit_task(spec(), Some("same")).expect("idempotent");
-        let (replay, _) = state.submit_task(spec(), Some("same")).expect("replay");
+        assert!(state.submit_task(spec(), Some(" ")).await.is_err());
+        assert!(state
+            .submit_task(spec(), Some(&"x".repeat(256)))
+            .await
+            .is_err());
+        let (first, _) = state
+            .submit_task(spec(), Some("same"))
+            .await
+            .expect("idempotent");
+        let (replay, _) = state
+            .submit_task(spec(), Some("same"))
+            .await
+            .expect("replay");
         assert_eq!(first, replay);
         let mut different = spec();
         different.commands.push("different".into());
         let conflict = state
             .submit_task(different, Some("same"))
+            .await
             .expect_err("conflict");
         assert_eq!(conflict.status, StatusCode::CONFLICT);
 
@@ -938,7 +990,7 @@ mod tests {
             .transition("event-target", TaskState::Running)
             .unwrap();
 
-        let response = task_events(State(state.clone()), Path("event-target".to_string()))
+        let response = task_events(State(state.clone()), Ok(Path("event-target".to_string())))
             .await
             .expect("event stream")
             .into_response();
@@ -966,7 +1018,7 @@ mod tests {
             .store()
             .transition("lagged-event", TaskState::Running)
             .unwrap();
-        let response = task_events(State(state.clone()), Path("lagged-event".to_string()))
+        let response = task_events(State(state.clone()), Ok(Path("lagged-event".to_string())))
             .await
             .expect("lagged event stream")
             .into_response();
