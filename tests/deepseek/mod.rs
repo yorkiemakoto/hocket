@@ -2,6 +2,12 @@
 use hocket_core::{HocketError, Result};
 use serde::Deserialize;
 
+#[allow(dead_code)]
+pub mod limits;
+#[allow(dead_code)]
+pub mod provider;
+mod transport;
+
 pub const A1: &str = r"printf '[3,1,4,1,5]\n'";
 pub const A2: &str = "awk '{print $1 * 2}' sum.txt";
 pub const INPUT: [u8; 5] = [3, 1, 4, 1, 5];
@@ -20,7 +26,9 @@ pub fn checked_sum(content: &str, input: &[u8; 5]) -> Result<String> {
         sum: u8,
     }
     let invalid = || HocketError::Llm("invalid model answer".into());
-    if content.len() > 64 {
+    // Derived structs also accept positional sequences. Check the root
+    // before typed decoding, which preserves duplicate-field detection.
+    if content.len() > 64 || !content.trim_start().starts_with('{') {
         return Err(invalid());
     }
     let answer: Answer = serde_json::from_str(content).map_err(|_| invalid())?;

@@ -31,6 +31,8 @@ pub fn git_available() -> bool {
 
 pub fn git(repo: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
+        // The opt-in provider runs in the harness process only.
+        .env_remove("DEEPSEEK_API_KEY")
         .arg("-C")
         .arg(repo)
         .args(args)

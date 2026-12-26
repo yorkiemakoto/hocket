@@ -10,7 +10,10 @@ publish = false
 path = "src/lib.rs"
 
 [features]
-deepseek-live = ["reqwest/native-tls-no-alpn"]
+deepseek-live = ["dep:tokio-native-tls"]
+
+[dependencies]
+tokio-native-tls = { version = "0.3", optional = true }
 
 [dev-dependencies]
 async-trait = "0.1"
@@ -18,6 +21,8 @@ axum = "0.8.4"
 hocket-core.workspace = true
 hocketd.workspace = true
 http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 nix = { version = "0.32.0", features = ["resource"] }
 reqwest = { version = "0.13.3", default-features = false, features = ["json"] }
 serde = { version = "1.0.230", features = ["derive"] }

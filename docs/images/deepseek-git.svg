@@ -1,13 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 443" width="800" height="443" role="img" aria-labelledby="title desc" fill="#152f48" font-family="Arial, Helvetica, sans-serif" font-size="19">
 <title id="title">Late Git check in a batch of 1,024 offline workflows</title>
-<desc id="desc">Time from submission to execution, three paired runs. Hold median 23.63 seconds, release median 3.53 seconds. All six checks passed. No DeepSeek traffic.</desc>
+<desc id="desc">Git was submission 1,025 in both arms, with 1,022 and 1,020 tasks pending dispatch. Time to executor entry in three paired runs. Hold median 23.63 seconds, release median 3.53 seconds. All six checks passed. No DeepSeek traffic.</desc>
 <rect x="1" y="1" width="798" height="441" rx="18" fill="#f7fafc" stroke="#ccd9e4" stroke-width="2"/>
-<text x="28.00" y="43" text-anchor="start" font-size="30" fill="#152f48" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">How long did Git wait to start?</text>
-<text x="750.00" y="41" text-anchor="end" font-size="18" fill="#007568" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">OFFLINE</text>
-<text x="28.00" y="78" text-anchor="start" font-size="19" fill="#405d75">1,024 workflows ahead of Git  ·  2 CPU and 2 I/O slots  ·  20 ms simulated wait</text>
+<text x="28.00" y="43" text-anchor="start" font-size="30" fill="#152f48" font-weight="bold">Git submission to executor start</text>
+<text x="750.00" y="41" text-anchor="end" font-size="18" fill="#007568" font-weight="bold">OFFLINE</text>
+<text x="28.00" y="78" text-anchor="start" font-size="19" fill="#405d75">1,024 first stages submitted before Git  ·  2 CPU + 2 I/O slots  ·  20 ms timer</text>
 <path d="M28.00 97.00L772.00 97.00" stroke="#ccd9e4" stroke-width="1.5"/>
-<text x="28.00" y="130" text-anchor="start" font-size="19" fill="#152f48" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">Median and range in seconds</text>
-<text x="750.00" y="130" text-anchor="end" font-size="19" fill="#152f48" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">Git success</text>
+<text x="28.00" y="130" text-anchor="start" font-size="19" fill="#152f48" font-weight="bold">Median and range in seconds</text>
+<text x="750.00" y="130" text-anchor="end" font-size="19" fill="#152f48" font-weight="bold">Git success</text>
 <!-- git_start_us, 1024 workflows. Zero at x=142, 16.8 px per second. -->
 <path d="M142.00 168.00L142.00 340.00" stroke="#ccd9e4" stroke-width="1.5"/>
 <text x="142.00" y="160" text-anchor="middle" font-size="17" fill="#405d75">0</text>
@@ -23,21 +23,23 @@
 <text x="562.00" y="160" text-anchor="middle" font-size="17" fill="#405d75">25</text>
 <path d="M646.00 168.00L646.00 340.00" stroke="#ccd9e4" stroke-width="1.5"/>
 <text x="646.00" y="160" text-anchor="middle" font-size="17" fill="#405d75">30</text>
-<text x="28.00" y="212" text-anchor="start" font-size="21" fill="#365777" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">Hold</text>
+<text x="28.00" y="212" text-anchor="start" font-size="21" fill="#365777" font-weight="bold">Hold</text>
 <path d="M432.54 205.00L563.13 205.00" stroke="#365777" stroke-width="4"/>
 <circle cx="432.54" cy="205.00" r="6" fill="#365777" stroke="#fff" stroke-width="2"/>
 <circle cx="538.90" cy="205.00" r="9" fill="#365777" stroke="#fff" stroke-width="2"/>
 <circle cx="563.13" cy="205.00" r="6" fill="#365777" stroke="#fff" stroke-width="2"/>
-<text x="148.00" y="241" text-anchor="start" font-size="20" fill="#365777" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">23.63 s    (17.29 – 25.07)</text>
-<text x="750.00" y="212" text-anchor="end" font-size="22" fill="#152f48" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">3 / 3</text>
-<text x="28.00" y="307" text-anchor="start" font-size="21" fill="#007568" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">Release</text>
+<rect x="146" y="223" width="250" height="22" fill="#f7fafc"/>
+<text x="148.00" y="241" text-anchor="start" font-size="20" fill="#365777" font-weight="bold">23.63 s    (17.29 – 25.07)</text>
+<text x="750.00" y="212" text-anchor="end" font-size="22" fill="#152f48" font-weight="bold">3 / 3</text>
+<text x="28.00" y="307" text-anchor="start" font-size="21" fill="#007568" font-weight="bold">Release</text>
 <path d="M181.48 300.00L418.52 300.00" stroke="#007568" stroke-width="4"/>
 <circle cx="201.38" cy="300.00" r="9" fill="#007568" stroke="#fff" stroke-width="2"/>
 <circle cx="181.48" cy="300.00" r="6" fill="#007568" stroke="#fff" stroke-width="2"/>
 <circle cx="418.52" cy="300.00" r="6" fill="#007568" stroke="#fff" stroke-width="2"/>
-<text x="148.00" y="336" text-anchor="start" font-size="20" fill="#007568" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">3.53 s    (2.35 – 16.46)</text>
-<text x="750.00" y="307" text-anchor="end" font-size="22" fill="#152f48" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">3 / 3</text>
+<rect x="146" y="318" width="250" height="22" fill="#f7fafc"/>
+<text x="148.00" y="336" text-anchor="start" font-size="20" fill="#007568" font-weight="bold">3.53 s    (2.35 – 16.46)</text>
+<text x="750.00" y="307" text-anchor="end" font-size="22" fill="#152f48" font-weight="bold">3 / 3</text>
 <path d="M28.00 365.00L772.00 365.00" stroke="#ccd9e4" stroke-width="1.5"/>
-<text x="28.00" y="397" text-anchor="start" font-size="18" fill="#405d75">Each dot is one run. Larger dots show the median.</text>
-<text x="28.00" y="423" text-anchor="start" font-size="18" fill="#405d75">All 3,072 workflows per arm completed. Host load varied between runs.</text>
+<text x="28.00" y="397" text-anchor="start" font-size="18" fill="#405d75">Pending at Git submission (1,025)  ·  Hold 1,022  ·  Release 1,020</text>
+<text x="28.00" y="423" text-anchor="start" font-size="18" fill="#405d75">Larger dots mark medians. Shared host load varied across the three pairs.</text>
 </svg>

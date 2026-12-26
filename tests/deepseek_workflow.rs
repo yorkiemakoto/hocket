@@ -1,8 +1,6 @@
 //! One real scheduler, one CPU slot, one I/O slot, one provider stream.
 mod common;
 mod deepseek;
-#[path = "deepseek/provider.rs"]
-mod provider;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -11,12 +9,12 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use common::{wait_until, HarnessBuilder, WAIT};
+use deepseek::provider::{Edge, Fixture, Provider, Reply};
 use deepseek::{checked_sum, sample, A1, A2, INPUT};
 use hocket_core::{
-    CommandExecutor, CommandResult, LeaseSummary, NoopBackend, ResourceLedger, Result, Task,
-    TaskState, TokioCommandExecutor, WorktreeKind,
+    CommandExecutor, CommandResult, HocketError, LeaseSummary, LlmClient, NoopBackend,
+    ResourceLedger, Result, Task, TaskState, TokioCommandExecutor, WorktreeKind,
 };
-use provider::Endpoint;
 use tokio::sync::Notify;
 
 const PROVIDER: &str = "deepseek";
@@ -28,9 +26,8 @@ enum Case {
     Timeout,
     Cancel,
     Saturated,
-    RateLimited,
-    Invalid,
-    Oversized,
+    Immediate,
+    Fault(Reply),
     #[cfg(feature = "deepseek-live")]
     Live,
 }
@@ -102,24 +99,30 @@ impl Trace {
         for name in ["A1_end", "A2_start", "A2_end"] {
             assert_eq!(event(name).used, [1, 1, 0]);
         }
-        assert_eq!(event("body_poll").used, [0, 0, 1]);
+        assert_eq!(event("request_flushed").used, [0, 0, 1]);
         assert_eq!(event("response_eof").used[2], 1);
         for name in ["B_start", "B_end"] {
             assert_eq!(&event(name).used[..2], &[1, 1]);
         }
         let time = |name| event(name).at;
-        assert!(time("A1_end") <= time("body_poll"));
+        assert!(time("A1_end") <= time("request_flushed"));
         assert!(time("response_eof") <= time("A2_start"));
-        let inside = time("body_poll") <= time("B_submit")
+        let inside = time("request_flushed") <= time("B_submit")
             && time("B_submit") <= time("B_start")
             && time("B_start") <= time("B_end")
             && time("B_end") <= time("B_completed")
             && time("B_completed") < time("response_eof");
-        let duration = time("response_eof") - time("body_poll");
+        let duration = time("response_eof") - time("request_flushed");
         println!(
             "{case:?} B_completed_in_window={inside} client_window_ms={:.3}",
             duration.as_secs_f64() * 1000.
         );
+        if case == Case::Immediate || case == Case::Loopback {
+            assert!(time("fixture_parsed") <= time("B_submit"));
+        }
+        if case == Case::Immediate && !inside {
+            return;
+        }
         assert!(inside, "B did not complete inside the client window");
         assert_eq!(event("B_start").used, [1, 1, 1]);
         assert_eq!(event("B_end").used, [1, 1, 1]);
@@ -128,9 +131,40 @@ impl Trace {
 
 struct Probe {
     trace: Arc<Trace>,
-    endpoint: Endpoint,
+    client: Provider,
     input: OnceLock<[u8; 5]>,
     answer: OnceLock<PathBuf>,
+}
+
+#[async_trait]
+impl LlmClient for Probe {
+    async fn complete(&self, provider: &str, _: &str) -> Result<String> {
+        assert_eq!(provider, PROVIDER);
+        self.client
+            .call(*self.input.get().expect("A1 first"), |edge| match edge {
+                Edge::Flushed => {
+                    self.trace.record("request_flushed");
+                    if self.client.plan().is_some() {
+                        self.trace.sending.notify_one();
+                    }
+                }
+                Edge::Headers(code) => {
+                    self.trace.record("response_headers");
+                    println!("HTTP {code}");
+                }
+                Edge::Eof => self.trace.record("response_eof"),
+                Edge::Usage(model, usage) => {
+                    if let Some(plan) = self.client.plan() {
+                        println!(
+                            "returned={model} {usage:?} estimated_nCNY={}",
+                            plan.estimate(&usage)
+                        );
+                    }
+                }
+            })
+            .await
+            .map_err(|e| HocketError::Llm(e.into()))
+    }
 }
 
 #[async_trait]
@@ -170,21 +204,38 @@ impl CommandExecutor for Probe {
 
 async fn run(case: Case) {
     let received = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let endpoint = match case {
-        #[cfg(feature = "deepseek-live")]
-        Case::Live => Endpoint::Live,
-        _ => provider::fixture(case, received.clone(), release.clone()).await,
-    };
     let trace = Arc::new(Trace {
         start: Instant::now(),
         ledger: OnceLock::new(),
         sending: Notify::new(),
         events: Mutex::default(),
     });
+    let (client, fixture) = match case {
+        #[cfg(feature = "deepseek-live")]
+        Case::Live => (
+            Provider::approved(false).expect("single request approval"),
+            None,
+        ),
+        _ => {
+            let reply = match case {
+                Case::Fault(reply) => reply,
+                Case::Immediate => Reply::Immediate,
+                _ => Reply::Gated,
+            };
+            let trace = trace.clone();
+            let received = received.clone();
+            let local = Fixture::start(reply, move || {
+                trace.record("fixture_parsed");
+                received.notify_one();
+                trace.sending.notify_one();
+            })
+            .await;
+            (local.client.clone(), Some(local))
+        }
+    };
     let probe = Arc::new(Probe {
         trace: trace.clone(),
-        endpoint,
+        client,
         input: OnceLock::new(),
         answer: OnceLock::new(),
     });
@@ -215,7 +266,7 @@ async fn run(case: Case) {
     let queued = wait_until(|| ledger.llm().waiters(PROVIDER) == 1, WAIT, "stream queue");
     tokio::pin!(queued);
     let success = match case {
-        Case::Loopback => true,
+        Case::Loopback | Case::Immediate => true,
         #[cfg(feature = "deepseek-live")]
         Case::Live => true,
         _ => false,
@@ -286,7 +337,7 @@ async fn run(case: Case) {
                 trace.record("B_completed");
                 b_done = true;
                 if case == Case::Loopback {
-                    release.notify_one();
+                    fixture.as_ref().unwrap().open();
                 }
             } else {
                 a2_done = true;
@@ -301,6 +352,9 @@ async fn run(case: Case) {
         }
     }
     h.shutdown().await;
+    if let Some(fixture) = fixture {
+        fixture.close().await;
+    }
     trace.record("drained");
     trace.print(case);
     assert_eq!(
@@ -325,9 +379,11 @@ async fn run(case: Case) {
     } else {
         let reason = match case {
             Case::Timeout => "llm call timed out",
-            Case::RateLimited => "provider HTTP 429",
-            Case::Invalid => "invalid model answer",
-            Case::Oversized => "response too long",
+            Case::Fault(Reply::RateLimited) => "provider HTTP 429",
+            Case::Fault(Reply::Invalid(_)) => "invalid model answer",
+            Case::Fault(Reply::MessageArray | Reply::MissingUsage) => "invalid envelope",
+            Case::Fault(Reply::ExcessUsage) => "usage outside reservation",
+            Case::Fault(Reply::Oversized) => "response too long",
             _ => "",
         };
         if reason.is_empty() {
@@ -341,13 +397,21 @@ async fn run(case: Case) {
             .lock()
             .unwrap()
             .iter()
-            .filter(|e| e.label == "body_poll")
+            .filter(|e| e.label == "request_flushed")
             .count();
         assert_eq!(calls, usize::from(case != Case::Saturated));
         assert!(!resumed && !a2_done);
         assert_eq!(scheduler.store().len(), 1);
         assert!(!a.output_dir.unwrap().join("llm.txt").exists());
+        // Failure retains the worktree for diagnosis, cancellation removes it.
+        assert_eq!(
+            a.worktree_path.unwrap().exists(),
+            a.state == TaskState::Failed
+        );
     }
+    let root = h.dir.path().to_owned();
+    h.dir.close().unwrap();
+    assert!(!root.exists());
 }
 
 #[tokio::test]
@@ -358,29 +422,56 @@ async fn loopback_workflow() {
 }
 
 #[tokio::test]
+async fn ungated_reply_does_not_require_overlap() {
+    tokio::time::timeout(WAIT, run(Case::Immediate))
+        .await
+        .unwrap();
+}
+
+const BAD_ANSWERS: &[&str] = &[
+    "[14]",
+    "14",
+    "{}",
+    r#"{"sum":14,"extra":1}"#,
+    r#"{"sum":14,"sum":14}"#,
+    r#"{"sum":"14"}"#,
+    r#"{"sum":14.0}"#,
+    r#"{"sum":true}"#,
+    r#"{"sum":15}"#,
+    concat!(
+        r#"{"sum":14}"#,
+        "                                                        "
+    ),
+    "echo 14",
+];
+
+#[tokio::test]
 async fn provider_failures_do_not_continue() {
     for case in [
         Case::Timeout,
         Case::Cancel,
         Case::Saturated,
-        Case::RateLimited,
-        Case::Invalid,
-        Case::Oversized,
-    ] {
+        Case::Fault(Reply::RateLimited),
+        Case::Fault(Reply::MessageArray),
+        Case::Fault(Reply::MissingUsage),
+        Case::Fault(Reply::ExcessUsage),
+        Case::Fault(Reply::Oversized),
+    ]
+    .into_iter()
+    .chain(
+        BAD_ANSWERS
+            .iter()
+            .map(|text| Case::Fault(Reply::Invalid(text))),
+    ) {
         tokio::time::timeout(WAIT, run(case)).await.unwrap();
     }
 }
 
 #[test]
 fn reject_untrusted_answers() {
-    for text in [
-        r#"{"sum":14,"extra":1}"#,
-        r#"{"sum":14,"sum":14}"#,
-        r#"{"sum":"14"}"#,
-        r#"{"sum":15}"#,
-        "echo 14",
-        &format!(r#"{{"sum":14}}{}"#, " ".repeat(65)),
-    ] {
+    assert_eq!(checked_sum(r#" { "sum": 14 } "#, &INPUT).unwrap(), "14\n");
+    assert!(checked_sum(&format!(r#"{{"sum":14}}{}"#, " ".repeat(65)), &INPUT).is_err());
+    for text in BAD_ANSWERS {
         assert!(checked_sum(text, &INPUT).is_err());
     }
 }

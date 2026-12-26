@@ -1,115 +1,204 @@
 # Command → model → command validation
 
-**DeepSeek remains unverified.** With no dedicated credential available,
-the live test failed before sending a request and released all leases.
-There are no provider timings, token counts or billing measurements.
-The account's available capacity and budget were unknown. No live scale
-tier ran.
+**DeepSeek remains unverified.** The test adapter has two opt-in HTTPS
+entry points. This revision used only local fixtures and timers. No paid
+sample or tier ran. There are no measured provider timings, token counts
+or charges. Budget and shared account headroom remain unconfirmed.
 
-In the [offline experiment](#offline-results), Git started after a median
-of 3.53 seconds when the scheduler released slots during 1,024 simulated
-waits and 23.63 seconds when the test executor held them. The 1,024 waits
-were spread across the batch. At most 13 overlapped.
+In [three offline pairs](#git-after-1024-submissions) on a shared host, Git
+was submission 1,025. Median time to enter the executor was 23.63 seconds
+with slots held during the simulated wait and 3.53 seconds with slots
+released. All six Git checks passed. At most 13 of the 1,024 simulated
+calls overlapped in any of those runs.
 
-This [test adapter](../tests/deepseek_workflow.rs) exercises the in-memory
+The [test adapter](../tests/deepseek_workflow.rs) uses Hocket's in-memory
 scheduler and `TokioCommandExecutor` on temporary plain directories. The
 [daemon](limitations.md#model-and-command-behavior) still uses a mock.
-Hocket runs a model step only after the command list. It reacquires both
+Hocket runs a model step after the command list, then reacquires both
 slots for cleanup. The adapter submits A2 as a new task after A completes.
-There is no durable continuation, restart test, artifact export or change to
-[recovery](architecture.md#durable-admission-and-recovery).
+There is no durable continuation, restart test, artifact export or change
+to [recovery](architecture.md#durable-admission-and-recovery).
 
 ## One CPU slot, one I/O slot, one stream
 
-1. A1 prints a fixed five-integer array. The host verifies that exact input.
-   The [provider](../tests/deepseek/provider.rs) ignores Hocket's generated
-   prompt. Its only inputs are a fixed instruction and the synthetic array.
-2. B enters the same scheduler when the HTTP transport first takes the request
-   body. B writes five bytes to a file and checks the byte count.
-3. The host caps the response at 8 KiB and requires one finished assistant
-   answer. It checks a JSON object of at most 64 bytes with exactly one
-   integer field and verifies the sum against A1. Only the normalized number
-   goes to `llm.txt`. The adapter copies it to a fixed filename in A2's
-   directory. A fixed `awk` program doubles it and the test requires 28.
+1. A1 prints a fixed five-integer array. The host verifies that exact
+   input. The [provider](../tests/deepseek/provider.rs) ignores Hocket's
+   generated prompt. It sends only a fixed instruction and the array.
+2. B enters the same scheduler after the loopback server parses the request.
+   The optional HTTPS test instead triggers B on the client's completed
+   request flush. B writes five bytes and checks the byte count.
+3. The host caps the response at 8 KiB and checks the model, usage and one
+   finished assistant answer. Its content must be a JSON object of at most
+   64 bytes with exactly one integer field, `sum`, equal to the sum of A1.
+   Only the normalized number goes to `llm.txt`. The adapter copies that
+   file to a fixed name in A2's directory. A fixed `awk` program doubles
+   the number and the test requires 28. Model text never forms a command
+   or path.
 
-Run from the repository root on macOS or Linux with the
-[build prerequisites](../CONTRIBUTING.md#build-and-run) and POSIX utilities.
-
-```sh
-cargo test --locked -p hocket-tests --test deepseek_workflow -- --nocapture --test-threads=1
-```
-
-The loopback fixture gates its reply on B's terminal event. This checks
-ordering by construction. It cannot estimate provider latency. Separate
-cases hold the response past a 500 ms scheduler timeout, cancel during the
-request, cancel a local FIFO waiter behind a reserved stream, return HTTP 429,
-return a wrong sum and exceed the body cap. Only local saturation makes
-zero HTTP requests. All six check that A never resumes, A2 never runs, no
-answer is saved and the ledger drains.
-
-### Optional single paid request
-
-Build without credentials. For a run authorized by the account owner, inject
-`DEEPSEEK_API_KEY` through a local secret manager into the test executable's
-environment only. Keep it out of shell history, arguments, files, tracing and
-CI. Use the executable path printed by Cargo in place of `TEST_BINARY`.
+Run from the repository root on macOS or Linux with Git, POSIX utilities
+and the [build prerequisites](../CONTRIBUTING.md#build-and-run).
 
 ```sh
-cargo test --locked -p hocket-tests --test deepseek_workflow --features deepseek-live --no-run
-TEST_BINARY --ignored --exact live_deepseek --nocapture
+cargo test --locked -p hocket-tests --test deepseek_workflow --test deepseek_scale -- --nocapture --test-threads=1
 ```
 
-This ignored test makes one [HTTPS chat completion](https://api-docs.deepseek.com/api/create-chat-completion/)
-with `deepseek-flash`, [JSON output](https://api-docs.deepseek.com/guides/json_mode/),
-thinking disabled, no streaming, 32 output tokens maximum, no proxy, redirects
-or retries, a 5 s connect timeout and a 20 s scheduler call timeout. The live
-client never waits for B. A missed overlap fails the test after printing
-`B_completed_in_window=false`.
-The client reports aggregate token counters when available. Check
-[account-wide limits](https://api-docs.deepseek.com/zh-cn/quick_start/rate_limit/)
-and [pricing](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) before
-any further runs. The scale driver has no network provider.
+The gated fixture waits for B's terminal event before replying. It checks
+ordering by construction. An immediate fixture also runs without the gate
+and reports whether B finished in time. Every fixture opens its gate on
+shutdown and joins the server. The failure cases cover a 500 ms scheduler
+timeout, cancellation during the request, cancellation in the local stream
+FIFO, simulated HTTP 429, invalid envelopes or usage, an oversized response
+and malformed answers including `[14]`, duplicate or extra fields, strings,
+floats and a wrong sum. Only local saturation sends zero requests. Each
+failure checks for no resume, no saved answer, no A2 and a drained ledger.
+Hocket retains failed worktrees for diagnosis and removes cancelled ones.
+The harness removes the entire temporary root after each case.
 
 ### Reading a trace
 
-Times share one monotonic origin per sample. The client window starts on the
-first request body poll and ends at response EOF, before validation. This
-excludes stream queueing, Hocket's required `llm_wait_ms=1`, connection setup
-and pool waits. It measures the client boundary. Transport buffering and
-runtime wakeups separate these observations from wire or server times by an
-unknown amount. Printed milliseconds round to 0.001 ms. The overlap check
-uses unrounded times and requires B's terminal event before EOF.
+One monotonic clock serves each run. The [HTTP transport](../tests/deepseek/transport.rs)
+uses a fresh connection per request. `request_flushed` follows successful
+writes of the entire fixed-length HTTP/1.1 body and a successful flush on
+the TCP or TLS stream. `response_headers` records status receipt and
+`response_eof` marks HTTP body completion before validation. The measured
+interval excludes the stream queue, Hocket's 1 ms pre-call wait and
+connection setup. There is no pool. Buffering and runtime wakeups separate
+these observations from wire times and server receipt by an unknown amount.
+The earlier first body poll did not establish a send boundary.
 
-Command timestamps bracket the executor, including output capture. Ledger samples
-show global usage. A's state events report that task's published leases at
-subscriber receipt, which may lag the transition.
+B submission is timed just before calling the scheduler. Command times
+bracket executor calls including output capture. A2 starts after its file
+copy. Ledger samples show global usage. A's events show the task's published
+leases at subscriber receipt, which can lag the transition. The check uses
+unrounded times and requires B's terminal event before EOF. The trace rounds
+to 0.001 ms.
 
-One gated loopback sample on the host below gave the following trace.
+One local gated run with the revised transport produced this trace.
 
 ```text
 Loopback relative_ms CPU/IO/deepseek cap=1/1/1
-0.995 A admitted task=[0, 0, 0]
-1.196 A provisioning task=[1, 1, 0]
-1.741 A provisioning task=[1, 1, 0]
-1.802 A1_start ledger=[1, 1, 0] queued=0
-1.844 A running task=[1, 1, 0]
-5.602 A1_end ledger=[1, 1, 0] queued=0
-5.665 A suspended_llm task=[0, 0, 0]
-5.668 A suspended_llm task=[0, 0, 1]
-8.361 body_poll ledger=[0, 0, 1] queued=0
-8.378 B_submit ledger=[0, 0, 1] queued=0
-8.918 B_start ledger=[1, 1, 1] queued=0
-14.637 B_end ledger=[1, 1, 1] queued=0
-15.193 B_completed ledger=[0, 0, 1] queued=0
-15.532 response_eof ledger=[0, 0, 1] queued=0
-15.653 A suspended_llm task=[0, 0, 0]
-15.757 A running task=[1, 1, 0]
-16.214 A completed task=[0, 0, 0]
-16.853 A2_start ledger=[1, 1, 0] queued=0
-22.501 A2_end ledger=[1, 1, 0] queued=0
-23.008 drained ledger=[0, 0, 0] queued=0
-Loopback B_completed_in_window=true client_window_ms=7.171
+1.486 A admitted task=[0, 0, 0]
+1.697 A provisioning task=[1, 1, 0]
+2.238 A provisioning task=[1, 1, 0]
+2.280 A1_start ledger=[1, 1, 0] queued=0
+2.323 A running task=[1, 1, 0]
+7.895 A1_end ledger=[1, 1, 0] queued=0
+8.018 A suspended_llm task=[0, 0, 0]
+8.020 A suspended_llm task=[0, 0, 1]
+10.714 request_flushed ledger=[0, 0, 1] queued=0
+10.961 fixture_parsed ledger=[0, 0, 1] queued=0
+10.998 B_submit ledger=[0, 0, 1] queued=0
+11.647 B_start ledger=[1, 1, 1] queued=0
+20.321 B_end ledger=[1, 1, 1] queued=0
+20.790 B_completed ledger=[0, 0, 1] queued=0
+21.015 response_headers ledger=[0, 0, 1] queued=0
+21.039 response_eof ledger=[0, 0, 1] queued=0
+21.157 A suspended_llm task=[0, 0, 0]
+21.256 A running task=[1, 1, 0]
+21.592 A completed task=[0, 0, 0]
+22.079 A2_start ledger=[1, 1, 0] queued=0
+27.935 A2_end ledger=[1, 1, 0] queued=0
+28.578 drained ledger=[0, 0, 0] queued=0
+Loopback B_completed_in_window=true client_window_ms=10.325
 ```
+
+In the separate ungated run the flush was at 10.415 ms, parsing at 10.533,
+B submission at 10.580 and EOF at 10.671. B started at 11.015 and completed
+at 17.900 ms, **outside** the window. Neither fixture estimates remote
+latency.
+
+## Optional paid tests
+
+Build both ignored tests without credentials.
+
+```sh
+cargo test --locked -p hocket-tests --features deepseek-live --test deepseek_workflow --test deepseek_scale --no-run
+```
+
+Only after authorization, have a local secret manager inject
+`DEEPSEEK_API_KEY` into the chosen test executable's environment. Keep
+credentials out of Cargo, CI, arguments, logs, files and tracing. Git setup
+removes this variable and Hocket builds a clean command environment. Both
+tests reject CI. Use the matching binary path printed by Cargo. Select
+**one** invocation per approval.
+
+| Purpose | Invocation | Required settings |
+| --- | --- | --- |
+| Single sample | `WORKFLOW_BINARY --ignored --exact live_deepseek --nocapture` | `HOCKET_DEEPSEEK_OPT_IN=single`, `HOCKET_REQUESTS=1`, one stream |
+| One two-arm tier | `SCALE_BINARY --ignored --exact live_pair --nocapture` | `HOCKET_DEEPSEEK_OPT_IN=pair`, `HOCKET_N` of 32, 128, 256, 512 or 1024, `HOCKET_REQUESTS` exactly twice N, `HOCKET_FIRST` of `hold` or `release`, `HOCKET_STREAMS` from 2 to 16 |
+
+The [preflight](../tests/deepseek/limits.rs) also requires the following
+positive integer settings for either mode. There are no default spending
+limits or rates.
+
+- Set `HOCKET_FREE_STREAMS` to verified spare capacity across the shared
+  account. It must exceed the selected stream cap. Check [account limits](https://api-docs.deepseek.com/zh-cn/quick_start/rate_limit/)
+  and allow for other users. The test cannot verify account state.
+- Supply upper rates from [pricing](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)
+  as nano-CNY per token in `HOCKET_MISS_NCNY`, `HOCKET_HIT_NCNY` and
+  `HOCKET_OUTPUT_NCNY`. Set `HOCKET_BUDGET_MICRO_CNY` to the authorized
+  total in **micro**-CNY. Before any call the test requires
+  `requests × (512 × max(miss, hit) + 32 × output) ≤ 1000 × budget`.
+  This estimate assumes a conservative input ceiling for the fixed prompt.
+  Input counts are checked on return. The estimate cannot enforce a
+  provider-side billing limit.
+
+Both arms use the same fixed [chat completion](https://api-docs.deepseek.com/api/create-chat-completion/)
+at `https://api.deepseek.com/chat/completions` with `deepseek-flash`,
+[JSON output](https://api-docs.deepseek.com/guides/json_mode/), thinking
+disabled, no streaming, at most 32 output tokens, a 5 s connect limit
+and a 20 s client timeout. There is no proxy, redirect, retry or reply
+gate. An unrecognized returned model, missing or inconsistent cache counts,
+input above 512 tokens or output above 32 fails the run. The single sample
+also fails on missed B overlap after reporting the result.
+
+### One paid pair
+
+The [scale test](../tests/deepseek_scale.rs) uses the two-slot protocol
+below. It shares one request allowance across two sequential arms in one
+process, each with a fresh scheduler and repository. Both await the same
+provider asynchronously. Both include the same 1 ms pre-call step required
+by Hocket. The 20 ms offline timer is disabled. Git enters only when the
+first two submitted workflows have both flushed requests still in flight.
+If that overlap is missed, the attempt fails. No response is extended.
+
+A failure, including HTTP 429, interrupts the arm and prevents the next
+arm. Additional stops include a process peak RSS of 256 MiB sampled before
+a call, a 35 s event gap, a lost event or a 30 minute arm deadline. Already
+sent calls may incur charges. No tier starts automatically. Check errors,
+headroom, host pressure, usage and remaining budget after a single sample
+and after each tier before separately authorizing more. For repeated
+comparisons, alternate the first arm and retain every attempt.
+
+Each `PAIR` record contains a [redacted call list](../tests/deepseek/calls.rs)
+in submission order. Monotonic microseconds share the arm's origin.
+
+- `samples` separates submitted tasks, admitted queue, CPU and I/O leases,
+  suspended tasks, stream use and queue, provider calls in progress
+  (`waiting`), flushed requests (`http_inflight`) and terminal counts.
+  `stream_wait_us`, `stream_acquired_us` and `stream_released_us` mark
+  observations of stream changes. Hold records them directly. Release
+  observes published task events, including terminal cleanup on failure.
+- `entered_us` to `end_us` includes connection and validation. The narrower
+  `flushed_us` to `eof_us` intervals determine `eof_peak` and cumulative
+  `eof_peak_us`. `http_peak` also counts flushed requests that end in
+  failure or cancellation, using their end time when EOF is missing.
+  Overlap uses half-open intervals, at microsecond resolution.
+- `ok` counts observed successful workflows. `errors` includes all
+  unfinished workflows on a stop. Empty percentiles are null. Check
+  `stopped`, `lagged`, status, HTTP 429, retry and cleanup counters.
+  Failed worktrees counted before removal are included in `worktrees_left`.
+  Peak RSS includes earlier work in the same process.
+- The reported model and prompt, completion, cache hit and miss counters
+  come from validated envelopes. `known_estimate_ncny` uses those counts
+  and supplied rates. `unknown_usage` counts flushed calls with no accepted
+  usage. Neither the estimate nor the pair reservation is a bill.
+
+Default tests check both policies with eight loopback workflows per arm,
+four streams and replies gated only until Git submission. They also test
+simulated 429 stops, all five preflight plans, missing opt-in, CI rejection,
+request and budget limits and overlap accounting. Fixture counts are
+synthetic and separate from all measurements below.
 
 ## Two CPU slots, two I/O slots, 16 simulated streams
 
@@ -129,50 +218,63 @@ different workload and is excluded.
 
 The single-thread Tokio driver queues all N first stages before yielding.
 Once the first two submitted tasks are both inside the simulated call, the
-driver submits `git -C fixture diff --quiet HEAD -- README.md` at FIFO position
-**N + 1**. Each arm uses the same one-file Git fixture layout in a fresh
-temporary directory. A2 tasks enter in original order after Git as their A
-tasks complete. One successful batch therefore executes 2N + 1 scheduler
-tasks. CPU and I/O refer to scheduling slots. The OS can schedule other work.
+driver appends `git -C fixture diff --quiet HEAD -- README.md`. Git is
+**submission N + 1** in both arms at every tier. The number still waiting
+for first dispatch differs because Release has already freed slots.
+Each arm uses the same one-file Git fixture layout in a fresh temporary
+directory. A2 tasks enter in original order after Git as their A tasks
+complete. A2 can overlap an already dispatched Git. Resuming A competes
+directly for compute slots before cleanup, outside the first-dispatch FIFO.
+One successful batch therefore executes 2N + 1 scheduler tasks. CPU and I/O
+refer to scheduling slots. The OS can schedule other work.
 
 ```sh
 python3 scripts/deepseek_scale.py 1024 > paired.jsonl
 python3 scripts/deepseek_scale.py > all-sizes.jsonl
 ```
 
-The [driver](../scripts/deepseek_scale.py) starts a fresh test process per arm, alternating hold-first,
-release-first and hold-first. The full run uses six sizes and can take
+The [driver](../scripts/deepseek_scale.py) starts a fresh test process per
+arm, alternating hold-first, release-first and hold-first. The full run uses six sizes and can take
 several minutes. Run on a quiet host with room for temporary outputs.
 
 ## Offline results
 
-The [test code](https://github.com/yorkiemakoto/hocket/tree/3aceeafeed9799c934ee5c01d8a82a47f391d2f9/tests)
+The [original timer code](https://github.com/yorkiemakoto/hocket/tree/3aceeafeed9799c934ee5c01d8a82a47f391d2f9/tests)
 ran on macOS 27.0 arm64, Apple M6, 12 logical CPUs and 32 GiB of memory,
 with Rust 1.100.0 in the test profile and Git 2.54.0. The baseline was
 [`0af8796`](https://github.com/yorkiemakoto/hocket/commit/0af8796249644d98fa44ee14edb9e64e83175823).
 The host was shared. Load rose during the 1,024-workflow runs, especially
 pair 3. Local build and test work overlapped parts of the experiment.
 We paused between tiers and ran both arms of the 4,096 tier at lower
-priority (`nice -n 18`). The driver now passes only build and path variables
-to child processes. The recorded series used the existing environment.
+priority (`nice -n 18`). The driver does not automate those pauses or the
+priority change. It now passes only build and path variables to child
+processes. The recorded series used the existing environment.
 All 36 measured runs are included. Initial smoke checks and a separate
 32-workflow verification of the driver's environment settings are outside
-this series.
+this series. The [original sample file](https://github.com/yorkiemakoto/hocket/blob/9de42ae575f34a009a1a4259160af069d0592720/docs/deepseek-samples.jsonl)
+is unchanged. The figures and tables use only those timer records, which
+predate the revised HTTP transport.
 
 ### Git after 1,024 submissions
 
 ![Offline median Git wait was 23.63 s holding slots and 3.53 s releasing them. All six Git checks succeeded.](images/deepseek-git.svg)
 
-When Git entered the FIFO, both arms had all 1,024 first stages submitted, two active
-waits, two streams occupied, two CPU and two I/O slots in use, no completed
-tasks and no stream queue. Hold had 1,022 admitted tasks and no suspended
-tasks. Release had 1,020 admitted and two suspended. Git took the same FIFO
-position in every run. Each arm completed 3,072 of 3,072 workflows.
+At Git submission, each arm had submitted 1,024 first stages. Both had
+two active waits, two streams occupied, two CPU and two I/O slots in use,
+no completed tasks and no stream queue. Hold had 1,022 admitted tasks and
+no suspended tasks. Release had 1,020 admitted and two suspended because
+it had already dispatched two more tasks. Git was submission 1,025
+in both arms and ranked 1,023 and 1,021
+respectively among tasks awaiting dispatch. Both arms passed 3/3 Git checks
+and completed 3,072/3,072 workflows.
 
 Times are seconds except for time at peak. Start and finish measure from
-Git submission to entry into the command executor and to observed terminal
-success. The final column gives the peak number of simultaneous simulated
-calls and the total milliseconds spent at that peak.
+just before Git submission to the call to the inner executor and to
+receipt of terminal success, respectively. Start includes queueing, worktree
+setup, creating the fixture link and sampling `git_start`. The timestamp
+followed that snapshot by 14–542 µs and preceded process launch. Finish
+includes cleanup and event delivery. The last column shows simultaneous
+simulated calls at peak and total milliseconds at that peak.
 
 | Pair and arm | Git start | Git finish | Batch | OK/s | p50 | p95 | MiB | Peak / ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -183,8 +285,9 @@ calls and the total milliseconds spent at that peak.
 | 3 hold | 25.07 | 25.25 | 54.10 | 18.9 | 37.07 | 52.45 | 12.2 | 2 / 9757.8 |
 | 3 release | 16.46 | 16.50 | 43.16 | 23.7 | 29.37 | 42.00 | 11.2 | 6 / 7.2 |
 
-These are the ranges across the three pairs. The [scale table](#scale)
-gives the medians.
+Across the three pairs, median time to start and finish was 23.63 s and
+23.79 s for Hold, 3.53 s and 3.55 s for Release. The ranges below show
+how much the shared load varied, especially in the third pair.
 
 | Arm | Git start | Git finish | Batch | OK/s | p50 | p95 | MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -199,14 +302,18 @@ All 36 Git checks and 36,288 workflows succeeded. No leases, queued stream
 waiters or task worktrees remained after shutdown. The test also removed
 each temporary root, including logs and ownership records.
 
-The busiest sample used 15 of 16 streams. The maximum overlap was 14
-simulated calls. A stream also covers the 1 ms pre-call timer. At Git
-submission in every tier, Hold had N − 2 admitted tasks and Release had
-N − 4. Both arms had two waits in progress and no stream waiters.
+Peak simultaneous simulated waits reached 13 at 1,024 and 14 across all
+six tiers. The highest observed stream occupancy was 15 of 16. A stream
+also covers the 1 ms pre-call timer. At Git submission in every recorded
+tier, Hold had N − 2 tasks pending dispatch and Release had N − 4. Both
+arms had two waits in progress, two CPU slots, two I/O slots and two
+streams occupied, no stream waiters and no completed tasks. Each row
+represents three successful Git checks and 3 × N successful workflows.
 
 Each row gives the median of three runs, except the last column, which
 shows the range of simulated wait peaks. Batch time runs from the first
-submission to the last observed terminal event, including Git. OK/s counts
+submission through terminal event processing and the final quartile
+snapshot, including Git and excluding shutdown. OK/s counts
 successful workflows per batch second. Each workflow runs from its A1
 submission to its A2 terminal event. p50 and p95 use nearest rank within
 each arm. MiB is the test process's peak resident memory before removing
@@ -236,5 +343,7 @@ suspended and completed counts refer to scheduler tasks. `waiting` counts
 only calls inside the timer. `observed_streams` samples occupancy at each
 call entry. `peak_waits` uses every half-open timer interval, with ends
 before starts at equal timestamps. `at_peak_us` sums all spans at the peak.
+The file contains summaries and snapshots. It omits the individual
+durations needed to reconstruct per-run percentiles and peak spans.
 Timer overshoot, filesystem activity and host contention affect these
 results. No measured value estimates real provider performance.

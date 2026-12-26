@@ -2,8 +2,8 @@
 <title id="title">Batch duration by workflow count, simulated waits</title>
 <desc id="desc">Median elapsed seconds for three paired runs per size, including real commands and a Git check. Both axes use log scales. All runs completed. No DeepSeek traffic.</desc>
 <rect x="1" y="1" width="798" height="488" rx="18" fill="#f7fafc" stroke="#ccd9e4" stroke-width="2"/>
-<text x="28.00" y="42" text-anchor="start" font-size="29" fill="#152f48" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">Batch duration by workload size</text>
-<text x="750.00" y="41" text-anchor="end" font-size="18" fill="#007568" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">OFFLINE</text>
+<text x="28.00" y="42" text-anchor="start" font-size="29" fill="#152f48" font-weight="bold">Batch duration by workload size</text>
+<text x="750.00" y="41" text-anchor="end" font-size="18" fill="#007568" font-weight="bold">OFFLINE</text>
 <text x="28.00" y="76" text-anchor="start" font-size="19" fill="#405d75">Median seconds  ·  3 paired runs per size  ·  20 ms simulated wait</text>
 <path d="M28.00 94.00L772.00 94.00" stroke="#ccd9e4" stroke-width="1.5"/>
 <!-- Median elapsed_us in seconds. x=112+78 log2(N/32), y=400-84 log10(seconds/0.1). -->
@@ -29,31 +29,43 @@
 <text x="658.00" y="427" text-anchor="middle" font-size="17" fill="#405d75">4,096</text>
 <polyline fill="none" stroke="#365777" stroke-width="4" stroke-dasharray="9 5" points="112.00,330.98 268.00,277.87 346.00,258.27 424.00,230.81 502.00,184.11 658.00,149.78"/>
 <circle cx="112.00" cy="330.98" r="6.5" fill="#365777" stroke="#fff" stroke-width="2"/>
-<text x="124.00" y="313" text-anchor="middle" font-size="17" fill="#365777" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">0.66</text>
+<rect x="99" y="299" width="50" height="17" fill="#f7fafc"/>
+<text x="124.00" y="313" text-anchor="middle" font-size="17" fill="#365777" font-weight="bold">0.66</text>
 <circle cx="268.00" cy="277.87" r="6.5" fill="#365777" stroke="#fff" stroke-width="2"/>
-<text x="268.00" y="260" text-anchor="middle" font-size="17" fill="#365777" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">2.84</text>
+<rect x="243" y="246" width="50" height="17" fill="#f7fafc"/>
+<text x="268.00" y="260" text-anchor="middle" font-size="17" fill="#365777" font-weight="bold">2.84</text>
 <circle cx="346.00" cy="258.27" r="6.5" fill="#365777" stroke="#fff" stroke-width="2"/>
-<text x="346.00" y="240" text-anchor="middle" font-size="17" fill="#365777" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">4.87</text>
+<rect x="321" y="226" width="50" height="17" fill="#f7fafc"/>
+<text x="346.00" y="240" text-anchor="middle" font-size="17" fill="#365777" font-weight="bold">4.87</text>
 <circle cx="424.00" cy="230.81" r="6.5" fill="#365777" stroke="#fff" stroke-width="2"/>
-<text x="424.00" y="213" text-anchor="middle" font-size="17" fill="#365777" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">10.33</text>
+<rect x="399" y="199" width="50" height="17" fill="#f7fafc"/>
+<text x="424.00" y="213" text-anchor="middle" font-size="17" fill="#365777" font-weight="bold">10.33</text>
 <circle cx="502.00" cy="184.11" r="6.5" fill="#365777" stroke="#fff" stroke-width="2"/>
-<text x="502.00" y="166" text-anchor="middle" font-size="17" fill="#365777" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">37.16</text>
+<rect x="477" y="152" width="50" height="17" fill="#f7fafc"/>
+<text x="502.00" y="166" text-anchor="middle" font-size="17" fill="#365777" font-weight="bold">37.16</text>
 <circle cx="658.00" cy="149.78" r="6.5" fill="#365777" stroke="#fff" stroke-width="2"/>
-<text x="658.00" y="132" text-anchor="middle" font-size="17" fill="#365777" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">95.23</text>
-<text x="669.00" y="156" text-anchor="start" font-size="19" fill="#365777" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">Hold</text>
+<rect x="633" y="118" width="50" height="17" fill="#f7fafc"/>
+<text x="658.00" y="132" text-anchor="middle" font-size="17" fill="#365777" font-weight="bold">95.23</text>
+<text x="669.00" y="156" text-anchor="start" font-size="19" fill="#365777" font-weight="bold">Hold</text>
 <polyline fill="none" stroke="#007568" stroke-width="4" points="112.00,382.07 268.00,331.17 346.00,305.33 424.00,272.32 502.00,244.33 658.00,205.16"/>
 <circle cx="112.00" cy="382.07" r="6.5" fill="#007568" stroke="#fff" stroke-width="2"/>
-<text x="124.00" y="407" text-anchor="middle" font-size="17" fill="#007568" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">0.16</text>
+<rect x="99" y="393" width="50" height="17" fill="#f7fafc"/>
+<text x="124.00" y="407" text-anchor="middle" font-size="17" fill="#007568" font-weight="bold">0.16</text>
 <circle cx="268.00" cy="331.17" r="6.5" fill="#007568" stroke="#fff" stroke-width="2"/>
-<text x="268.00" y="356" text-anchor="middle" font-size="17" fill="#007568" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">0.66</text>
+<rect x="243" y="342" width="50" height="17" fill="#f7fafc"/>
+<text x="268.00" y="356" text-anchor="middle" font-size="17" fill="#007568" font-weight="bold">0.66</text>
 <circle cx="346.00" cy="305.33" r="6.5" fill="#007568" stroke="#fff" stroke-width="2"/>
-<text x="346.00" y="330" text-anchor="middle" font-size="17" fill="#007568" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">1.34</text>
+<rect x="321" y="316" width="50" height="17" fill="#f7fafc"/>
+<text x="346.00" y="330" text-anchor="middle" font-size="17" fill="#007568" font-weight="bold">1.34</text>
 <circle cx="424.00" cy="272.32" r="6.5" fill="#007568" stroke="#fff" stroke-width="2"/>
-<text x="424.00" y="297" text-anchor="middle" font-size="17" fill="#007568" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">3.31</text>
+<rect x="399" y="283" width="50" height="17" fill="#f7fafc"/>
+<text x="424.00" y="297" text-anchor="middle" font-size="17" fill="#007568" font-weight="bold">3.31</text>
 <circle cx="502.00" cy="244.33" r="6.5" fill="#007568" stroke="#fff" stroke-width="2"/>
-<text x="502.00" y="269" text-anchor="middle" font-size="17" fill="#007568" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">7.13</text>
+<rect x="477" y="255" width="50" height="17" fill="#f7fafc"/>
+<text x="502.00" y="269" text-anchor="middle" font-size="17" fill="#007568" font-weight="bold">7.13</text>
 <circle cx="658.00" cy="205.16" r="6.5" fill="#007568" stroke="#fff" stroke-width="2"/>
-<text x="658.00" y="230" text-anchor="middle" font-size="17" fill="#007568" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">20.87</text>
-<text x="669.00" y="211" text-anchor="start" font-size="19" fill="#007568" font-weight="bold" paint-order="stroke" stroke="#f7fafc" stroke-width="3">Release</text>
-<text x="28.00" y="465" text-anchor="start" font-size="18" fill="#405d75">Workflows per batch  ·  Both axes use logarithmic scales.</text>
+<rect x="633" y="216" width="50" height="17" fill="#f7fafc"/>
+<text x="658.00" y="230" text-anchor="middle" font-size="17" fill="#007568" font-weight="bold">20.87</text>
+<text x="669.00" y="211" text-anchor="start" font-size="19" fill="#007568" font-weight="bold">Release</text>
+<text x="28.00" y="465" text-anchor="start" font-size="18" fill="#405d75">Workflows per batch  ·  Both axes log  ·  Shared host, lower priority at 4,096</text>
 </svg>
