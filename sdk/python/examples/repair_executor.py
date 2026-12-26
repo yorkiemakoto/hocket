@@ -1,4 +1,5 @@
 """Submit local commands through an installed Hocket SDK. See the SDK quickstart."""
+import re
 import time
 from datetime import datetime
 from typing import Callable
@@ -67,5 +68,8 @@ class RepairExecutor:
         task_id = self.accepted[key]
         result = await self.client.get_task(task_id)
         stdout = await self.client.get_task_log(task_id)
-        if result["status"]["state"] != "completed" or stdout:
+        # Even a silent payload has one command section in the public log.
+        command, = result["spec"]["commands"]
+        header = rf"=== command: {re.escape(command)} \| exit: 0 \| timed_out: false \| duration_ms: [0-9]+ ===\n"
+        if result["status"]["state"] != "completed" or not re.fullmatch(header, stdout):
             raise ValueError("unexpected result or stdout")
