@@ -269,6 +269,93 @@ fn removal_refuses_a_replacement_checkout_after_restart() {
 }
 
 #[test]
+fn removal_requires_the_created_directory_even_if_git_links_and_tokens_match() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    for kind in [WorktreeKind::Gix, WorktreeKind::GitCli, WorktreeKind::Auto] {
+        let root = dir.path().join(format!("{kind:?}"));
+        let path = build_worktree_backend(kind, &root)
+            .unwrap()
+            .create(&repo, "HEAD", "task")
+            .unwrap();
+        let fresh = build_worktree_backend(kind, &root).unwrap();
+        let state = root.join(".hocket-owners/task");
+        let owner = registrations(&repo)[0].join(".hocket-owner");
+        let token = fs::read(&state).unwrap();
+
+        // Reuse just the link in a second directory, leaving both original
+        // ownership records and the reverse link intact.
+        let original = root.join("original");
+        fs::rename(&path, &original).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::copy(original.join(".git"), path.join(".git")).unwrap();
+        fs::write(path.join("keep"), "keep").unwrap();
+        let err = fresh.remove(&path).unwrap_err();
+        assert!(matches!(err, HocketError::WorktreeOwnership(_)), "{err}");
+        assert_eq!(fs::read_to_string(path.join("keep")).unwrap(), "keep");
+        assert!(original.join("README.md").is_file());
+        assert_eq!(fs::read(&state).unwrap(), token);
+        assert_eq!(fs::read(&owner).unwrap(), token);
+
+        fs::rename(&path, root.join("replacement")).unwrap();
+        fs::rename(&original, &path).unwrap();
+        // A legacy token on both sides lacks proof of directory identity.
+        for marker in [&state, &owner] {
+            fs::write(marker, &token[..16]).unwrap();
+        }
+        assert!(matches!(
+            fresh.remove(&path),
+            Err(HocketError::WorktreeOwnership(_))
+        ));
+        assert!(path.join("README.md").exists());
+        for marker in [&state, &owner] {
+            fs::write(marker, &token).unwrap();
+        }
+        fresh.remove(&path).unwrap();
+        assert!(registrations(&repo).is_empty());
+        assert!(root.join("replacement/keep").is_file());
+    }
+}
+
+#[test]
+fn failed_gix_checkout_releases_the_registration_and_task_id() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    let root = dir.path().join("tasks");
+    let backend = GixBackend::new(&root).unwrap();
+    // A valid tree with a filename too long for the checkout filesystem.
+    let blob = git(&repo, &["rev-parse", "HEAD:README.md"]);
+    git(
+        &repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "100644",
+            blob.trim(),
+            &"z".repeat(5000),
+        ],
+    );
+    let tree = git(&repo, &["write-tree"]);
+    let commit = git(&repo, &["commit-tree", tree.trim(), "-m", "long name"]);
+    let err = backend.create(&repo, commit.trim(), "task").unwrap_err();
+    assert!(err.to_string().contains("gix could not add"), "{err}");
+    assert!(registrations(&repo).is_empty());
+    assert!(!root.join("task").exists());
+    assert!(!root.join(".hocket-owners/task").exists());
+
+    let path = backend.create(&repo, "HEAD", "task").unwrap();
+    assert!(path.join("README.md").is_file());
+    backend.remove(&path).unwrap();
+}
+
+#[test]
 fn failed_add_keeps_unrelated_registrations() {
     if !git_available() {
         return;

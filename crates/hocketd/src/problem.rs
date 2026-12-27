@@ -106,7 +106,7 @@ impl From<HocketError> for ApiError {
             HocketError::InvalidSpec(_) => Self::bad_request("invalid_spec", detail),
             HocketError::Policy(_) => Self::bad_request("policy_rejected", detail),
             HocketError::Unsupported(_) => Self::not_implemented("not_implemented", detail),
-            HocketError::Worktree(_) => Self::new(
+            HocketError::Worktree(_) | HocketError::WorktreeOwnership(_) => Self::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "worktree_error",
                 "Worktree error",
@@ -264,6 +264,10 @@ mod tests {
             ),
             (
                 HocketError::Worktree("x".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                HocketError::WorktreeOwnership("x".into()),
                 StatusCode::INTERNAL_SERVER_ERROR,
             ),
             (

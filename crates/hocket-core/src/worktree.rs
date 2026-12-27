@@ -9,7 +9,7 @@ use crate::error::{HocketError, Result};
 
 mod ownership;
 mod revision;
-use ownership::{check_checkout, registration, reserve, Reservation, STATE_DIR};
+use ownership::{registration, reserve, Reservation, STATE_DIR};
 
 /// Creates and removes the isolated worktree of a task.
 pub trait WorktreeBackend: Send + Sync {
@@ -189,6 +189,9 @@ fn validate_path(root: &Path, path: &Path) -> Result<()> {
 fn rollback_error(error: HocketError, cleanup: Result<()>) -> HocketError {
     match cleanup {
         Ok(()) => error,
+        Err(cleanup @ HocketError::WorktreeOwnership(_)) => {
+            HocketError::WorktreeOwnership(format!("{error} (rollback refused: {cleanup})"))
+        }
         Err(cleanup) => HocketError::Worktree(format!("{error} (rollback failed: {cleanup})")),
     }
 }
@@ -310,40 +313,55 @@ impl WorktreeBackend for GixBackend {
         let mut reservation = reserve(&self.root, task_id)?;
         let destination = reservation.path.clone();
         let interrupt = AtomicBool::new(false);
-        let (checkout, prepared) = {
-            let _guard = lock_registrations(repository.common_dir())?;
-            self.prune(&repository, &destination)?;
-            let checkout = reservation.create_directory()?;
-            let prepared = repository.prepare_add_worktree(&destination, head, &interrupt);
-            (checkout, prepared)
-        };
-        // Check out files in parallel once the registration is complete.
-        if let Err(err) = prepared.and_then(|p| p.checkout(gix::progress::Discard, &interrupt)) {
-            let error = HocketError::Worktree(format!(
+        let add_error = |err: gix::Error| {
+            HocketError::Worktree(format!(
                 "gix could not add worktree {}: {err}",
                 destination.display()
-            ));
-            // gix rolls back its own files but leaves the caller's directory.
-            let cleanup = check_checkout(&destination, &checkout)
-                .and_then(|()| remove_directory(&self.root, &destination))
-                .and_then(|()| {
-                    let _guard = lock_registrations(repository.common_dir())?;
-                    self.prune(&repository, &destination)
-                });
-            return Err(rollback_error(error, cleanup));
-        }
-        if let Err(err) =
-            registration(&destination).and_then(|admin| reservation.record(&admin, &checkout))
-        {
-            let _guard = lock_registrations(repository.common_dir())?;
-            check_checkout(&destination, &checkout)?;
-            let cleanup = repository
-                .remove_worktree(
-                    &destination,
-                    gix::worktree::remove::Force::DiscardChanges,
-                    gix::progress::Discard,
-                )
-                .map_err(|e| HocketError::Worktree(e.to_string()));
+            ))
+        };
+        let guard = lock_registrations(repository.common_dir())?;
+        self.prune(&repository, &destination)?;
+        let checkout = reservation.create_directory()?;
+        // PrepareCheckout::checkout can roll back by path before returning an
+        // error. Persist under the lock so we control rollback after checkout.
+        let linked = repository
+            .prepare_add_worktree(&destination, head, &interrupt)
+            .and_then(|prepared| prepared.persist())
+            .map_err(|err| {
+                let cleanup = reservation
+                    .check_checkout(&checkout)
+                    .and_then(|()| fs::remove_dir(&destination).map_err(Into::into))
+                    .and_then(|()| self.prune(&repository, &destination));
+                rollback_error(add_error(err), cleanup)
+            })?;
+        drop(guard);
+        let add = linked
+            .worktree()
+            .ok_or_else(|| HocketError::Worktree("missing linked worktree".into()))
+            .and_then(|tree| {
+                tree.checkout(gix::progress::Discard, &interrupt)
+                    .map_err(add_error)
+            })
+            .and_then(|_| registration(&destination))
+            .and_then(|admin| reservation.record(&admin, &checkout));
+        if let Err(err) = add {
+            let cleanup = lock_registrations(repository.common_dir()).and_then(|_guard| {
+                reservation.check_checkout(&checkout)?;
+                let admin = registration(&destination)?;
+                if admin != linked.git_dir().canonicalize()? {
+                    return Err(HocketError::WorktreeOwnership(
+                        "worktree registration changed".into(),
+                    ));
+                }
+                ownership::check_unclaimed(&admin)?;
+                repository
+                    .remove_worktree(
+                        &destination,
+                        gix::worktree::remove::Force::DiscardChanges,
+                        gix::progress::Discard,
+                    )
+                    .map_err(|e| HocketError::Worktree(e.to_string()))
+            });
             return Err(rollback_error(err, cleanup));
         }
         Ok(destination)
@@ -351,9 +369,10 @@ impl WorktreeBackend for GixBackend {
 
     fn remove(&self, path: &Path) -> Result<()> {
         let reservation = Reservation::acquire(&self.root, path)?;
+        let checkout = same_file::Handle::from_path(path)?;
         let git_dir = registration(path)?;
         let _guard = lock_registrations(&common_git_dir(&git_dir)?)?;
-        reservation.verify_registration(&git_dir)?;
+        reservation.verify_registration(&git_dir, &checkout)?;
         let repository = open_gix(&git_dir).map_err(|err| {
             HocketError::Worktree(format!("gix could not open {}: {err}", path.display()))
         })?;
@@ -484,9 +503,10 @@ impl WorktreeBackend for GitCliBackend {
 
     fn remove(&self, path: &Path) -> Result<()> {
         let reservation = Reservation::acquire(&self.root, path)?;
+        let checkout = same_file::Handle::from_path(path)?;
         let git_dir = registration(path)?;
         let _guard = lock_registrations(&common_git_dir(&git_dir)?)?;
-        reservation.verify_registration(&git_dir)?;
+        reservation.verify_registration(&git_dir, &checkout)?;
         git_remove(&GitSource { cwd: path, git_dir }, path)?;
         reservation.removed();
         Ok(())
@@ -527,7 +547,7 @@ impl GitCliBackend {
             let cleanup = guard
                 .map(Ok)
                 .unwrap_or_else(|| lock_registrations(&common))
-                .and_then(|_guard| self.rollback(&source, &destination, &checkout));
+                .and_then(|_guard| self.rollback(&source, &common, &reservation, &checkout));
             return Err(rollback_error(err, cleanup));
         }
         Ok(destination)
@@ -538,23 +558,30 @@ impl GitCliBackend {
     fn rollback(
         &self,
         source: &GitSource<'_>,
-        path: &Path,
+        common: &Path,
+        reservation: &Reservation,
         checkout: &same_file::Handle,
     ) -> Result<()> {
+        let path = &reservation.path;
         validate_path(&self.root, path)?;
         let list = source
             .command()
             .args(["worktree", "list", "--porcelain", "-z"])
             .output();
-        if path.try_exists()? {
-            check_checkout(path, checkout)?;
+        let registered =
+            list.is_ok_and(|out| out.status.success() && unlocked_registration(&out.stdout, path));
+        if !path.try_exists()? && !registered {
+            return Ok(()); // Git already rolled back its own failed add.
         }
-        if list.is_ok_and(|out| out.status.success() && unlocked_registration(&out.stdout, path)) {
+        if registered {
+            ownership::check_rollback_registration(common, path)?;
+            reservation.check_checkout(checkout)?;
             remove_directory(&self.root, path)?;
             return git_remove(source, path);
         }
         // If Git never registered the worktree, or refused a locked
         // destination, only the empty directory we reserved can be removed.
+        reservation.check_checkout(checkout)?;
         match fs::remove_dir(path) {
             Err(err) if err.kind() != ErrorKind::NotFound => Err(err.into()),
             _ => Ok(()),
@@ -658,7 +685,7 @@ impl WorktreeBackend for PlainWorktreeBackend {
         let path = reservation.path.clone();
         let checkout = reservation.create_directory()?;
         if let Err(err) = reservation.record(&path, &checkout) {
-            check_checkout(&path, &checkout)?;
+            reservation.check_checkout(&checkout)?;
             return Err(rollback_error(err, remove_directory(&self.root, &path)));
         }
         Ok(path)
@@ -667,7 +694,9 @@ impl WorktreeBackend for PlainWorktreeBackend {
     fn remove(&self, path: &Path) -> Result<()> {
         let reservation = Reservation::acquire(&self.root, path)?;
         if path.try_exists()? {
-            reservation.verify(path)?;
+            let checkout = same_file::Handle::from_path(path)?;
+            reservation.verify(path, &checkout)?;
+            reservation.check_checkout(&checkout)?;
             remove_directory(&self.root, path)?;
         }
         reservation.removed();
@@ -693,6 +722,9 @@ impl FallbackWorktreeBackend {
         create: impl Fn(&dyn WorktreeBackend) -> Result<PathBuf>,
     ) -> Result<PathBuf> {
         create(self.primary.as_ref()).or_else(|err| {
+            if matches!(err, HocketError::WorktreeOwnership(_)) {
+                return Err(err);
+            }
             tracing::warn!(error = %err, task = task_id, "primary worktree backend failed, using fallback");
             create(self.fallback.as_ref()).map_err(|fallback| {
                 HocketError::Worktree(format!("primary failed ({err}), fallback failed ({fallback})"))
@@ -727,6 +759,7 @@ impl WorktreeBackend for FallbackWorktreeBackend {
     fn remove(&self, path: &Path) -> Result<()> {
         match self.primary.remove(path) {
             Ok(()) => Ok(()),
+            Err(err @ HocketError::WorktreeOwnership(_)) => Err(err),
             Err(err) => {
                 tracing::warn!(error = %err, path = %path.display(), "primary worktree backend failed, using fallback");
                 self.fallback.remove(path)
@@ -1032,6 +1065,56 @@ mod tests {
             }
             assert!(marker.exists());
         }
+    }
+
+    #[test]
+    fn rollback_requires_the_reserved_directory_even_for_an_unlocked_registration() {
+        if !git_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = init_repo(dir.path());
+        let source = GitSource::open(&repo, true).unwrap();
+        let common = &source.git_dir;
+        let backend = GitCliBackend::new(dir.path().join("trees")).unwrap();
+        let reservation = reserve(&backend.root, "task").unwrap();
+        let checkout = reservation.create_directory().unwrap();
+        let path = &reservation.path;
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                path.to_str().unwrap(),
+                "HEAD",
+            ],
+        )
+        .unwrap();
+        fs::write(path.join("keep"), "keep").unwrap();
+
+        // Simulate a different handle surviving the wait for the common lock.
+        let other = same_file::Handle::from_path(&repo).unwrap();
+        assert!(matches!(
+            backend.rollback(&source, common, &reservation, &other),
+            Err(HocketError::WorktreeOwnership(_))
+        ));
+        assert!(path.join("keep").is_file());
+        // A broken forward link must not hide an existing ownership marker.
+        let marker = registration(path).unwrap().join(".hocket-owner");
+        fs::write(&marker, "claimed").unwrap();
+        fs::write(path.join(".git"), "").unwrap();
+        assert!(matches!(
+            backend.rollback(&source, common, &reservation, &checkout),
+            Err(HocketError::WorktreeOwnership(_))
+        ));
+        assert!(path.join("keep").is_file());
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "claimed");
+        fs::remove_file(marker).unwrap();
+        backend
+            .rollback(&source, common, &reservation, &checkout)
+            .unwrap();
+        assert!(!path.exists());
     }
 
     #[test]

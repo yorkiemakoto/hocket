@@ -41,6 +41,9 @@ pub enum HocketError {
     /// Worktree creation or removal failed.
     #[error("worktree error: {0}")]
     Worktree(String),
+    /// Cleanup cannot prove ownership. Another backend must not try the path again.
+    #[error("worktree error: {0}")]
+    WorktreeOwnership(String),
     /// The submitted task spec is invalid.
     #[error("invalid task spec: {0}")]
     InvalidSpec(String),

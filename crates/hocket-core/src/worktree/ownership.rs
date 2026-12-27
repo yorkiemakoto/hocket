@@ -9,6 +9,36 @@ use super::{validate_path, HocketError, Result};
 pub(super) const STATE_DIR: &str = ".hocket-owners";
 const OWNER: &str = ".hocket-owner";
 
+// A valid .git file and both copies of a random token can survive a directory
+// replacement. Bind the token to the directory opened at creation as well.
+#[cfg(any(unix, windows))]
+fn directory_id(checkout: &Handle) -> Result<Vec<u8>> {
+    #[cfg(unix)]
+    let (device, file) = (checkout.dev(), checkout.ino());
+    #[cfg(windows)]
+    let (device, file) = {
+        let info = winapi_util::file::information(checkout.as_file())?;
+        (info.volume_serial_number(), info.file_index())
+    };
+    let mut id = Vec::from(device.to_le_bytes());
+    id.extend(file.to_le_bytes());
+    // Some filesystems recycle file numbers quickly. Include birth time
+    // when the filesystem supplies it, without relying on mutable mtime.
+    if let Ok(created) = checkout.as_file().metadata()?.created() {
+        if let Ok(timestamp) = created.duration_since(std::time::UNIX_EPOCH) {
+            id.extend(timestamp.as_nanos().to_le_bytes());
+        }
+    }
+    Ok(id)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn directory_id(_: &Handle) -> Result<Vec<u8>> {
+    Err(HocketError::Unsupported(
+        "no persistent directory identity on this platform".into(),
+    ))
+}
+
 // Git may delete the checkout itself during a failed add. Lock a separate
 // file for the whole attempt, including rollback, across backend instances.
 // The OS releases the lock on process exit. A successful add leaves its
@@ -72,39 +102,78 @@ impl Reservation {
     pub fn create_directory(&self) -> Result<Handle> {
         fs::create_dir(&self.path)?;
         Handle::from_path(&self.path).map_err(|err| {
-            super::rollback_error(err.into(), fs::remove_dir(&self.path).map_err(Into::into))
+            HocketError::WorktreeOwnership(format!(
+                "cannot identify the directory created at {}, preserving it: {err}",
+                self.path.display()
+            ))
         })
+    }
+
+    // Keep both handles open across waits, including the wait to roll back.
+    pub fn check_checkout(&self, checkout: &Handle) -> Result<()> {
+        if !self.state.symlink_metadata().is_ok_and(|m| m.is_file())
+            || !Handle::from_path(&self.state).is_ok_and(|current| current == self.handle)
+        {
+            return Err(HocketError::WorktreeOwnership(
+                "worktree reservation changed".into(),
+            ));
+        }
+        if !self.path.symlink_metadata().is_ok_and(|m| m.is_dir())
+            || !Handle::from_path(&self.path).is_ok_and(|current| current == *checkout)
+        {
+            return Err(HocketError::WorktreeOwnership(format!(
+                "cannot confirm original directory identity at {}, preserving checkout",
+                self.path.display()
+            )));
+        }
+        Ok(())
     }
 
     // A successful hook can replace a checkout with another fully linked
     // worktree. Valid links alone do not prove it is the one we reserved.
     pub fn record(&mut self, admin: &Path, checkout: &Handle) -> Result<()> {
-        check_checkout(&self.path, checkout)?;
-        let id = uuid::Uuid::new_v4();
-        fs::File::create_new(admin.join(OWNER))?.write_all(id.as_bytes())?;
+        self.check_checkout(checkout)?;
+        let mut token = uuid::Uuid::new_v4().as_bytes().to_vec();
+        token.extend(directory_id(checkout)?);
+        fs::File::create_new(admin.join(OWNER))?.write_all(&token)?;
         let mut file = self.handle.as_file();
         file.set_len(0)?;
-        file.write_all(id.as_bytes())?;
+        file.write_all(&token)?;
         self.keep = true;
         Ok(())
     }
 
-    pub fn verify_registration(&self, admin: &Path) -> Result<()> {
+    pub fn verify_registration(&self, admin: &Path, checkout: &Handle) -> Result<()> {
         // Waiting for the repository lock may have given an external Git
         // operation time to replace the checkout or change either link.
-        if registration(&self.path)? != admin {
-            return Err(HocketError::Worktree(
+        self.check_checkout(checkout)?;
+        if !registration(&self.path).is_ok_and(|current| current == admin) {
+            return Err(HocketError::WorktreeOwnership(
                 "worktree registration changed".into(),
             ));
         }
-        self.verify(admin)
+        self.verify(admin, checkout)
     }
 
-    pub fn verify(&self, admin: &Path) -> Result<()> {
-        let token = fs::read(&self.state)?;
-        if token.len() != 16 || token != fs::read(admin.join(OWNER))? {
-            return Err(HocketError::Worktree(format!(
+    pub fn verify(&self, admin: &Path, checkout: &Handle) -> Result<()> {
+        let token = fs::read(&self.state).map_err(|err| {
+            HocketError::WorktreeOwnership(format!(
+                "cannot verify ownership of {}: {err}",
+                self.path.display()
+            ))
+        })?;
+        let owner = admin.join(OWNER);
+        if !owner.symlink_metadata().is_ok_and(|m| m.is_file())
+            || !fs::read(owner).is_ok_and(|bytes| bytes == token)
+        {
+            return Err(HocketError::WorktreeOwnership(format!(
                 "{} changed ownership",
+                self.path.display()
+            )));
+        }
+        if !directory_id(checkout).is_ok_and(|id| token.get(16..) == Some(id.as_slice())) {
+            return Err(HocketError::WorktreeOwnership(format!(
+                "{} has missing or mismatched directory identity, preserving checkout",
                 self.path.display()
             )));
         }
@@ -116,14 +185,49 @@ impl Reservation {
     }
 }
 
-pub(super) fn check_checkout(path: &Path, checkout: &Handle) -> Result<()> {
-    if !path.symlink_metadata()?.is_dir() || Handle::from_path(path)? != *checkout {
-        return Err(HocketError::Worktree(format!(
-            "{} was replaced",
-            path.display()
-        )));
+// Before record() succeeds we own only our reserved directory. A marker
+// already in the private directory cannot be assumed to belong to this add.
+pub(super) fn check_unclaimed(admin: &Path) -> Result<()> {
+    match admin.join(OWNER).symlink_metadata() {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        _ => Err(HocketError::WorktreeOwnership(format!(
+            "cannot confirm unclaimed registration at {}",
+            admin.display()
+        ))),
     }
-    Ok(())
+}
+
+// A failed CLI hook may have removed or damaged .git. Find the private
+// directory from the source side so we still check its ownership marker.
+pub(super) fn check_rollback_registration(common: &Path, path: &Path) -> Result<()> {
+    let ambiguous = || {
+        HocketError::WorktreeOwnership(format!(
+            "cannot confirm a unique registration for {}",
+            path.display()
+        ))
+    };
+    let mut found = None;
+    for entry in fs::read_dir(common.join("worktrees"))? {
+        let admin = entry?.path();
+        let Some(Ok(link)) =
+            gix::discover::path::from_plain_file_relative_to_file(&admin.join("gitdir"))
+        else {
+            continue;
+        };
+        if link.file_name() != Some(".git".as_ref())
+            || link.parent().and_then(|p| p.canonicalize().ok()).as_deref() != Some(path)
+        {
+            continue;
+        }
+        if found.replace(admin).is_some() {
+            return Err(ambiguous());
+        }
+    }
+    let admin = found.ok_or_else(ambiguous)?;
+    if registration(path).is_ok_and(|current| current != admin) {
+        return Err(ambiguous());
+    }
+    check_unclaimed(&admin)
 }
 
 impl Drop for Reservation {

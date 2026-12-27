@@ -107,12 +107,20 @@ hook can wait for another task in the same repository. Hocket keeps the
 task reservation and takes the common lock again for rollback. Unrelated
 repositories and task commands can still run concurrently.
 
-The file retains a random ID after creation. Hocket writes the same ID to
-`.hocket-owner` in the linked worktree's private Git directory, or inside the
-task directory for the plain backend. Removal checks both IDs and, for Git,
-the links in both directions. This also works after a daemon restart. If a
-worktree was created before these markers existed, or its metadata is missing
-or inconsistent, Hocket leaves it for manual inspection and cleanup.
+After creation the file retains a random ID and the identity of the directory
+Hocket opened. A matching record goes into `.hocket-owner` in the linked
+worktree's private Git directory, or inside the plain task directory.
+The record uses the device and inode on Unix, the volume and file index on
+Windows, and the creation time when available. File numbers can be reused,
+and some filesystems can change them across mounts.
+
+Removal keeps a directory handle open while waiting for the repository lock.
+It checks the handle, both records and, for Git, the links in both directions.
+An ownership mismatch stops fallback. This also protects fresh backends after a
+restart. Older records containing only a random ID lack directory identity.
+Hocket leaves these and inconsistent checkouts for manual inspection and
+cleanup. These checks cannot prevent an external process from changing files
+between verification and deletion.
 
 ## Command execution
 
