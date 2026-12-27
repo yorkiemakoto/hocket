@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="394" viewBox="0 0 680 394"
+     role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, sans-serif"
+     font-size="21" fill="#172f48">
+  <title id="title">Unfinished repairs and Git checks at each interval</title>
+  <desc id="desc">64 simulated sessions and six slot pairs. At 2.5, 5, 7.5 and
+    10 seconds the candidate had 0, 1, 0 and 0 unfinished jobs. The baseline
+    had 46, 69, 82 and 122. Narrow-lock asyncio had 52, 69, 96 and 134.
+    The full-lock run failed its cleanup check and is omitted.</desc>
+  <rect x="1" y="1" width="678" height="392" rx="20" fill="#f5f8fc" stroke="#c2cfdd" stroke-width="2"/>
+  <text x="24" y="42" font-size="27" font-weight="bold">Unfinished jobs</text>
+  <text x="656" y="42" text-anchor="end" fill="#395570">64 sessions · 6 pairs</text>
+  <path d="M24 62H656" stroke="#c2cfdd" stroke-width="2"/>
+  <!-- repair-sessions.csv, 64 sessions and six pairs. x = 82 + (t - 2.5) * 48, y = 315 - jobs * 1.6. -->
+  <path d="M82 91H442M82 155H442M82 235H442M82 315H442" fill="none" stroke="#c2cfdd" stroke-width="1.5"/>
+  <g fill="#395570">
+    <g text-anchor="end">
+      <text x="66" y="98">140</text><text x="66" y="162">100</text>
+      <text x="66" y="242">50</text><text x="66" y="322">0</text>
+    </g>
+    <g text-anchor="middle">
+      <text x="82" y="366">2.5 s</text><text x="202" y="366">5 s</text>
+      <text x="322" y="366">7.5 s</text><text x="442" y="366">10 s</text>
+    </g>
+  </g>
+  <g fill="none" stroke-width="4" stroke-linejoin="round">
+    <path d="M82 231.8L202 204.6 322 161.4 442 100.6" stroke="#5749a5"/>
+    <path d="M82 241.4L202 204.6 322 183.8 442 119.8" stroke="#395570" stroke-dasharray="9 5"/>
+    <path d="M82 315L202 313.4 322 315 442 315" stroke="#006e61"/>
+  </g>
+  <g fill="#5749a5">
+    <circle cx="82" cy="231.8" r="6"/><circle cx="202" cy="204.6" r="8"/>
+    <circle cx="322" cy="161.4" r="6"/><circle cx="442" cy="100.6" r="6"/>
+    <text x="462" y="100" font-weight="bold">asyncio · 134</text>
+    <text x="462" y="124">narrow lock</text>
+  </g>
+  <g fill="#395570">
+    <path d="M76 235.4h12v12H76z M316 177.8h12v12h-12z M436 113.8h12v12h-12z"/>
+    <rect x="198" y="200.6" width="8" height="8" fill="#fff"/>
+    <path d="M446 124L463 165H477" fill="none" stroke="#395570" stroke-width="2"/>
+    <text x="484" y="172" font-weight="bold">Baseline · 122</text>
+  </g>
+  <g fill="#006e61">
+    <path d="M82 306l9 9-9 9-9-9z M202 304.4l9 9-9 9-9-9z M322 306l9 9-9 9-9-9z M442 306l9 9-9 9-9-9z"/>
+    <text x="462" y="322" font-weight="bold">Candidate · 0</text>
+  </g>
+</svg>

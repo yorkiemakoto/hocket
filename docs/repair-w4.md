@@ -6,10 +6,13 @@ to [candidate #39](https://github.com/yorkiemakoto/hocket/commit/cebe20a1413f133
 reduced anonymous busy Git p95 from **2,268.903 to 97.623 ms**. Native
 asyncio with guarded Git CLI worktrees measured **468.799 ms**.
 
-**#39 is a separate candidate build.** [Main at `d9b36ed`](https://github.com/yorkiemakoto/hocket/commit/d9b36ed3cba13399e192acb524c06190207cb011)
+**These are historical builds.** [Main at `d9b36ed`](https://github.com/yorkiemakoto/hocket/commit/d9b36ed3cba13399e192acb524c06190207cb011)
 includes #37 and #38 but lacks the #39 changes. The timings above
-apply only to the pinned builds. This SDK and benchmark PR supplies no
-daemon changes. The [eight-repair SDK example](../sdk/python/README.md#repair-a-local-fixture-offline)
+apply only to the pinned builds. The [64-session replay](repair-sessions.md)
+uses a different baseline, a client-side model wait and a fixed arrival
+window. Its results are reported separately.
+
+The [eight-repair SDK example](../sdk/python/README.md#repair-a-local-fixture-offline)
 is a functional check and needs no archived data.
 
 ![Scheduled Git p95 exceeded one second on the original auto build in all four rounds. Both new auto configurations and asyncio passed in all four.](repair-w4/scheduled.svg)
@@ -92,6 +95,5 @@ This reads saved records without starting a daemon or replaying a workload.
 ```
 
 Expect 35,984 planned stages and a match for every checksum. A shallow
-checkout may lack the commit. Removing the archives shrinks the current
-tree and PR diff. Git history still contains the blobs. Use a squash merge
-to keep the intermediate commits out of main's ancestry.
+checkout may lack the commit. The linked snapshot preserves the original
+data and matching verifier together.

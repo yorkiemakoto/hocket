@@ -2,7 +2,12 @@
 
 [Waiting for a model](#waiting-for-a-model) · [Worktree latency](#worktree-latency) · [Other scenarios](#other-scenarios) · [Reproduce](#reproduce)
 
-These measurements come from one [full release run](https://github.com/yorkiemakoto/hocket/actions/runs/51965956543)
+For end-to-end behavior with real Git commands and replayed answers,
+see [64 concurrent sessions](repair-sessions.md) and the
+[1,024-repair batch](repair-w4.md). The former checks progress every
+2.5 seconds. The latter times short Git checks in a shared client queue.
+
+The measurements below come from one [full release run](https://github.com/yorkiemakoto/hocket/actions/runs/51965956543)
 of `hocket-bench` on a GitHub-hosted runner. The suite calls the in-memory
 scheduler directly. It excludes HTTP, SQLite and real model traffic.
 
