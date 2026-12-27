@@ -68,8 +68,8 @@ checks per round and all work verified and cleaned up.
 | 6 | 4 | asyncio Git CLI | Call | 118 / 359 / 462 | 419 | 144 | 160 / 160 | 12.98 | 78.32 |
 | 7 | 1 | asyncio Git CLI | Call | 115 / 355 / 397 | 394 | 141 | 160 / 160 | 12.99 | 78.20 |
 | 8 | 1 | SDK auto | Call | 168 / 1,382 / 1,653 | 1,572 | 800 | 134 / 134 | 9.26 | 109.99 |
-| 9 | 1 | asyncio empty | Call | 63 / 81 / 94 | 82 | 75 | 160 / 160 | 22.16 | 45.56 |
-| 10 | 1 | asyncio Git CLI | Batch | 697 / ∞ / ∞ | 734 | ∞ | 88 / 88 | — | 840 missing |
+| 9 | 1 | asyncio empty | Call | 63 / 81 / 94 | 82 | 75 | 160 / 160 | 22.17 | 45.56 |
+| 10 | 1 | asyncio Git CLI | Batch | 697 / ∞ / ∞ | 734 | ∞ | 88 / 88 | — | 840 missing entries |
 
 [Phase CSV](repair-paired/phases.csv) gives nearest-rank p50/p95/p99 in µs
 to payload entry and verified completion from both clocks. Burst covers
@@ -134,11 +134,16 @@ exit code or stderr. The specific filesystem cause is unknown.
 - 1,319 of 2,249 planned stages reached the queue. 476 dispatched, 471
   verified and 1,773 never dispatched. No further dispatch followed the stop.
   Correct repairs were 179/1,024. The last observed first entry was 16.712190 s.
-  With 840 missing reads and 845 missing fixes, complete repair tails and
-  throughput are unavailable. Peak live count was 12, sampled RSS 38.19 MiB,
-  load 5.10–5.40 and minimum free space 13.37 GiB. No host limit fired.
-- Git 1–88 passed within one second. Git 89 had entry only, 90 and 91
-  reached the queue and 69 timed checks never arrived. Entry was 89/160
+  Of 1,024 reads, 184 entered and exited the payload and 181 verified.
+  That leaves 840 missing entries and 843 missing verifications. Fixes
+  had 179 entries and verifications, leaving 845 missing. Of those, 843
+  were never received, one queued and one dispatched without an entry.
+  Complete repair tails and throughput are unavailable. Peak live count
+  was 12, sampled RSS 38.19 MiB, load 5.10–5.40 and minimum free space
+  13.38 GiB. No host limit fired.
+- Git 1–88 passed within one second. Git 89 entered, exited
+  the payload and reached cleanup without verification. Checks 90 and 91
+  queued without dispatch. The other 69 had yet to arrive. Entry was 89/160
   under one second and completion 88/160. Both p95s are infinite. Digest
   was 22/40 within a second. The separate first check finished in 191.100 ms.
 - Across **all planned cells**, 20,712/80,964 stages and 9,395/36,864
@@ -149,9 +154,10 @@ exit code or stderr. The specific filesystem cause is unknown.
   coverage counts only. The 26 untouched cells account for 4,160 timed
   Git plans. Seeds 2 and 3 never ran. No retry, substitution or pooling.
 
-A future driver should record the failing Git operation, permit, exit
-status and sanitized failure category before joining other tasks. The
-next step is a small isolated overlap check before authorizing another run.
+The [separate small-sample diagnosis](repair-diagnosis.md) identifies the
+tasks holding both permits during Git 34, accounts for the batch time gap
+and tests registration overlap. The original cleanup and checkout stages
+overlapped. Their Git exit codes and exact process intervals remain unknown.
 
 ## Recheck offline
 

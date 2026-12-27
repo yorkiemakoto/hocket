@@ -126,6 +126,9 @@ installed SDK with a separately built daemon. In one four-source CallQueue
 round, busy Git p95 was **1,488 ms** on SDK auto and **359 ms** on native
 asyncio with Git CLI worktrees. A later single-source Git CLI control
 stopped with an error in cell 10 of 36. No group completed three rounds.
+[Separate 128-repair diagnostics](docs/repair-diagnosis.md) found that
+the temporary fixture’s Git identity affected auto fallback. They also
+recorded a concurrent Git CLI failure and tested a per-fixture gate.
 
 ### One command across runtimes
 

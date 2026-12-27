@@ -246,6 +246,53 @@ class ClientEvidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "installed SDK hash mismatch"):
             audit.inputs(meta)
 
+    def test_actual_interrupted_cli_requires_halt_cleanup_and_counters(self):
+        path = audit.ROOT/"docs/repair-paired/cell-10.json.gz"
+        original = json.loads(gzip.decompress(path.read_bytes()))
+        self.assertEqual(audit.loss(original, original["case"], self.history)["repairs"], 179)
+        for field in ("halt", "live_after_join", "git_add", "git_remove"):
+            changed = copy.deepcopy(original)
+            del changed["audit"][field]
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                audit.loss(changed, changed["case"], self.history)
+
+    def test_cli_journal_requires_one_complete_success_per_permit(self):
+        folder = audit.ROOT/"docs/repair-diagnosis/exploration"
+        data = json.loads(gzip.decompress((folder/"prefix-sample-1.json.gz").read_bytes()))
+        audit.check_paired(data, data["case"], self.history, owners=True)
+        for bad in (False, None, 1):
+            d = copy.deepcopy(data)
+            d["audit"]["operations"][0]["code"] = bad
+            with self.assertRaises(ValueError):
+                audit.check_paired(d, d["case"], self.history, owners=True)
+        data["audit"]["operations"].pop()
+        with self.assertRaises(ValueError):
+            audit.check_paired(data, data["case"], self.history, owners=True)
+
+    def test_unlocked_failure_and_cancelled_peer_keep_their_denominators(self):
+        path = audit.ROOT/"docs/repair-diagnosis/exploration/prefix-sample-3.json.gz"
+        data = json.loads(gzip.decompress(path.read_bytes()))
+        rows = {i: dict(zip(data["keys"], r)) for i, r in enumerate(data["rows"])}
+        loss = audit.loss(data, data["case"], self.history)
+        counts = loss["stages"]
+        self.assertEqual((counts["planned"], counts["sent"], counts["verified"]), (327, 291, 283))
+        audit.operations(data, rows, guarded=False)
+        with self.assertRaisesRegex(ValueError, "registry overlap"):
+            audit.operations(data, rows)
+        events = data["audit"]["operations"]
+        failure, = [op for op in events if op["error"] == "ValueError"]
+        peer, = failure["at_failure"]
+        cancelled = events[peer-1]
+        self.assertEqual((failure["op"], failure["code"], failure["git"]), ("add", 128, ["commondir"]))
+        self.assertEqual((cancelled["error"], cancelled["code"]), ("CancelledError", None))
+        cancelled["code"] = 0
+        with self.assertRaises(ValueError):
+            audit.operations(data, rows, guarded=False)
+        cancelled["code"] = None
+        failure["failed_us"] = data["audit"]["halt"]["us"]+1
+        with self.assertRaisesRegex(ValueError, "late failure report"):
+            audit.operations(data, rows, guarded=False)
+
     def test_registered_orders_are_balanced(self):
         order = audit.cases("full")
         self.assertEqual(len(order), 22)

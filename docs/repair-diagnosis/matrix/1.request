@@ -1,0 +1,1 @@
+{"source": "def fee(grams):\n    \"\"\"Only parcels over 2 kg incur a surcharge.\"\"\"\n    return 300 if grams >= 2000 else 0\n", "failure": [2000, 0, 300], "instruction": "Fix the fee boundary. Choose strict or inclusive."}
