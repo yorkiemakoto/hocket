@@ -99,9 +99,13 @@ the attempted destination. On Unix, both Git backends lock the common Git
 directory when registering or removing worktrees. This keeps Hocket tasks
 using the same repository from scanning a sibling's partially written links.
 On other platforms this coordination is process-local. The gix backend releases
-the lock before checking out files. The Git CLI registers and checks out in
-one command, so it holds the lock through that command and any rollback.
-Unrelated repositories and task commands can still run concurrently.
+the lock before checking out files. The CLI backend runs a single native
+`git worktree add`. While Git is running, Hocket checks for both worktree
+links and a readable `commondir` pointing to the source repository. Once
+those are in place, Hocket releases the common lock so a `post-checkout`
+hook can wait for another task in the same repository. Hocket keeps the
+task reservation and takes the common lock again for rollback. Unrelated
+repositories and task commands can still run concurrently.
 
 The file retains a random ID after creation. Hocket writes the same ID to
 `.hocket-owner` in the linked worktree's private Git directory, or inside the

@@ -349,6 +349,62 @@ fn install_hook(repo: &Path, script: &str) {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn post_checkout_can_wait_for_another_task_in_the_same_repo() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    let first = git(&repo, &["rev-parse", "HEAD"]);
+    fs::write(repo.join("README.md"), "second").unwrap();
+    git(&repo, &["commit", "-am", "second"]);
+    let root = dir.path().join("tasks");
+    let other = init_repo(&dir.path().join("other"));
+    let cli = GitCliBackend::new(&root).unwrap();
+    let gix = GixBackend::new(&root).unwrap();
+    install_hook(
+        &repo,
+        r#"
+        test "$(git rev-parse HEAD)" = "$2"
+        git diff --cached --quiet HEAD --
+        test "$(cat README.md)" = hocket
+        echo "$@" >> ../calls
+        i=0
+        while ! test -f ../ready; do
+            i=$((i+1))
+            test "$i" -lt 200 || { echo "inner task blocked" >&2; exit 1; }
+            sleep 0.02
+        done
+        "#,
+    );
+    let source = repo.clone();
+    let outer = tokio::task::spawn_blocking(move || cli.create(&source, "HEAD~1", "outer"));
+    common::wait_until(
+        || root.join("calls").exists() || outer.is_finished(),
+        common::WAIT,
+        "post-checkout",
+    )
+    .await;
+    for source in [&other, &repo] {
+        let inner = gix.create(source, "HEAD", "inner").unwrap();
+        gix.remove(&inner).unwrap();
+    }
+    fs::write(root.join("ready"), "").unwrap();
+    let path = outer.await.unwrap().unwrap();
+    let id = first.trim();
+    assert_eq!(
+        fs::read_to_string(root.join("calls")).unwrap(),
+        format!("{} {id} 1\n", "0".repeat(id.len()))
+    );
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), first);
+    assert!(git(&path, &["status", "--porcelain"]).is_empty());
+    gix.remove(&path).unwrap();
+    assert!(registrations(&repo).is_empty());
+    assert!(registrations(&other).is_empty());
+}
+
+#[cfg(unix)]
 #[test]
 fn successful_hook_cannot_claim_a_replacement_checkout() {
     if !git_available() {
@@ -398,8 +454,9 @@ fn failed_checkout_rolls_back_before_fallback() {
     // Git returns the hook's failure after registering and populating the checkout.
     let primary = Arc::new(GitCliBackend::new(&root).unwrap());
     for action in [":", "rm -f .git", ": > .git"] {
-        install_hook(&repo, &format!("{action}\nexit 1"));
-        assert!(primary.create(&repo, "HEAD", "task").is_err());
+        install_hook(&repo, &format!("{action}\necho rejected >&2\nexit 1"));
+        let err = primary.create(&repo, "HEAD", "task").unwrap_err();
+        assert!(err.to_string().contains("rejected"), "{err}");
         assert!(
             !root.join("task").exists(),
             "hook left a directory after {action}"

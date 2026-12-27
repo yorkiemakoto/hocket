@@ -509,26 +509,26 @@ impl GitCliBackend {
         let commit = source.resolve(base_ref).map_err(provisioning_error)?;
         let mut reservation = reserve(&self.root, task_id)?;
         let destination = reservation.path.clone();
-        // Unlike gix, the CLI registers and checks out in one command. Keep
-        // the lock through any rollback, which also lists and removes entries.
-        let _guard = lock_registrations(&common_git_dir(&source.git_dir)?)?;
+        let common = common_git_dir(&source.git_dir)?.canonicalize()?;
+        let mut guard = Some(lock_registrations(&common)?);
         let checkout = reservation.create_directory()?;
         // One --force reclaims a missing registration at this exact path
         // while preserving locks and unrelated worktrees.
-        let result = source
-            .command()
+        let mut command = source.command();
+        command
             .args(["worktree", "add", "--detach", "--force", "--"])
             .arg(&destination)
-            .arg(commit.to_string())
-            .output();
+            .arg(commit.to_string());
+        let result = run_git_add(command, &destination, &common, || drop(guard.take()));
         let add = check_git(result, "worktree add")
             .and_then(|()| registration(&destination))
             .and_then(|admin| reservation.record(&admin, &checkout));
         if let Err(err) = add {
-            return Err(rollback_error(
-                err,
-                self.rollback(&source, &destination, &checkout),
-            ));
+            let cleanup = guard
+                .map(Ok)
+                .unwrap_or_else(|| lock_registrations(&common))
+                .and_then(|_guard| self.rollback(&source, &destination, &checkout));
+            return Err(rollback_error(err, cleanup));
         }
         Ok(destination)
     }
@@ -560,6 +560,43 @@ impl GitCliBackend {
             _ => Ok(()),
         }
     }
+}
+
+// Keep Git's own checkout and hooks in one invocation. A hook can synchronously
+// wait for another task in this repository, so release the registration lock
+// as soon as both links and the shared directory are readable. Keep the task
+// reservation until Git exits and ownership has been recorded or rolled back.
+fn run_git_add(
+    mut command: Command,
+    path: &Path,
+    common: &Path,
+    unlock: impl FnOnce(),
+) -> std::io::Result<std::process::Output> {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    use std::time::Duration;
+
+    std::thread::scope(|scope| {
+        let (done, pending) = channel::<()>();
+        // Drain both pipes even if Git fails before publishing any links.
+        let git = std::thread::Builder::new().spawn_scoped(scope, move || {
+            let output = command.output();
+            drop(done);
+            output
+        })?;
+        // Check only while the single add is running, never repeat the command.
+        while let Err(RecvTimeoutError::Timeout) = pending.recv_timeout(Duration::from_millis(2)) {
+            if registration(path).is_ok_and(|admin| {
+                common_git_dir(&admin)
+                    .and_then(fs::canonicalize)
+                    .is_ok_and(|dir| dir == common)
+            }) {
+                unlock();
+                break;
+            }
+        }
+        git.join()
+            .map_err(|_| std::io::Error::other("git worktree add worker panicked"))?
+    })
 }
 
 // Each porcelain -z record ends in an empty field. Compare path bytes to
