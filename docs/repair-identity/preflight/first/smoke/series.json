@@ -1,0 +1,130 @@
+{
+  "driver_commit": "e9b21ab05a03ab4ddc1a1c97cab4921f60c2baf0",
+  "runtime_commit": "951dd219bc64ea2e52caff4ff9a931ccc09cce4b",
+  "protocol_commit": "a3b7edd64b1afc1c86c58fbb1e35cd6d28c434d5",
+  "daemon": "0846dc308338e841b0f1a82ab775571b63522a5116e7343435319d0737a892af",
+  "runtime_version": "hocketd 0.1.0",
+  "driver": "3.12.16",
+  "payload": "3.9.6",
+  "installed": {
+    "files": {
+      "__init__.py": "47f422f4d845df8b337fa609ea8d297148298f73be359065e6ad1308c9041694",
+      "admission.py": "b2694bb97b6864f424ff95f0be8c48e773ee77a672b35ebcb4e66dd0f65c2a8d",
+      "batches.py": "e195284edb6493c15cccc75d9e6cc503d49257b7370a7f9c1aa2bdebde639c0c",
+      "call_queue.py": "75e933049d15b28eb765bceb55126be51728d007c6bd1c79287245f9d4c7cdfd",
+      "client.py": "680a8df408c09de5fa2f0a0a76aaac1eec4fc899cd14971e1c0d7df5a4cb857f",
+      "models.py": "2ebf03036ee0c5c4743cc10139c0961205e1eddcdd353170646a28c769f80362"
+    },
+    "versions": {
+      "hocket-sdk": "0.1.0",
+      "httpx": "0.29.0",
+      "httpx-sse": "0.4.3",
+      "httpcore": "1.0.9",
+      "anyio": "4.16.0",
+      "h11": "0.16.0",
+      "certifi": "2026.11.20",
+      "idna": "3.22",
+      "typing-extensions": "4.16.0"
+    }
+  },
+  "system": "Darwin",
+  "cpu": 12,
+  "kernel": "27.0.0",
+  "machine": "arm64",
+  "git": "git version 2.54.0 (Apple Git-157)",
+  "inputs": {
+    "scripts/bench/repair/client/IDENTITY.md": "56a07a75d863ec23f0289ababc07113b8e686e22dbeac5f30e7fd2c470365601",
+    "scripts/bench/repair/client/identity.sh": "5439a0d90faab4a6f725a9d4ea7c4dad3d508a6be2d7ee3888d9f1ed900720ad",
+    "scripts/bench/repair/client/identity_run.py": "e8443e592be2ca893651e500a14a2bb4a4ca7ccb22fd30c8e7bc70a86e09ac64",
+    "scripts/bench/repair/client/identity_plan.py": "a4efe23dc07238d13e54708b12627e396676b4543e9268332e242cb46a6a88ed",
+    "scripts/bench/repair/client/series.py": "e0e5e5aa0132e0ee83c15386cb72855424a5171829e5a46efe7fc4583f3c9e98",
+    "scripts/bench/repair/client/measure.py": "82b2993b96b1b518be82089f6e8f58bbd39fce871d9f8893d10157110cf28769",
+    "scripts/bench/repair/client/verify.py": "138719dc2ca8e3908d65dbbc9797831e6291e98109d45e14d819fd3cca3369cd",
+    "scripts/bench/repair/client/pairing.py": "f10de3fb22354bd8da45f3fad4f663c0824039a88aec35bcc717b0fd3263109b",
+    "scripts/bench/repair/client/PAIRED.md": "27877184453e29851321c9c9ac7858377d5b8db943f2417e9c5cfc80ea674600",
+    "scripts/bench/repair/protocol.py": "635dcfd09b9cddf0c654f02fa3cf8b83b20c90ccebb0f8dc313cd49840f0019e",
+    "scripts/bench/repair/run.py": "3e57043be73cbac8bc0134d6c74a49dc11bd825c9dbdb764c53a13e628d0e937",
+    "scripts/bench/repair/daemon.py": "ed2ddb68327a49516417b59fc7e0125f7818077c81026ae42c02ffc2ad36f7f0",
+    "scripts/bench/repair/audit.py": "22cb7ee78603002b334f5f91da5d865c255784dc87ed7eb33c5c24ff9cd395c2",
+    "scripts/bench/repair/fair/trial.py": "dc7dc291cfbb3ad64eae4475c945d9b2c928a1e48f0003496a7f1f76302315a1",
+    "scripts/bench/repair/fair/payload.py": "10060df287961aa3afdee178ccd671ab004f61fd73c76d004902b75f06e58c5e",
+    "scripts/bench/repair/fixture/shipping.py": "682b13186d8c86729a59c2548ec6a709512c4eb69dd767f6646bb507a722009c",
+    "scripts/bench/repair/fixture/oversize.py": "7c81ade8c4ccdde0127127a7e2d3a5b75eb86826c9704147ea91a97fd7187e3f",
+    "scripts/bench/repair/fixture/regression.py": "72556d0e20dbe454b3951134d730ff136ce7dc20c86dcb02b55c4ed89480c116",
+    "sdk/python/examples/repair_executor.py": "1003ba334af18afacd4cc0e74865305146f1652a7c1c35d22f17b5010214493d",
+    "docs/repair-paired/build.txt": "51357cbe4378257da8b44152cd66b2e9da9ccaaeb137d2ff08db2236d1a3d1b1",
+    "docs/deepseek-intervals.jsonl": "f3110d6b09478bfb724840d7ceb555f03f544069e127832396138bd0611df6d3",
+    "sdk/python/pyproject.toml": "e771cddfbaad49b654c3e2401477ad3460f6d0f9a94933b7512b235389ddaff0",
+    "sdk/python/src/hocket/__init__.py": "47f422f4d845df8b337fa609ea8d297148298f73be359065e6ad1308c9041694",
+    "sdk/python/src/hocket/admission.py": "b2694bb97b6864f424ff95f0be8c48e773ee77a672b35ebcb4e66dd0f65c2a8d",
+    "sdk/python/src/hocket/batches.py": "e195284edb6493c15cccc75d9e6cc503d49257b7370a7f9c1aa2bdebde639c0c",
+    "sdk/python/src/hocket/call_queue.py": "75e933049d15b28eb765bceb55126be51728d007c6bd1c79287245f9d4c7cdfd",
+    "sdk/python/src/hocket/client.py": "680a8df408c09de5fa2f0a0a76aaac1eec4fc899cd14971e1c0d7df5a4cb857f",
+    "sdk/python/src/hocket/models.py": "2ebf03036ee0c5c4743cc10139c0961205e1eddcdd353170646a28c769f80362"
+  },
+  "mode": "smoke",
+  "plan": [
+    {
+      "arm": "A",
+      "case": [
+        "g",
+        8,
+        0,
+        4
+      ],
+      "identity": false
+    },
+    {
+      "arm": "B",
+      "case": [
+        "d",
+        8,
+        0,
+        4
+      ],
+      "identity": false
+    },
+    {
+      "arm": "D",
+      "case": [
+        "d",
+        8,
+        0,
+        4
+      ],
+      "identity": true
+    },
+    {
+      "arm": "C",
+      "case": [
+        "g",
+        8,
+        0,
+        4
+      ],
+      "identity": true
+    }
+  ],
+  "order": [
+    {
+      "index": 1,
+      "arm": "A",
+      "outcome": "invalid-evidence",
+      "guards": [
+        {
+          "total": 245.3,
+          "top": 97.4,
+          "builds": 0,
+          "load": 2.46435546875,
+          "free": 14265171968
+        }
+      ],
+      "start": 1798337204826880000,
+      "end": 1798337207246193000,
+      "file": "cell-01.json.gz",
+      "sha256": "a791366914f1f1939f89ab8bc5671ff8695765f23ebd6a7cb8c588ef3b62f61f",
+      "error": "ValueError"
+    }
+  ],
+  "state": "stopped"
+}

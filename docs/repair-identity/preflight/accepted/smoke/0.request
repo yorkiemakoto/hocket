@@ -1,0 +1,1 @@
+{"source": "def fee(cents):\n    \"\"\"Orders of 50 dollars or more ship free.\"\"\"\n    return 0 if cents > 5000 else 499\n", "failure": [5000, 0, 499], "instruction": "Fix the fee boundary. Choose strict or inclusive."}

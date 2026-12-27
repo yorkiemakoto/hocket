@@ -82,6 +82,16 @@ In a [follow-up with a separate runtime](../../docs/repair-paired.md),
 the three completed SDK auto cells exceeded the one-second p95 target.
 A Git CLI control later stopped the series before the second seed.
 
+The [four-source identity experiment](../../docs/repair-identity.md)
+uses the optional `CallQueue` and a separately built daemon. In all four
+1,024-repair blocks SDK auto missed one second without a committer
+and passed with the temporary fixture's local identity. Its pooled
+scheduled Git p95 was 2,163 ms and 96 ms respectively. The guarded
+asyncio Git CLI control measured 495 ms and 430 ms. The experiment
+changes only disposable fixtures and never writes global Git settings.
+[Check the evidence offline or try the small controls](../../docs/repair-identity.md#read-or-reproduce)
+before interpreting these results for another repository.
+
 The coordinator stops new sends on the first observed failure. Requests
 already sent can remain unconfirmed. Local cancellation does not cancel
 a server task. The [two historical extra sends](../../docs/repair-client.md#two-sends-after-observed-failure)

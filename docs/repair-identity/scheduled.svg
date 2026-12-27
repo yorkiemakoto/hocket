@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 930 602" role="img">
+<title>Busy Git scheduled completion p95 by seed in milliseconds</title>
+<rect width="930" height="602" fill="#fff"/>
+<g font-family="Arial, sans-serif" fill="#192c3d" font-size="15">
+<text x="20" y="29" font-size="21" font-weight="bold">Busy Git p95, scheduled to verified (ms)</text>
+<text x="20" y="54">1,024 repairs per cell · four mixed sources · lower is faster · strict target under 1,000 ms</text>
+<path d="M249.00 96v472" stroke="#d6dee5" stroke-dasharray="4 3"/>
+<text x="249.00" y="87" text-anchor="middle">0</text>
+<path d="M362.00 96v472" stroke="#d6dee5" stroke-dasharray="4 3"/>
+<text x="362.00" y="87" text-anchor="middle">500</text>
+<path d="M475.00 96v472" stroke="#282d35" stroke-dasharray="4 3"/>
+<text x="475.00" y="87" text-anchor="middle">1,000</text>
+<path d="M588.00 96v472" stroke="#d6dee5" stroke-dasharray="4 3"/>
+<text x="588.00" y="87" text-anchor="middle">1,500</text>
+<path d="M701.00 96v472" stroke="#d6dee5" stroke-dasharray="4 3"/>
+<text x="701.00" y="87" text-anchor="middle">2,000</text>
+<path d="M814.00 96v472" stroke="#d6dee5" stroke-dasharray="4 3"/>
+<text x="814.00" y="87" text-anchor="middle">2,500</text>
+<text x="20" y="117" font-weight="bold">Seed 1</text>
+<text x="20" y="141">ABDC</text>
+<text x="120" y="117">A   SDK absent</text>
+<rect x="249" y="105" width="485.64" height="14" fill="#a03929"/>
+<text x="742.64" y="117">2,148.858</text>
+<text x="120" y="142">B   CLI absent</text>
+<rect x="249" y="130" width="114.65" height="14" fill="#c47c16"/>
+<text x="371.65" y="142">507.309</text>
+<text x="120" y="167">C   SDK local</text>
+<rect x="249" y="155" width="21.28" height="14" fill="#116865"/>
+<text x="278.28" y="167">94.151</text>
+<text x="120" y="192">D   CLI local</text>
+<rect x="249" y="180" width="94.37" height="14" fill="#28619a"/>
+<text x="351.37" y="192">417.583</text>
+<path d="M20 213h886" stroke="#d6dee5"/>
+<text x="20" y="236" font-weight="bold">Seed 2</text>
+<text x="20" y="260">CDBA</text>
+<text x="120" y="236">A   SDK absent</text>
+<rect x="249" y="224" width="489.24" height="14" fill="#a03929"/>
+<text x="746.24" y="236">2,164.769</text>
+<text x="120" y="261">B   CLI absent</text>
+<rect x="249" y="249" width="88.44" height="14" fill="#c47c16"/>
+<text x="345.44" y="261">391.311</text>
+<text x="120" y="286">C   SDK local</text>
+<rect x="249" y="274" width="21.36" height="14" fill="#116865"/>
+<text x="278.36" y="286">94.504</text>
+<text x="120" y="311">D   CLI local</text>
+<rect x="249" y="299" width="77.96" height="14" fill="#28619a"/>
+<text x="334.96" y="311">344.934</text>
+<path d="M20 332h886" stroke="#d6dee5"/>
+<text x="20" y="355" font-weight="bold">Seed 3</text>
+<text x="20" y="379">BCAD</text>
+<text x="120" y="355">A   SDK absent</text>
+<rect x="249" y="343" width="496.95" height="14" fill="#a03929"/>
+<text x="753.95" y="355">2,198.882</text>
+<text x="120" y="380">B   CLI absent</text>
+<rect x="249" y="368" width="95.96" height="14" fill="#c47c16"/>
+<text x="352.96" y="380">424.613</text>
+<text x="120" y="405">C   SDK local</text>
+<rect x="249" y="393" width="21.70" height="14" fill="#116865"/>
+<text x="278.70" y="405">96.028</text>
+<text x="120" y="430">D   CLI local</text>
+<rect x="249" y="418" width="106.47" height="14" fill="#28619a"/>
+<text x="363.47" y="430">471.111</text>
+<path d="M20 451h886" stroke="#d6dee5"/>
+<text x="20" y="474" font-weight="bold">Seed 41004</text>
+<text x="20" y="498">DACB</text>
+<text x="120" y="474">A   SDK absent</text>
+<rect x="249" y="462" width="481.30" height="14" fill="#a03929"/>
+<text x="738.30" y="474">2,129.648</text>
+<text x="120" y="499">B   CLI absent</text>
+<rect x="249" y="487" width="131.90" height="14" fill="#c47c16"/>
+<text x="388.90" y="499">583.610</text>
+<text x="120" y="524">C   SDK local</text>
+<rect x="249" y="512" width="21.93" height="14" fill="#116865"/>
+<text x="278.93" y="524">97.015</text>
+<text x="120" y="549">D   CLI local</text>
+<rect x="249" y="537" width="105.96" height="14" fill="#28619a"/>
+<text x="362.96" y="549">468.854</text>
+<path d="M20 570h886" stroke="#d6dee5"/>
+<text x="20" y="590">Local = synthetic fixture identity. CLI holds each add/remove gate through process exit.</text>
+</g></svg>

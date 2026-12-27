@@ -130,6 +130,14 @@ stopped with an error in cell 10 of 36. No group completed three rounds.
 the temporary fixture’s Git identity affected auto fallback. They also
 recorded a concurrent Git CLI failure and tested a per-fixture gate.
 
+[Four matched 1,024-repair blocks](docs/repair-identity.md) kept that
+gate on native asyncio and used the installed SDK with the separate
+daemon build. Without a Git committer, scheduled busy Git p95 was
+**2,163 ms** on SDK auto and **495 ms** on asyncio. With a synthetic
+identity local to the fixture it was **96 ms** and **430 ms**. The SDK
+missed the one-second target in every anonymous block. This is a
+fixture configuration effect with different Git lock scopes.
+
 ### One command across runtimes
 
 On the same runner, a Hocket task took **7.1 ms** at p50 with a gix
