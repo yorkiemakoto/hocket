@@ -113,6 +113,9 @@ desktop and phone widths. Edit the HTML in `site/` and shared files under
 `site/assets/`. The Geist Latin variable font comes from
 [`@fontsource-variable/geist` 6.0.1](https://www.npmjs.com/package/@fontsource-variable/geist/v/6.0.1)
 under the [SIL Open Font License](site/assets/geist-license.txt).
+The roman and italic Libre Caslon Text faces come from
+[`@fontsource/libre-caslon-text` 6.0.0](https://www.npmjs.com/package/@fontsource/libre-caslon-text/v/6.0.0)
+under the [same license](site/assets/caslon-license.txt).
 
 Keep the benchmark text, [sources](docs/repair-sessions.md), timing CSVs and
 `site/llms.txt` aligned. The build reads the run summaries, checks links

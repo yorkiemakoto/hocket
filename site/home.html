@@ -1,68 +1,86 @@
-<div class="stage">
-  <div class="wrap hero">
-    <div class="intro">
-      <div class="eyebrow">Open source · Built in Rust</div>
-      <h1>One host.<br><span>Many agents.</span></h1>
-      <p>Hocket is an execution kernel for coding agents. Run tasks in separate Git worktrees, share CPU and I/O slots, and keep logs after cleanup.</p>
-      <div class="buttons">
-        <a class="button primary" href="#quickstart">Get started {{icon:arrow}}</a>
-        <a class="button" href="{{root}}docs/">{{icon:book}} Documentation</a>
-      </div>
+<div class="wrap overture">
+  <div class="intro">
+    <h1>Hocket</h1>
+    <p>A single-host execution kernel for coding agents. Each task gets its own Git worktree. Agents share a pool of CPU and I/O slots.</p>
+    <div class="actions">
+      <a class="start" href="#quickstart">Get started {{icon:arrow}}</a>
+      <a class="text-link" href="{{root}}docs/">Read the docs {{icon:out}}</a>
     </div>
-    <img class="kernel" src="{{root}}assets/kernel.svg" alt="" width="760" height="610" fetchpriority="high">
   </div>
+  <figure class="duet">
+    <div class="plate">
+      <img src="{{root}}assets/voices.webp" width="1536" height="1024" alt="A blackbird and a vermilion songbird trading calls on a musical staff" fetchpriority="high">
+      <svg viewBox="0 0 640 84" aria-hidden="true">
+        <path d="M0 15h640M0 28h640M0 41h640M0 54h640M0 67h640M1 15v52m632-52v52" stroke="currentColor"/>
+        <path d="M638 15v52" stroke="currentColor" stroke-width="4"/>
+        <defs><g id="note" fill="currentColor">
+          <ellipse rx="9" ry="5.5" transform="rotate(-23)"/>
+          <path d="M6.8-40h1.8V-2H6.8z"/>
+        </g></defs>
+        <use href="#note" x="26" y="54"/>
+        <use href="#note" x="58" y="41"/>
+        <path d="M33 14.5 66.5 1v7L33 22z" fill="currentColor"/>
+        <use href="#note" x="592" y="48" class="red"/>
+        <path d="M306 30h14v5h-14zM555 41h14v5h-14z" fill="currentColor"/>
+      </svg>
+    </div>
+    <figcaption>In a <a href="https://www.dictionary.com/browse/hocket">hocket</a>, one voice sings while another rests.</figcaption>
+  </figure>
 </div>
-<section class="wrap proof" aria-label="64-session benchmark results">
-  <dl class="metrics">
-    <div>
-      <dt><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Simulated sessions</dt>
-      <dd>64</dd>
+<section class="wrap movement" id="architecture">
+  <div class="movement-head">
+    <h2>Two tasks, <em>one slot pair</em></h2>
+    <button class="play" hidden>
+      <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
+        <path fill="currentColor" d="M6 3v18l14-9z"/>
+      </svg>
+      <span>Play example</span>
+    </button>
+  </div>
+  <div class="score" role="group" aria-label="Task handoff in three steps">
+    <div class="parts"><span>Task A</span><span class="red">Task B</span></div>
+    <div class="measures">
+      <div class="measure">
+        <span class="number">I</span>
+        <span class="job a">Run</span>
+        <span class="rest">Queued</span>
+      </div>
+      <div class="measure">
+        <span class="number">II</span>
+        <span class="rest">Mock wait</span>
+        <span class="job b">Run &amp; clean up</span>
+      </div>
+      <div class="measure">
+        <span class="number">III</span>
+        <span class="job a">Clean up</span>
+        <span class="rest">Done</span>
+      </div>
+      <div class="cursor" hidden></div>
     </div>
-    <div>
-      <dt><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg>Verified repairs</dt>
-      <dd>256</dd>
-    </div>
-    <div>
-      <dt><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>Steady Git p95</dt>
-      <dd>123<small>ms</small></dd>
-    </div>
-    <div>
-      <dt><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m3 7 9-4 9 4-9 4zM3 12l9 4 9-4M3 17l9 4 9-4"/></svg>Jobs left at 10s</dt>
-      <dd>0</dd>
-    </div>
-  </dl>
-  <div class="caption">
-    <span>10-second offline replay · One Mac · Six CPU and six I/O slots</span>
-    <a href="{{root}}benchmarks/">Explore benchmarks {{icon:arrow}}</a>
+  </div>
+  <div class="score-caption">
+    <p id="explanation" aria-live="polite">A gives up its CPU and I/O slots during a mock model wait. B can finish before A takes the slots back for cleanup.</p>
+    <a class="text-link" href="{{repo}}/blob/main/README.md#quickstart">Run this example {{icon:out}}</a>
   </div>
 </section>
-<section class="wrap section" id="architecture">
-  <div class="eyebrow">How it works</div>
-  <h2>What happens to a task?</h2>
-  <div class="flow">
-    <article>
-      <svg class="icon" viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="5" width="26" height="22" rx="4"/><path d="m9 12 4 4-4 4m8 0h6"/></svg>
-      <h3>Queue a command</h3>
-      <p>Point the CLI or an SDK at a local repository. The daemon puts the task in a FIFO queue until one CPU slot and one I/O slot are free.</p>
-    </article>
-    <article>
-      <svg class="icon" viewBox="0 0 32 32" aria-hidden="true"><circle cx="8" cy="7" r="3"/><circle cx="8" cy="25" r="3"/><circle cx="24" cy="7" r="3"/><path d="M8 10v12m0 0c0-10 16-2 16-12"/></svg>
-      <h3>Run in a worktree</h3>
-      <p>Hocket checks out the requested revision and runs the commands in order. Each task has its own files and a local home directory.</p>
-    </article>
-    <article>
-      <svg class="icon" viewBox="0 0 32 32" aria-hidden="true"><path d="M6 3h14l6 6v20H6zM19 3v7h7M11 16h10m-10 6h6"/></svg>
-      <h3>Inspect the result</h3>
-      <p>Follow status changes as they happen. After a successful run, Hocket removes the checkout by default and keeps stdout and stderr on disk.</p>
-    </article>
+<section class="wrap section split" id="performance">
+  <div>
+    <h2>64 sessions on one Mac</h2>
+    <p>In a ten-second offline replay, a Hocket candidate with six slot pairs finished 256 verified repairs and 25 Git checks. Every simulated session finished a repair in each 2.5-second interval.</p>
+    <a class="more" href="{{root}}benchmarks/">See the benchmark and its limits {{icon:arrow}}</a>
   </div>
-  <a class="more" href="{{root}}docs/#scheduling">How slots and model waits work {{icon:arrow}}</a>
+  <div>
+    <table>
+      <thead><tr><th>Slot pairs</th><th>Steady Git p95</th><th>Jobs left at 10s</th></tr></thead>
+      <tbody>{{summary}}</tbody>
+    </table>
+    <p class="note">Each row is one run. Host load varied. Model replies and waits were replayed.</p>
+  </div>
 </section>
 <section class="section band" id="quickstart">
   <div class="wrap split">
     <div>
-      <div class="eyebrow">Quickstart</div>
-      <h2>Run your first task.</h2>
+      <h2>Run your first task</h2>
       <p>Build from source on macOS or Linux with stable Rust, Cargo, a C compiler and Git. No model key required.</p>
       <p>Keep the daemon on loopback. Only run trusted code and clients. Anyone who can reach it can run commands as its user.</p>
       <a class="more" href="{{root}}docs/#clients">Use Python or JavaScript {{icon:arrow}}</a>
@@ -72,7 +90,6 @@
 </section>
 <section class="wrap section split" id="faq">
   <div>
-    <div class="eyebrow">FAQ</div>
     <h2>Common questions</h2>
   </div>
   <div class="questions">

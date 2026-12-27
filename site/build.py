@@ -1,5 +1,6 @@
 """Build Hocket's static GitHub Pages site and check its public links."""
 import csv
+import hashlib
 import json
 import re
 import shutil
@@ -47,7 +48,7 @@ def results():
     with (ROOT / "docs" / DATA[1]).open(encoding="utf-8") as file:
         rows = [r for r in csv.DictReader(file) if r["sessions"] == "64"]
     runs = {(r["backend"], r["slot_pairs"]): r for r in rows}
-    chart, backlog, controls = [], [], []
+    chart, backlog, controls, summary = [], [], [], []
     # Keep the claims in the prose tied to the reviewed measurements.
     for slots, latency, left in [("2", 2579, 119), ("4", 1264, 23), ("6", 123, 0)]:
         run = runs["candidate", slots]
@@ -57,6 +58,7 @@ def results():
                      f'<b style="--pct:{latency / 2579:.3%}"></b><span>{latency:,} ms</span></div>')
         cells = "".join(f'<td>{run["unfinished_" + t + "s"]}</td>' for t in ("2_5", "5", "7_5", "10"))
         passed = ' class="good"' if run["slo_pass"] == "true" else ""
+        summary.append(f'<tr{passed}><th scope="row">{slots}</th><td>{latency:,} ms</td><td>{left}</td></tr>')
         backlog.append(f'<tr{passed}><th scope="row">{slots}</th>{cells}'
                        f'<td>{run["sessions_progressing_every_interval"]}/64</td></tr>')
     for backend, name in [
@@ -68,7 +70,7 @@ def results():
         latency = f"{float(value):,.0f} ms" if value else "Unavailable"
         controls.append(f'<tr><th scope="row">{name}</th><td>{run["unfinished_10s"]}</td>'
                         f'<td>{latency}</td><td>{run["host_busy_pct"]}%</td></tr>')
-    return dict(chart="\n".join(chart), backlog="\n".join(backlog), controls="\n".join(controls))
+    return dict(summary="\n".join(summary), chart="\n".join(chart), backlog="\n".join(backlog), controls="\n".join(controls))
 
 
 def schema(page, title, description, url):
@@ -122,7 +124,7 @@ def check(pages):
                 target = OUT / relative.path
                 if target.is_dir():
                     target = target / "index.html"
-            elif full.startswith(REPO) or full.startswith("https://www.apache.org/"):
+            elif full.startswith(REPO) or full == "https://www.dictionary.com/browse/hocket":
                 continue
             else:
                 raise ValueError(f"Unexpected URL {full}")
@@ -135,6 +137,11 @@ def build():
     for name in DATA:
         shutil.copyfile(ROOT / "docs" / name, OUT / "data" / name)
     shutil.copytree(SITE / "assets", OUT / "assets", dirs_exist_ok=True, ignore=shutil.ignore_patterns(".*"))
+    # Refresh references when assets change, even under a cached project URL.
+    versions = {}
+    for filename in ("mark.svg", "share.jpg", "site.css", "site.js"):
+        digest = hashlib.sha256((OUT / "assets" / filename).read_bytes()).hexdigest()
+        versions["assets/" + filename] = "assets/" + filename + "?v=" + digest[:10]
     pages = {}
     for path, (name, title, description) in PAGES.items():
         root = "../" if path else "./"
@@ -143,10 +150,12 @@ def build():
                             ("benchmarks/", "Benchmarks"), ("docs/", "Docs")]:
             active = ' aria-current="page"' if dest == path else ""
             nav.append(f'<a href="{root}{dest}"{active}>{label}</a>')
-        content = render(name + ".html", setup=render("setup.html"), **(results() if name == "benchmarks" else {}))
+        content = render(name + ".html", setup=render("setup.html"), **(results() if name != "docs" else {}))
         url = BASE + path
         html = render("layout.html", content=content, nav="\n".join(nav), root=root, url=url,
                       title=title, description=description, schema=schema(name, title, description, url))
+        for asset, version in versions.items():
+            html = html.replace(asset, version)
         page = Links()
         page.feed(html)
         page.close()
