@@ -43,7 +43,9 @@ on loopback. Use Python 3.12, a new output directory, a POSIX host with
 Git, `/usr/bin/python3`, at least 1,200 open files and 10 GiB free. Supply
 a local directory of wheels for [these dependencies](../../scripts/bench/repair/client/wheels.txt).
 The wheelhouse must include setuptools. The script installs with
-`--no-index` and builds with `--frozen`.
+`--no-index` and builds with `--frozen`. Check the interpreter first with
+`python3.12 -I -c "import encodings, venv"`. If the launcher on your PATH
+is stale, set `PYTHON_DRIVER` to a working interpreter’s absolute path.
 
 ```sh
 WHEELHOUSE=/path/to/wheels PYTHON_DRIVER=python3.12 scripts/bench/repair/client/bench.sh /tmp/hocket-repair
@@ -76,6 +78,10 @@ artifact bundle. This example makes no real model calls.
 The [measured limits and failed trials](../../docs/repair-client.md)
 include default-backend task failures at 128 and 1,024 repairs. Use the
 small example as a functional check. It provides no latency guarantee.
+The coordinator stops new sends on the first observed failure. Requests
+already sent can remain unconfirmed. Local cancellation does not cancel
+a server task. The [two historical extra sends](../../docs/repair-client.md#two-sends-after-observed-failure)
+and their unknown outcomes remain in the archives.
 For your own daemon, `--worktree-backend plain` creates empty private
 directories. Only use it if the command brings its own inputs. It
 does not check out the repository. The full comparison uses both

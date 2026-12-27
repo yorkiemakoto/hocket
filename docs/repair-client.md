@@ -100,13 +100,74 @@ The [rejected record](repair-client/cell-04.json.gz) has 11/1,024
 verified repairs and 1,005 without first entry. Git 0 completed in
 656.749 ms and 6/160 timed checks met one second. Including Git 0, 7/161
 planned Git checks finished under one second. Of 201 Git and digest
-plans, 163 were unsent and 183 lacked verified completion. Missing
-observations count at infinity. The temporary root was removed.
+plans, 163 never reached the outer queue, another 17 were queued
+without a send, and 183 lacked verified completion. The frozen table's
+“Unsent” column counts missing outer receipts. **180** had no SDK send.
+Missing observations count at infinity. The temporary root was removed.
 Final lease state for the whole arm is unknown. As registered, the
 remaining six auto cells including the two 16-producer diagnostics
 were never started. Counts for these plans are explicit in the
 [rejection table](repair-client/rounds.md#rejected-and-unstarted-plans).
 There was no retry. No auto timing is pooled with a plain result.
+
+### Two sends after observed failure
+
+Both archived failed cells started one more POST after the first failed
+SSE snapshot. The old observer returned a permit before its task callback
+propagated the error. This let the sender run first. Both extra requests
+lack a create response. Server acceptance and execution remain unknown.
+
+- [Pilot, cell 03](repair-client-pilot/cell-03.json.gz). Read 31
+  (permit 318) failed at 15,234,554 µs and released at 15,234,836.
+  Fix 126 (permit 320) dispatched at 15,234,855 and sent at 15,234,889.
+  Permit 319 was already acknowledged before the failure.
+- [Main, cell 04](repair-client/cell-04.json.gz). Digest 3 (permit 50)
+  failed at 3,022,081 µs and released at 3,022,366. Git 16 (permit 51)
+  dispatched at 3,022,390 and sent at 3,022,430. Git 14 was acknowledged
+  earlier but had no observed terminal state.
+
+These additional counts use planned commands, including one read and one
+conditional fix per repair. “No ACK” counts started calls without a returned
+ID. “Pending” counts ACKs without an observed terminal snapshot. “Terminal”
+includes the failed state. All timestamps above are relative to cell zero.
+
+| Cell | Planned | Received | Sent | ACK | Terminal | No ACK | Pending | No send | Verified |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Pilot 03 | 327 | 323 | 320 | 319 | 315 | 1 | 4 | 7 | 314 |
+| Main 04 | 2,249 | 1,079 | 51 | 50 | 47 | 1 | 3 | 2,198 | 46 |
+| Main 04, Git and digest subset | 201 | 38 | 21 | 20 | 19 | 1 | 1 | 180 | 18 |
+
+Both failed snapshots had empty leases. Neither had a stream closure
+timestamp. A missing timestamp leaves closure unverified. The two
+unconfirmed sends and seven other pending commands retain unknown
+outcomes. No historical record, successful sample or gate changed.
+
+The revised [coordinator](../scripts/bench/repair/client/measure.py)
+stops dispatch synchronously on the first observed failure, before
+asynchronous stream exit or returning a held permit. It checks again
+after admission and before invoking the SDK. It blocks follow-up work
+and records counts at the stop so equal microsecond timestamps remain
+auditable. A POST already underway can acknowledge later. Cancelling a
+local observer does not call `cancel_task` or prove remote cancellation.
+No automatic retry was added. The example now records `close_attempt`,
+successful context exit (`closed`), local slot ownership after joining,
+unconfirmed stream closures and the private daemon exit status. The SDK
+library and daemon defaults are unchanged.
+
+The [offline regressions](../scripts/bench/repair/client/test_dispatch.py)
+force both queue orders, overlapping observers, late ACKs, cancellation
+and stream errors. The archive verifier prints delivery counts separately
+from the frozen tables. If another path stops after auto, it reports both
+stops and the untouched suffix. Only the synthetic tests have that second
+stop. A fresh installed-SDK smoke verified eight repairs and all 32
+command stages, 32 stream exits and a clean daemon exit. Its timed Git
+checks were 6/12 under one second with p95 1,661.304 ms. This was a
+functional check only. In a separate local failure test using the
+installed SDK and plain backend, every payload was replaced with a
+command exiting 7. Two calls were in flight when the first failure was
+observed. Both had ACKs, failed states and stream closure. The other
+30 planned stages had no send. No capacity measurements were repeated
+for this correction.
 
 ## Reproduce from a clean install
 
@@ -134,13 +195,26 @@ preserves its evidence. Only a pre-start host pause can resume. Use the
 same arguments and directory with `--continue-after-host-stop` once the
 host recovers. Unstarted arms of a stopped series do not count as
 successes. The earlier pilot is a diagnostic, with no performance gate.
-To reproduce the supplemental pressure check after an auto stop, use
-the [crossover command](../scripts/bench/repair/client/CROSSOVER.md).
-See the [final example](repair-client-example/rounds.md) and
-[sample patch](repair-client-example/0.patch). The final wheel renames
-the internal module `calls.py` to `call_queue.py` to avoid shadowing
-the earlier experimental script. The verifier checks the identical
-queue code and accounts for its single changed import line.
+For a **new** supplemental run, use the [crossover command](../scripts/bench/repair/client/CROSSOVER.md)
+only after a matching full series on this same revision stops auto and
+completes both 16-source asyncio controls. Supply that series explicitly
+with `--prior`. The launcher checks the exact installed file hashes,
+dependency versions, driver fingerprint and `target/release/hocketd` hash.
+Prepare a separate matching venv for this command. The quickstart removes
+its disposable venv on exit.
+
+For the **published** pair the [main driver](https://github.com/yorkiemakoto/hocket/commit/e5f59dc5612623d3a169a81cd4873ba75f5b5504)
+and [crossover checkout](https://github.com/yorkiemakoto/hocket/commit/afb18ad4bdbdd150efada5731a108a4a650953c1)
+used the same `calls.py` wheel sources. A launch against that parent
+requires the latter checkout, its wheel and the original binary and
+dependency hashes in [series.json](repair-client/series.json).
+[61d13ec](https://github.com/yorkiemakoto/hocket/commit/61d13ec39f58e79c42a43ad1bb43697c3494fb28)
+renamed the module to `call_queue.py` for the [archived example](repair-client-example/rounds.md)
+and [sample patch](repair-client-example/0.patch). Its queue bytes match,
+but the filename and import line differ. The current driver fingerprint
+also differs. Neither newer setup can extend the published parent.
+Use the **current verifier** for both archives. It checks the historical
+import mapping offline. The crossover checkout predates the verifier.
 
 To check the archives locally without a build, daemon or SDK, run the
 following from the checkout with Python 3.9 or newer. `--check` checks
@@ -154,6 +228,7 @@ for folder in docs/repair-client-rejected docs/repair-client-preflight docs/repa
     python3 -B "$dir/verify.py" "$folder" --check
 done
 python3 -B "$dir/test_client.py"
+python3 -I -B "$dir/test_dispatch.py"
 ```
 
 ## What actually runs
@@ -262,8 +337,8 @@ daemon defaults and callers bypassing the submitter have no such ordering.
   `ack` is the create response or local handoff. `slot` is a client lease
   observation or local acquisition. `start` and `exit` are payload markers.
 - On SDK paths `watch`, `headers` and `first` track the watcher, stream
-  opening and initial snapshot. `terminal` records the completed event,
-  `closed` records stream closure, and `done` includes validation. The
+  opening and initial snapshot. `terminal` records any terminal state,
+  `closed` records a successful stream context exit, and `done` includes validation. The
   separate `notice_us` estimate uses the millisecond daemon wall timestamp
   and includes clock quantization. SSE can coalesce transitions. Missing
   observations stay missing. Subscription overlaps execution.
