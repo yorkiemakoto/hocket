@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="328" viewBox="0 0 680 328"
+     role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, sans-serif"
+     font-size="22" fill="#172f48">
+  <title id="title">Short Git checks during 64 simulated repair sessions</title>
+  <desc id="desc">One offline run per slot count on the candidate build.
+    With two, four and six CPU and I/O slot pairs, steady Git p95 was 2579,
+    1264 and 123 milliseconds. At ten seconds 119, 23 and zero jobs remained.
+    The dashed line marks one second.</desc>
+  <rect x="1" y="1" width="678" height="326" rx="20" fill="#f5f8fc" stroke="#c2cfdd" stroke-width="2"/>
+  <text x="24" y="42" font-size="27" font-weight="bold">64 sessions</text>
+  <text x="656" y="42" text-anchor="end" fill="#395570">Candidate · offline replay</text>
+  <path d="M24 62H656 M516 80V304" stroke="#c2cfdd" stroke-width="2"/>
+  <g font-weight="bold">
+    <text x="24" y="99">Pairs</text>
+    <text x="120" y="99">Steady Git p95</text>
+    <text x="586" y="99" text-anchor="middle">Jobs left</text>
+  </g>
+  <text x="586" y="125" text-anchor="middle" fill="#395570">at 10 s</text>
+  <!-- repair-sessions.csv, candidate, 64 sessions. x = 120 + 0.108 * steady_git_p95_due_ms. -->
+  <path d="M120 142V305" stroke="#8196ad" stroke-width="2"/>
+  <g fill="#395570">
+    <rect x="120" y="152" width="278.53" height="28"/>
+    <rect x="120" y="211" width="136.46" height="28"/>
+  </g>
+  <rect x="120" y="270" width="13.26" height="28" fill="#006e61"/>
+  <text x="228" y="128" text-anchor="middle" fill="#5749a5">1 s target</text>
+  <path d="M228 137V305" stroke="#fff" stroke-width="5" stroke-dasharray="6 5"/>
+  <path d="M228 137V305" stroke="#5749a5" stroke-width="2.5" stroke-dasharray="6 5"/>
+  <g font-size="24" font-weight="bold">
+    <text x="45" y="174">2</text><text x="409" y="174">2,579 ms</text>
+    <text x="45" y="233">4</text><text x="268" y="233">1,264 ms</text>
+    <g fill="#006e61">
+      <text x="45" y="292">6</text><text x="144" y="292" font-size="22">123 ms</text>
+    </g>
+    <g text-anchor="middle">
+      <text x="586" y="174">119</text>
+      <text x="586" y="233">23</text>
+      <text x="586" y="292" fill="#006e61">0</text>
+    </g>
+  </g>
+</svg>

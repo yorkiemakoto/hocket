@@ -51,6 +51,21 @@ holds command logs and, if the model step runs successfully, `llm.txt`.*
 The bars show ordering only. [Measure the effect](benchmarks.md#waiting-for-a-model)
 or [try it locally](../README.md#quickstart).*
 
+## Sessions and slots
+
+The scheduler sees tasks. Your client owns the session and decides when
+the next task is ready. By default four CPU slots and two I/O slots let
+two tasks run commands concurrently. Increasing only the CPU limit leaves
+the I/O limit in place. The OS still controls CPU time and memory use.
+
+For a model call in the client, save the first task's output, wait for
+the reply and submit a new task with the inputs it needs. A fresh checkout
+does not inherit edits from the previous task. The
+[64-session experiment](repair-sessions.md) carried verified edits across
+turns in the client. Its backlog includes client work that has yet to
+reach the daemon, so [`queued_tasks`](reference.md#metrics) alone cannot
+measure it.
+
 ## Durable admission and recovery
 
 With [`--database`](reference.md#durable-tasks) the scheduler owns one SQLite

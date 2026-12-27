@@ -1,14 +1,62 @@
 # Comparison
 
-To see the effect of releasing slots during a model wait, use the
-[Hocket batch comparison](benchmarks.md#waiting-for-a-model). To choose a
-runtime, first decide whether you can trust the code. Hocket executes host
-commands with the daemon user's privileges. A separate checkout protects
+[Concurrent repairs](#concurrent-repairs) · [Single-command startup](#measured-on-this-host) · [Waiting for a model](benchmarks.md#waiting-for-a-model)
+
+Choose the trust boundary first. Hocket executes host commands with
+the daemon user's privileges. A separate checkout protects
 against accidental edits to another checkout, but a command can still
 access files and the network as that user.
 
+## Concurrent repairs
+
+How many jobs are still waiting or running when submissions stop?
+One Mac replayed four turns for each of 64 simulated sessions. Each run
+scheduled 256 repairs and 25 short Git checks over ten seconds. All
+paths used six execution permits and 16 simulated model streams.
+
+![Unfinished jobs at 2.5, 5, 7.5 and 10 seconds. The candidate had 0, 1, 0 and 0. Baseline Hocket had 46, 69, 82 and 122. Narrow-lock asyncio had 52, 69, 96 and 134.](images/session-backlog.svg)
+
+*One run per path. The chart shows the three runs that passed cleanup.
+The table includes the failed control. Backlog includes both kinds of jobs.*
+
+| Path | Repairs complete by 10 s | Jobs left at 10 s | Drain | Steady Git p95 | Host busy |
+|---|---:|---:|---:|---:|---:|
+| Hocket with #39 | 256/256 | 0 | 0.001 s | 123 ms | 44.8% |
+| Hocket at `d9b36ed` | 138/256 | 122 | 6.184 s | 2,503 ms | 63.6% |
+| asyncio, narrow lock | 128/256 | 134 | 12.905 s | 2,725 ms | 70.5% |
+| asyncio, full lock | Audit failed | 140 | 17.920 s | Unavailable | 69.3% |
+
+The first three paths eventually passed every repair and Git check.
+Only the candidate finished all four turns per session by the cutoff.
+The full-lock control had 61 timeouts and one child exit with code 128.
+Its worktree cleanup check failed, so the run earned no credit for
+successful tasks. The private directory was removed and processes reaped.
+
+**What differed.** The Python SDK paths included HTTP, task events and
+result lookup. Both ran with the default `auto` backend in an environment
+without a configured Git committer. The baseline logged 537 fallbacks
+during worktree creation. The candidate logged none. A warning count
+alone cannot identify the backend used for every successful checkout.
+
+The asyncio paths used Git CLI directly. Both serialized removals.
+The full lock covered each entire `git worktree add`. The narrow lock
+could be released once registration was visible, allowing checkout to
+overlap other work. Neither lock covered the repair command itself.
+
+**How to interpret the gap.** The controls ran serially and overall
+machine load varied. The narrow-lock control did better with four
+permits, leaving 108 jobs at cutoff. With just eight sessions and two
+permits, all four paths met the targets. These runs show where backlog
+appeared in this workload. They cannot rank asyncio implementations or
+establish a general speedup.
+
+[Inspect the builds and timers](repair-sessions.md#builds-and-workload)
+· [Check the candidate timings](repair-sessions.md#check-the-numbers-offline)
+· [All 20 runs](repair-sessions.csv)
+
 ## Measured on this host
 
+The following startup measurements use a separate Linux experiment.
 Section 7 of [Benchmark 51965956543](https://github.com/yorkiemakoto/hocket/actions/runs/51965956543)
 ran the following tools on the [same Ubuntu runner](benchmarks.md#reproduce) at
 [`50f42da`](https://github.com/yorkiemakoto/hocket/blob/50f42da93dfe88230637317a42fd439bd118e1c0/crates/hocket-bench/src/main.rs#L1484-L1634).
