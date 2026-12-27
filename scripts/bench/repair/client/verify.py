@@ -115,6 +115,49 @@ def delivery(rows, planned, sdk):
                 closed=count("closed") if sdk else None, verified=count("done"))
 
 
+def partial_clocks(row, sdk):
+    # POST can be unacknowledged, a stream can fail before a snapshot,
+    # and the command can start before its create response reaches us.
+    def precedes(a, b):
+        if row.get(b) is not None:
+            check(type(row.get(a)) is int and type(row[b]) is int and 0 <= row[a] <= row[b],
+                  f"partial clock order: {a} -> {b}")
+
+    for a, b in (("submit", "dispatch"), ("dispatch", "send"), ("send", "ack"),
+                 ("send", "start"), ("start", "exit"), ("exit", "done")):
+        precedes(a, b)
+    if not sdk:
+        precedes("ack", "done")
+        return
+    for a, b in (("ack", "watch"), ("watch", "headers"), ("headers", "first"),
+                 ("first", "terminal"), ("headers", "closed"), ("closed", "done"),
+                 ("terminal", "done"), ("first", "suspend")):
+        precedes(a, b)
+    if "close_attempt" in row:
+        precedes("headers", "close_attempt")
+        precedes("close_attempt", "closed")
+        if row["send"] is not None:
+            check(row["release"] is not None, "missing permit return")
+        if row["headers"] is not None:
+            check(row["close_attempt"] is not None, "missing stream exit attempt")
+    if row["exit"] is not None:
+        precedes("exit", "terminal")
+    if row["suspend"] is not None:
+        check(row["kind"] == "read" and row["release"] == row["suspend"], "invalid suspension")
+        precedes("suspend", "terminal")
+    # Unlike headers, a first event or terminal may never arrive. A read
+    # that already released its ticket on suspension can keep observing.
+    last = "terminal" if row["terminal"] is not None else "first"
+    if row[last] is not None:
+        precedes(last, "close_attempt")
+        precedes(last, "closed")
+    if row["suspend"] is None and row["release"] is not None:
+        for field in ("dispatch", "send", "ack", "watch", "headers", "first", "terminal",
+                      "close_attempt", "closed", "done"):
+            if row.get(field) is not None:
+                precedes(field, "release")
+
+
 def loss(data, case):
     path, n, seed, width = case
     expected = plan(n)
@@ -122,6 +165,8 @@ def loss(data, case):
     check(fields in (FIELDS, CURRENT_FIELDS), "partial schema")
     sdk = path.upper() != "A"
     rows = {}
+    diagnostics = data.get("diagnostics", {})
+    invalid_completed = []
     for j, raw in enumerate(data.get("rows", []), 1):
         check(len(raw) == len(fields), "partial column count")
         row = dict(zip(fields, raw))
@@ -132,29 +177,30 @@ def loss(data, case):
         else:
             check(key in expected and row["due"] == expected[key] and
                   row["source"] == (i+seed)%width, "partial short command")
-        for a, b in (("submit", "dispatch"), ("dispatch", "send"), ("send", "ack"),
-                     ("ack", "terminal"), ("terminal", "done") if sdk else ("ack", "done")):
-            if row[b] is not None:
-                check(type(row[a]) is int and row[a] <= row[b], "partial clock order")
+        partial_clocks(row, sdk)
         check((row["ok"] is True) == (row["done"] is not None), "partial result")
         if sdk:
-            check((row["state"] in ("completed", "failed", "cancelled")) ==
-                  (row["terminal"] is not None), "partial terminal")
-        if sdk and fields == CURRENT_FIELDS:
-            if row["closed"] is not None:
-                check(row["headers"] <= row["close_attempt"] <= row["closed"], "stream exit")
-            if row["send"] is not None:
-                check(row["release"] is not None, "missing permit return")
+            terminal = row["state"] in ("completed", "failed", "cancelled")
+            check(terminal == (row["terminal"] is not None), "partial terminal")
+            # The executor stores sanitized hints (including "unknown")
+            # for error-bearing completions, even with clear leases.
+            if row["state"] == "completed" and (
+                    row["clear"] is not True or str(j) in diagnostics):
+                check(row["ok"] is not True, "invalid completed marked successful")
+                invalid_completed.append(row["terminal"])
         if row["ok"] is True:
             check(row["submit"] <= row["start"] <= row["exit"] <= row["done"]
                   and (path.upper() == "A" or (row["clear"] and row["state"] == "completed"
                        and row["closed"] <= row["done"])), "invalid partial success")
             if kind == "fix":
-                check(row["export"] == i%2 and rows["read", i]["ok"], "partial export")
+                check(type(row["export"]) is int and row["export"] == i%2
+                      and rows.get(("read", i), {}).get("ok") is True
+                      and row["due"] == rows["read", i]["done"], "partial export")
         rows[key] = row
     all_stages = delivery(list(rows.values()), 2*n+len(expected), sdk)
     shorts = delivery([row for key, row in rows.items() if key in expected], len(expected), sdk)
     stops = [r["terminal"] for r in rows.values() if r["state"] in ("failed", "cancelled")]
+    stops.extend(invalid_completed)
     after_failure = sorted(r["permit"] for r in rows.values()
                            if stops and r["send"] is not None and r["send"] > min(stops))
     halt = data.get("audit", {}).get("halt")
@@ -192,7 +238,11 @@ def loss(data, case):
                 incomplete=sum(rows.get(key, {}).get("ok") is not True for key in expected),
                 first_missing=sum(rows.get(("read", i), {}).get("start") is None for i in range(n)),
                 repairs=sum(rows.get(("fix", i), {}).get("ok") is True for i in range(n)),
-                failures=sum(r["state"] in ("failed", "cancelled") for r in rows.values()),
+                failures=len(stops), invalid_completed=len(invalid_completed),
+                failed=sum(r["state"] == "failed" for r in rows.values()),
+                cancelled=sum(r["state"] == "cancelled" for r in rows.values()),
+                unconfirmed_closes=sum(r["headers"] is not None and r["closed"] is None
+                                       for r in rows.values()) if sdk else None,
                 stages=all_stages, short=shorts, after_failure=after_failure,
                 last=max(stamps, default=None), diagnostics=data.get("diagnostics", {}))
 
@@ -201,6 +251,7 @@ def validate(data, case, history):
     path, n, seed, width = case
     sdk = path.upper() != "A"
     check(data["outcome"] == "complete", rejected(data))
+    check(not data.get("diagnostics"), "success with error diagnostics")
     check(data["case"] == case and data["commit"] == FIXTURE and data["keys"] in (FIELDS, CURRENT_FIELDS)
           and data["removed"] is True and 1 <= data["peak_live"] <= 32, "cell metadata")
     expected = plan(n)
@@ -291,6 +342,15 @@ def validate(data, case, history):
     return records
 
 
+def check_auto_stop(data, record):
+    check(data["outcome"] == "ValueError" and record["failures"] and
+          record["diagnostics"], "wrong auto stop")
+    # Older wheels did not capture either cleanup field.
+    if data["keys"] == CURRENT_FIELDS:
+        check(data["audit"].get("daemon_exit") == 0 and
+              data["audit"].get("unconfirmed_closes") == 0, "unsafe auto stop")
+
+
 def verify(folder, prior=None):
     meta = json.loads((folder/"series.json").read_bytes())
     history, sequence = inputs(meta), cases(meta["mode"])
@@ -336,9 +396,8 @@ def verify(folder, prior=None):
             record = loss(data, sequence[j])
             losses.append(record)
             if name == meta.get("auto_stop"):
-                check(meta["mode"] == "full" and sequence[j][0].upper() == "G"
-                      and data["outcome"] == "ValueError" and record["failures"]
-                      and record["diagnostics"], "wrong auto stop")
+                check(meta["mode"] == "full" and sequence[j][0].upper() == "G", "wrong auto stop")
+                check_auto_stop(data, record)
                 auto_stop = name
             else:
                 check(meta["state"] == "arm-stop" and j == len(meta["order"])-1, rejected(data))
@@ -414,6 +473,9 @@ def main():
         print("The frozen Unsent column counts missing outer receipts. Here unsent counts missing sends.")
         for item in meta["losses"]:
             print(*item["case"], item["outcome"], "permits sent after failure", item["after_failure"])
+            if item["unconfirmed_closes"] is not None:
+                print(" ", *(f"{k}={item[k]}" for k in
+                              ("failed", "cancelled", "invalid_completed", "unconfirmed_closes")))
             for scope in ("stages", "short"):
                 print(" ", scope, *(f"{k}={v}" for k, v in item[scope].items() if v is not None))
         if not args.check and not args.write:

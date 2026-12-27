@@ -159,7 +159,12 @@ force both queue orders, overlapping observers, late ACKs, cancellation
 and stream errors. The archive verifier prints delivery counts separately
 from the frozen tables. If another path stops after auto, it reports both
 stops and the untouched suffix. Only the synthetic tests have that second
-stop. A fresh installed-SDK smoke verified eight repairs and all 32
+stop. An error-bearing `completed` or one with live leases is counted as
+an invalid completion. Its task state is known even if the stream closure
+is unconfirmed. A completed task with an unverified export earns no repair
+credit. In a second failure check both failed snapshots were observed,
+but only one stream exit was confirmed. Cancelling observers during teardown
+can interrupt a close. A fresh installed-SDK smoke verified eight repairs and all 32
 command stages, 32 stream exits and a clean daemon exit. Its timed Git
 checks were 6/12 under one second with p95 1,661.304 ms. This was a
 functional check only. In a separate local failure test using the
@@ -206,8 +211,9 @@ its disposable venv on exit.
 For the **published** pair the [main driver](https://github.com/yorkiemakoto/hocket/commit/e5f59dc5612623d3a169a81cd4873ba75f5b5504)
 and [crossover checkout](https://github.com/yorkiemakoto/hocket/commit/afb18ad4bdbdd150efada5731a108a4a650953c1)
 used the same `calls.py` wheel sources. A launch against that parent
-requires the latter checkout, its wheel and the original binary and
-dependency hashes in [series.json](repair-client/series.json).
+requires the latter checkout, the original binary hash, SDK source hashes
+and dependency versions in [series.json](repair-client/series.json).
+The manifest does not contain hashes for third-party wheels.
 [61d13ec](https://github.com/yorkiemakoto/hocket/commit/61d13ec39f58e79c42a43ad1bb43697c3494fb28)
 renamed the module to `call_queue.py` for the [archived example](repair-client-example/rounds.md)
 and [sample patch](repair-client-example/0.patch). Its queue bytes match,

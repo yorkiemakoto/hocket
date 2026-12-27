@@ -96,6 +96,67 @@ class ClientEvidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "dispatch after stop"):
             audit.loss(data, data["case"])
 
+    def partial(self, **edits):
+        row = dict(kind="read", id=0, source=0, receipt=1, due=0, submit=1, dispatch=2,
+                   permit=1, send=3, ack=4, watch=5, headers=6, first=7, terminal=12,
+                   state="failed", clear=True, close_attempt=13, closed=14, release=15)
+        row.update(edits)
+        return dict(case=["G", 8, 0, 4], keys=audit.CURRENT_FIELDS, outcome="ValueError",
+                    audit=dict(halt=dict(us=12, issued=1, sent=1), live_after_join=0,
+                               daemon_exit=0, unconfirmed_closes=int(row["closed"] is None)),
+                    rows=[[row.get(k) for k in audit.CURRENT_FIELDS]])
+
+    def test_partial_order_and_unconfirmed_cleanup(self):
+        for edits in (dict(close_attempt=6, closed=6), dict(release=2), dict(release=13),
+                      dict(watch=None), dict(headers=None), dict(terminal=16),
+                      dict(close_attempt=None), dict(suspend=9, release=8)):
+            data = self.partial(**edits)
+            with self.subTest(**edits), self.assertRaises(ValueError):
+                audit.loss(data, data["case"])
+        data = self.partial(suspend=9, release=9, closed=None)
+        result = audit.loss(data, data["case"])
+        self.assertEqual(result["unconfirmed_closes"], 1)
+        self.assertEqual(result["failed"], 1)
+        self.assertEqual(result["stages"]["unresolved"], 0)
+        data = self.partial(terminal=None, state=None, clear=None, closed=None)
+        result = audit.loss(data, data["case"])
+        self.assertEqual(result["failures"], 0)
+        self.assertEqual(result["stages"]["unresolved"], 1)
+
+    def test_invalid_completed_and_bad_exports_get_no_credit(self):
+        for clear in (True, False):
+            data = self.partial(state="completed", clear=clear)
+            if clear:
+                data["diagnostics"] = {"1": ["command error"]}
+            result = audit.loss(data, data["case"])
+            self.assertEqual((result["failures"], result["invalid_completed"]), (1, 1))
+            self.assertEqual((result["failed"], result["cancelled"]), (0, 0))
+            self.assertEqual(result["stages"]["verified"], 0)
+        data = copy.deepcopy(self.plain)
+        data["diagnostics"] = {"1": ["unknown"]}
+        with self.assertRaisesRegex(ValueError, "diagnostics"):
+            audit.validate(data, data["case"], self.history)
+        with self.assertRaisesRegex(ValueError, "invalid completed"):
+            audit.loss(data, data["case"])
+        del data["diagnostics"]
+        self.assertEqual(audit.loss(data, data["case"])["repairs"], 128)
+        fix = next(row for row in data["rows"] if row[:2] == ["fix", 0])
+        fix[data["keys"].index("export")] = False
+        with self.assertRaisesRegex(ValueError, "partial export"):
+            audit.loss(data, data["case"])
+
+    def test_auto_stop_requires_clean_shutdown(self):
+        for closed, code in ((14, 0), (None, 0), (14, 1)):
+            data = self.partial(state="completed", closed=closed)
+            data["diagnostics"] = {"1": ["unknown"]}
+            data["audit"]["daemon_exit"] = code
+            record = audit.loss(data, data["case"])
+            if closed and code == 0:
+                audit.check_auto_stop(data, record)
+            else:
+                with self.assertRaisesRegex(ValueError, "unsafe auto stop"):
+                    audit.check_auto_stop(data, record)
+
     def test_auto_rejection_then_second_stop(self):
         main = audit.ROOT/"docs/repair-client"
         with tempfile.TemporaryDirectory() as tmp:
