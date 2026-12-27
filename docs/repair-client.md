@@ -4,10 +4,9 @@
 [SDK example](../sdk/python/README.md#repair-a-local-fixture-offline) ·
 [Earlier four-source result](repair-scale.md)
 
-The [next offline comparison](../scripts/bench/repair/client/PAIRED.md)
-pins a separately supplied runtime and adds a native asyncio Git worktree
-control. Only the plan and eight-repair wiring checks have run. The
-measurements below retain their original runtime, driver and controls.
+The [paired follow-up](repair-paired.md) uses a separately built runtime
+and adds a native asyncio Git worktree control. It stopped in cell 10 of
+36. The measurements below retain their original runtime, driver and controls.
 
 **The default Git backend missed the target, then a task failed.**
 The closest directory-matched comparison completed on SDK `plain` and

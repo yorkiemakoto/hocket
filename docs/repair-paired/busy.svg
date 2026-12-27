@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 504" role="img">
+<title>Busy Git p95, nine completed cells of a stopped comparison</title>
+<rect width="940" height="504" fill="#f8fafc"/>
+<g font-family="system-ui, sans-serif" font-size="14" fill="#172554">
+<text x="22" y="32" font-size="21" font-weight="700">Busy Git p95 · planned arrival to verified success (ms)</text>
+<text x="22" y="56" >Seed 1 only  /  160 timed checks per completed cell  /  1,024 repairs</text>
+<path d="M294.0 95v344" stroke="#cbd5e1" stroke-dasharray="4 3"/>
+<text x="294.0" y="84" text-anchor="middle">0</text>
+<path d="M469.0 95v344" stroke="#cbd5e1" stroke-dasharray="4 3"/>
+<text x="469.0" y="84" text-anchor="middle">500</text>
+<path d="M644.0 95v344" stroke="#9f1239" stroke-dasharray="4 3"/>
+<text x="644.0" y="84" text-anchor="middle">1000</text>
+<path d="M819.0 95v344" stroke="#cbd5e1" stroke-dasharray="4 3"/>
+<text x="819.0" y="84" text-anchor="middle">1500</text>
+<text x="22" y="116" font-weight="700">4 sources</text>
+<text x="22" y="138" >BatchQueue</text>
+<text x="166" y="116" >Empty dir</text>
+<rect x="294" y="103" width="131.878" height="15" rx="2" fill="#64748b"/>
+<text x="910" y="116" text-anchor="end" font-weight="600">376.793</text>
+<text x="166" y="149" >Git CLI</text>
+<rect x="294" y="136" width="277.998" height="15" rx="2" fill="#0369a1"/>
+<text x="910" y="149" text-anchor="end" font-weight="600">794.280</text>
+<text x="166" y="182" >SDK auto</text>
+<rect x="294" y="169" width="463.609" height="15" rx="2" fill="#aa4215"/>
+<text x="910" y="182" text-anchor="end" font-weight="600">1,324.597</text>
+<text x="22" y="238" font-weight="700">4 sources</text>
+<text x="22" y="260" >CallQueue</text>
+<text x="166" y="238" >Empty dir</text>
+<rect x="294" y="225" width="29.213" height="15" rx="2" fill="#64748b"/>
+<text x="910" y="238" text-anchor="end" font-weight="600">83.465</text>
+<text x="166" y="271" >Git CLI</text>
+<rect x="294" y="258" width="125.703" height="15" rx="2" fill="#0369a1"/>
+<text x="910" y="271" text-anchor="end" font-weight="600">359.152</text>
+<text x="166" y="304" >SDK auto</text>
+<rect x="294" y="291" width="520.862" height="15" rx="2" fill="#aa4215"/>
+<text x="910" y="304" text-anchor="end" font-weight="600">1,488.177</text>
+<text x="22" y="360" font-weight="700">1 source</text>
+<text x="22" y="382" >CallQueue</text>
+<text x="166" y="360" >Empty dir</text>
+<rect x="294" y="347" width="28.241" height="15" rx="2" fill="#64748b"/>
+<text x="910" y="360" text-anchor="end" font-weight="600">80.689</text>
+<text x="166" y="393" >Git CLI</text>
+<rect x="294" y="380" width="124.112" height="15" rx="2" fill="#0369a1"/>
+<text x="910" y="393" text-anchor="end" font-weight="600">354.605</text>
+<text x="166" y="426" >SDK auto</text>
+<rect x="294" y="413" width="483.674" height="15" rx="2" fill="#aa4215"/>
+<text x="910" y="426" text-anchor="end" font-weight="600">1,381.926</text>
+<text x="22" y="470" >Native asyncio controls in grey and blue. The dashed red line marks the 1,000 ms target.</text>
+<text x="22" y="491" >Cell 10 stopped during overlapping Git CLI operations. 26 cells unstarted. No three-round verdict.</text>
+</g></svg>

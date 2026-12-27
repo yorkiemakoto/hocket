@@ -78,6 +78,10 @@ artifact bundle. This example makes no real model calls.
 The [measured limits and failed trials](../../docs/repair-client.md)
 include default-backend task failures at 128 and 1,024 repairs. Use the
 small example as a functional check. It provides no latency guarantee.
+In a [follow-up with a separate runtime](../../docs/repair-paired.md),
+the three completed SDK auto cells exceeded the one-second p95 target.
+A Git CLI control later stopped the series before the second seed.
+
 The coordinator stops new sends on the first observed failure. Requests
 already sent can remain unconfirmed. Local cancellation does not cancel
 a server task. The [two historical extra sends](../../docs/repair-client.md#two-sends-after-observed-failure)
