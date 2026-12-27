@@ -123,11 +123,12 @@ def table(meta, records):
         row(":---", *(["---:"]*fields.count("|")))
 
     if meta["losses"]:
+        short_label = "No receipt / unfinished short" if paired else "Unsent / unfinished short"
         heading("Rejected and unstarted plans", "Counts include the entire plan. Missing successful "
                 "completions enter quantiles at infinity. Timed excludes Git 0. The short command "
                 "counts include Git 0 and digests. Last is the latest observation, not a shutdown "
                 "timestamp. Unknown task outcomes remain unresolved.",
-                "Case|Outcome|Repairs|No first entry|Failed states|Unsent / unfinished short|Late Git|"
+                f"Case|Outcome|Repairs|No first entry|Failed states|{short_label}|Late Git|"
                 "Git 0 permit / success|Timed planned|Timed actual|<1 s planned / actual|Digest <1 s|Last s")
         for d in meta["losses"]:
             path, n, seed, w = d["case"]
@@ -141,16 +142,19 @@ def table(meta, records):
                 out.extend(["", f"Receipt {receipt} matched " + ", ".join(hints)+"."])
         if paired:
             heading("Incomplete paired cells", "Busy Git from plan and receipt. Missing endpoints count at infinity. "
-                    "Unknown remote state and stream exit are separate.",
+                    "Delivery counts cover all stages, including conditional fixes. A confirmed request may lack "
+                    "a terminal observation. A terminal observation may lack a confirmed stream exit.",
                     "Case|Entry planned|Entry actual|Success planned|Success actual|Failed / cancelled / invalid "
-                    "completed|No ACK / no terminal / missing close|Repairs/s")
+                    "completed|No send / sent without ACK|ACK without terminal / missing close|Repairs/s")
             for d in meta["losses"]:
                 path, n, seed, w = d["case"]
                 stages = d["stages"]
+                remote = ("—" if stages["unresolved"] is None else
+                          f"{stages['unresolved']} / {d['unconfirmed_closes']}")
                 row(f"{title(path)} · {seed} · W{w}", *(triple(d[key]) for key in
                     ("entry", "actual_entry", "busy", "busy_actual")),
                     f"{d['failed']} / {d['cancelled']} / {d['invalid_completed']}",
-                    f"{stages['unconfirmed']} / {stages['unresolved']} / {d['unconfirmed_closes']}", "—")
+                    f"{stages['unsent']} / {stages['unconfirmed']}", remote, "—")
     if not records:
         return "\n".join(out)+"\n"
     out.extend(["", "## Completed cells", "", "The remaining tables cover only fully verified "

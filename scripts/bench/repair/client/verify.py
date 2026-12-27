@@ -68,6 +68,10 @@ def exported(folder):
         check(request == dict(source=(HERE.parent/"fixture"/(name+".py")).read_text(),
               failure=([5000, 0, 499], [2000, 0, 300])[i],
               instruction="Fix the fee boundary. Choose strict or inclusive."), "wrong failing input")
+        # Python structural equality alone accepts false for 0 and 3.0 for 3.
+        report = json.loads((folder/f"{i}.report").read_bytes())
+        check(all(type(v) is int for v in (*request["failure"], report["passed"], report["failed"])),
+              "noninteger fixture or report")
         token = ("inclusive", "strict")[i]
         check((folder/f"{i}.answer").read_bytes() == ('{"rule":"'+token+'"}').encode(),
               "wrong response")
@@ -167,7 +171,7 @@ def partial_clocks(row, sdk):
                 precedes(field, "release")
 
 
-def loss(data, case):
+def loss(data, case, history=None):
     path, n, seed, width = case
     expected = plan(n)
     fields = data.get("keys", FIELDS)
@@ -176,11 +180,21 @@ def loss(data, case):
     rows = {}
     diagnostics = data.get("diagnostics", {})
     invalid_completed = []
+    previous = 0
+    permits = set()
+    waits = None
     for j, raw in enumerate(data.get("rows", []), 1):
         check(len(raw) == len(fields), "partial column count")
         row = dict(zip(fields, raw))
         kind, i = key = row["kind"], row["id"]
         check(key not in rows and row["receipt"] == j and type(i) is int, "partial receipt")
+        check(type(row["due"]) is int and type(row["submit"]) is int and
+              0 <= row["due"] <= row["submit"] and previous <= row["submit"], "partial arrival")
+        previous = row["submit"]
+        if row["dispatch"] is not None:
+            permit = row["permit"]
+            check(type(permit) is int and permit > 0 and permit not in permits, "partial permit")
+            permits.add(permit)
         if kind in ("read", "fix"):
             check(0 <= i < n and row["source"] == (i*width//n+seed)%width, "partial repair")
         else:
@@ -199,8 +213,15 @@ def loss(data, case):
                 invalid_completed.append(row["terminal"])
         if row["ok"] is True:
             check(row["submit"] <= row["start"] <= row["exit"] <= row["done"]
-                  and (not sdk or (row["clear"] and row["state"] == "completed"
+                  and type(row["release"]) is int
+                  and (not sdk or (type(row["events"]) is int and row["events"] >= 1
+                       and type(row["notice_us"]) is int and row["clear"] and row["state"] == "completed"
                        and row["closed"] <= row["done"])), "invalid partial success")
+            if kind == "read":
+                if waits is None:
+                    waits = delays(history if history is not None else source(), n, seed or 81000)
+                check(row["due"] == 0 and type(row["delay_ms"]) is int and row["delay_ms"] == waits[i],
+                      "partial replay")
             if kind == "fix":
                 check(type(row["export"]) is int and row["export"] == i%2
                       and rows.get(("read", i), {}).get("ok") is True
@@ -412,7 +433,7 @@ def verify(folder, prior=None):
         if data["outcome"] != "complete":
             check(data["case"] == sequence[j]
                   and data["commit"] == FIXTURE and data["removed"] is True, rejected(data))
-            record = loss(data, sequence[j])
+            record = loss(data, sequence[j], history)
             losses.append(record)
             if name == meta.get("auto_stop"):
                 check(meta["mode"] == "full" and sequence[j][0].upper() == "G", "wrong auto stop")
@@ -493,7 +514,8 @@ def main():
     if meta["losses"]:
         print("Archive contains rejected or unstarted plans.")
         print(summary.split("## Completed cells")[0])
-        print("The frozen Unsent column counts missing outer receipts. Here unsent counts missing sends.")
+        if not paired:
+            print("The frozen Unsent column counts missing outer receipts. Here unsent counts missing sends.")
         for item in meta["losses"]:
             print(*item["case"], item["outcome"], "permits sent after failure", item["after_failure"])
             if item["unconfirmed_closes"] is not None:

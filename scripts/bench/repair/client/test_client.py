@@ -157,6 +157,30 @@ class ClientEvidence(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "unsafe auto stop"):
                     audit.check_auto_stop(data, record)
 
+    def test_partial_success_needs_receipt_permit_observer_and_replay(self):
+        for field, value in (("submit", None), ("due", 3000000), ("permit", None),
+                             ("events", None), ("notice_us", None), ("delay_ms", None)):
+            data = copy.deepcopy(self.plain)
+            data["rows"][0][data["keys"].index(field)] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                audit.loss(data, data["case"], self.history)
+
+    def test_exported_json_counts_are_integers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for f in self.folder.iterdir():
+                if f.name.startswith(("0.", "1.")):
+                    shutil.copyfile(f, folder/f.name)
+            audit.exported(folder)
+            for name, key, value in (("0.report", "failed", False), ("0.report", "passed", 3.0),
+                                     ("1.request", "failure", [2000, False, 300])):
+                path = folder/name
+                original = path.read_bytes()
+                path.write_text(json.dumps(dict(json.loads(original), **{key: value})))
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, "noninteger"):
+                    audit.exported(folder)
+                path.write_bytes(original)
+
     def test_auto_rejection_then_second_stop(self):
         main = audit.ROOT/"docs/repair-client"
         with tempfile.TemporaryDirectory() as tmp:
