@@ -1,4 +1,7 @@
 mod common;
+#[cfg(unix)]
+#[path = "worktree_isolation/reflog.rs"]
+mod reflog;
 
 use std::fs;
 use std::path::{Path, PathBuf};
