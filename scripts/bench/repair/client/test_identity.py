@@ -33,6 +33,14 @@ class IdentityChecks(unittest.TestCase):
         result = plan.fallback_permits(logs, {b"opaque-id": 3})
         self.assertEqual(result, dict(create=[3], remove=[3]))
 
+    def test_debug_quoted_task_matches_but_malformed_id_does_not(self):
+        marker = b"primary worktree backend failed, using fallback "
+        local = {b"opaque": 4}
+        for token in (b'"opaque"', b'opaque'):
+            self.assertEqual(plan.fallback_permits(marker+b"task="+token, local)["create"], [4])
+        for token in (b'"opaque', b'opaque"', b'""opaque""', b'/other/opaque', b'"unrelated"'):
+            self.assertEqual(plan.fallback_permits(marker+b"task="+token, local)["create"], [])
+
     def test_reject_false_backend_and_incomplete_checkouts(self):
         for cell in plan.schedule("smoke"):
             count = 0 if cell["identity"] else 2

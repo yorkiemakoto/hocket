@@ -82,7 +82,12 @@ def fallback_permits(logs, local):
         for key, op in ((b"task", "create"), (b"path", "remove")):
             match = re.search(rb" "+key+rb"=([^\s]+)", clean)
             if match:
-                permit = local.get(match[1].rsplit(b"/", 1)[-1])
+                # tracing formats task as a quoted debug string and path
+                # with Display. Never guess at a malformed or partial token.
+                token = match[1]
+                if len(token) >= 2 and token[:1] == token[-1:] == b'"':
+                    token = token[1:-1]
+                permit = local.get(token if key == b"task" else token.rsplit(b"/", 1)[-1])
                 if permit is not None:
                     mapped[op].append(permit)
                 break
