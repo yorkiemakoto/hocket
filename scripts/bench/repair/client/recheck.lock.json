@@ -1,0 +1,29 @@
+{
+  "scope": "recheck-only",
+  "history": "dbf22d0928afcdfafe835e0d84279b2320c15358",
+  "protocol": "c2cfeab0ca78e315e68b02ae3bb495cee8e4c5de9abc6392f98115cecc16f3a0",
+  "dependencies": "80aeb7adc8adace7713b9a8fe2f3777f6ac3dbfa468c7ce0a43422c5bd7fcca8",
+  "cargo": "959f42d6f26ef5316cce20f8a8d9cf60b5101fa0a430941f0c637de410aac42c",
+  "baseline": {
+    "commit": "951dd219bc64ea2e52caff4ff9a931ccc09cce4b",
+    "parent": "d67793e3033434759ffd644fed74b9e085650edc",
+    "tree": "b3131b359eb77d9ebe7320fc2561394be730d98b",
+    "version": "hocketd 0.1.0",
+    "sha256": "0846dc308338e841b0f1a82ab775571b63522a5116e7343435319d0737a892af",
+    "build_sha256": "befce1f4e26f0524712b325aaf7e5f0933e02ee7bb0d245ca2d98bbbc8d75570"
+  },
+  "retired": {
+    "commit": "c761cda6db3e895c9fd8a486c5cc6f1554f7b5b6",
+    "parent": "951dd219bc64ea2e52caff4ff9a931ccc09cce4b",
+    "tree": "f92fd6455cef8b06bb52cdbc045720abc7292012",
+    "sha256": "ecbfc20859f08a2de23479bfba4ded075a23fe5427474440166d2b0394a45a24"
+  },
+  "candidate": {
+    "commit": "ac181b7b5b87cfefcfbfd5ca9a6d332ccecddd06",
+    "parent": "c761cda6db3e895c9fd8a486c5cc6f1554f7b5b6",
+    "tree": "f6a8e6b0b1ab04b2b78d43bdb29516def9641801",
+    "version": "hocketd 0.1.0",
+    "sha256": "b71b1bfdf935e8ca3eafe98e51d7b7a65987e3a5c2f0df3129d5af9bb335112b",
+    "build_sha256": "4804efff35dcd14cacf855196554756e1d496384e46459b0dfb290370178528e"
+  }
+}

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from hocket import AsyncHocketClient, HocketError, TaskSpec
 
@@ -177,6 +178,94 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(unknown.exception.status_code, 404)
         assert unknown.exception.problem is not None
         self.assertEqual(unknown.exception.problem["code"], "unknown_task")
+
+    async def test_fair_submit_script(self) -> None:
+        await self.check_submitter("fair_submit.py")
+
+    async def test_batch_submit_script(self) -> None:
+        output = await self.check_submitter("batch_submit.py")
+        # One later call per source gets its turn after that source's
+        # first batch item, even though the sources may interleave.
+        self.assertEqual(output.count(b"git log -1 --oneline completed"), 2)
+        self.assertEqual(output.count(b"git rev-parse HEAD completed"), 8)
+
+    async def assert_submitter_exit(self, returncode: int | None, output: bytes) -> None:
+        # The examples print states only. Read the private fixture before
+        # teardown so a failed task's error and leases survive in CI.
+        if returncode != 0:
+            try:
+                page = await self.client.list_tasks()
+                details = {
+                    task["id"]: task["status"]
+                    for task in page["items"]
+                    if task["status"]["state"] != "completed"
+                }
+                output += f"\nDaemon statuses: {details!r}".encode()
+            except Exception as exc:
+                # Missing or malformed responses must preserve the original failure.
+                output += f"\nStatus readback failed: {type(exc).__name__}".encode()
+        self.assertEqual(returncode, 0, output)
+
+    async def test_submitter_diagnostic_preserves_failure(self) -> None:
+        created = await self.client.create_task({**self.spec, "commands": ["exit 7"]})
+        task_id = created["id"]
+        async with self.client.stream_task_events(task_id) as events:
+            failed = [task async for task in events][-1]
+        self.assertEqual(failed["status"]["state"], "failed")
+        error = failed["status"]["error"]
+        self.assertIsNotNone(error)
+        self.assertIn("command error", error)
+        output = f"Accepted {task_id}\n{task_id} failed\n".encode()
+        with self.assertRaises(AssertionError) as failure:
+            await self.assert_submitter_exit(1, output)
+        message = str(failure.exception)
+        self.assertIn("Accepted", message)
+        self.assertIn(error, message)
+        self.assertIn("leases", message)
+        with patch.object(self.client, "list_tasks", return_value={"items": [{"id": task_id}]}):
+            with self.assertRaises(AssertionError) as malformed:
+                await self.assert_submitter_exit(23, output)
+        self.assertIn("23 != 0", str(malformed.exception))
+        self.assertIn("Accepted", str(malformed.exception))
+        self.assertIn("KeyError", str(malformed.exception))
+        with patch.object(self.client, "list_tasks", side_effect=ConnectionError):
+            with self.assertRaises(AssertionError) as unavailable:
+                await self.assert_submitter_exit(1, output)
+        self.assertIn("Accepted", str(unavailable.exception))
+        self.assertIn("ConnectionError", str(unavailable.exception))
+
+    async def check_submitter(self, script: str) -> bytes:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            SDK / "examples" / script,
+            self.repo,
+            "--server",
+            self.url,
+            cwd=self.repo.parent,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        self.addAsyncCleanup(stop, process)
+        output, _ = await asyncio.wait_for(process.communicate(), timeout=30)
+        await self.assert_submitter_exit(process.returncode, output)
+        self.assertEqual(output.count(b" completed\n"), 10)
+        completed = (await self.client.list_tasks(state="completed"))["items"]
+        self.assertEqual(len(completed), 10)
+        label, *accepted = output.splitlines()[0].decode().split()
+        self.assertEqual(label, "Accepted")
+        self.assertCountEqual(accepted, [task["id"] for task in completed])
+        if script == "fair_submit.py":
+            printed = [line.split()[0] for line in output.decode().splitlines()[1:]]
+            self.assertCountEqual(printed, accepted)
+        self.assertFalse(any((self.repo / ".git/worktrees").glob("*")))
+        self.assertFalse(any((self.repo.parent / "worktrees/.hocket-owners").glob("*")))
+        for task in completed:
+            self.assertIsNone(task["status"]["error"])
+            self.assertEqual(
+                task["status"]["leases"], {"cpu": False, "io": False, "llm_streams": []}
+            )
+            self.assertFalse((self.repo.parent / "worktrees" / task["id"]).exists())
+        return output
 
     async def test_agent_script(self) -> None:
         agent = await asyncio.create_subprocess_exec(

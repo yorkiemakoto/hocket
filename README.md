@@ -92,6 +92,19 @@ process overhead. Timings apply to this workload only.*
 
 [Measurements and reproduction](docs/benchmarks.md)
 
+[Try the eight-repair SDK example](sdk/python/README.md#repair-a-local-fixture-offline)
+to reproduce a failing check, replay a bounded answer and export a tested
+patch offline. Development and tests need no benchmark archive.
+
+[In four matched rounds of 1,024 repairs](docs/repair-w4.md), four producers
+shared one optional Python `CallQueue`. Without a Git committer, busy Git
+p95 from planned arrival to verified completion was **2,269 ms** on the
+original #37 build, **98 ms** on the separate #39 candidate and
+**469 ms** on guarded asyncio Git CLI. Some repairs still waited **52 s**
+to start on #39. This single-host replay used different transports and
+lock scopes. See the [earlier failures,
+long waits and offline verification instructions](docs/repair-w4.md#historical-evidence).
+
 ### One command across runtimes
 
 On the same runner, a Hocket task took **7.1 ms** at p50 with a gix

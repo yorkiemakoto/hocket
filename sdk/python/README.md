@@ -34,6 +34,156 @@ Use a trusted local daemon. The repository path must be readable on the daemon
 host. The daemon runs commands with its own user's privileges and has no
 authentication by default. See [known limitations](../../docs/limitations.md).
 
+## Repair a local fixture offline
+
+From the repository root, this command builds the release daemon from
+cached Cargo dependencies, creates a temporary virtual environment,
+builds and installs this SDK from local files, and starts a private daemon
+on loopback. Use Python 3.12, a new output directory, a POSIX host with
+Git, `/usr/bin/python3`, at least 1,200 open files and 10 GiB free. Supply
+a local directory of wheels for [these dependencies](../../scripts/bench/repair/client/wheels.txt).
+The wheelhouse must include setuptools. The script installs with
+`--no-index` and builds with `--frozen`. Check the interpreter first with
+`python3.12 -I -c "import encodings, venv"`. If the launcher on your PATH
+is stale, set `PYTHON_DRIVER` to a working interpreter’s absolute path.
+
+```sh
+WHEELHOUSE=/path/to/wheels PYTHON_DRIVER=python3.12 scripts/bench/repair/client/bench.sh /tmp/hocket-repair
+```
+
+Expect `8 repairs validated in …s, task directories and root removed`.
+Inspect `/tmp/hocket-repair/0.request` for the failing boundary, `0.answer`
+for the allowed response, `0.patch` for the applied edit and `0.report` for
+three passing cases. Case 1 makes the opposite boundary change. All eight
+repairs are checked before the two unique sets of files are retained.
+Verify the records without starting a daemon.
+
+```sh
+python3 -B scripts/bench/repair/client/verify.py /tmp/hocket-repair
+```
+
+The [executor](examples/repair_executor.py) uses the public client to
+submit each command, observe leases and completion, and read back one
+finished task and its log. The daemon uses its default Git worktree
+backend, an in-memory task store and **mock** waits with 16 streams.
+The example changes scheduling limits to two CPU and two I/O slots.
+The [coordinator](../../scripts/bench/repair/client/measure.py) runs beside
+the daemon. It feeds four simulated producers through one `BatchQueue`,
+checks the pre-test failure, supplies one of two fixed response tokens,
+submits a separate fix, verifies the exports and removes the private root.
+Patches are written to shared local storage by the commands. The SDK
+does not generate a repair, apply it to your checkout or download an
+artifact bundle. This example makes no real model calls.
+
+This functional check needs no archived runs. The [four-source comparison
+and historical failures](../../docs/repair-w4.md) used separate daemon builds
+and an optional `CallQueue`. Its timings do not predict this example's latency.
+Earlier default-backend runs failed at both 128 and 1,024 repairs.
+
+The coordinator stops new sends on the first observed failure. Requests
+already sent can remain unconfirmed. Local cancellation does not cancel
+a server task. The [two historical extra sends](https://github.com/yorkiemakoto/hocket/blob/a01981a68ea14ec3799307f0fcd70e77024fd3cd/docs/repair-client.md#two-sends-after-observed-failure)
+and their unknown outcomes remain in the archives.
+For your own daemon, `--worktree-backend plain` creates empty private
+directories. Only use it if the command brings its own inputs. It
+does not check out the repository. The full comparison uses both
+backends explicitly, with a separate daemon for each SDK run.
+
+## Share a submission window
+
+If independent workspaces feed a single client, give each a stable source
+key and use one `FairQueue` on one event loop. The
+[working example](examples/fair_submit.py) submits ten mock tasks to your
+local daemon. Use a committed repository and the default Git backend.
+
+```bash
+python sdk/python/examples/fair_submit.py /path/to/repo
+```
+
+The example's `submit` coroutine drains a known number of items while
+producers can keep enqueuing. The underlying API also works with other
+executors.
+
+```python
+from hocket import FairQueue, TaskSpec
+
+queue: FairQueue[TaskSpec] = FairQueue(window=2)
+queue.put_nowait(workspace_id, spec)
+queue.put_nowait(other_workspace_id, next_step, continuation=True)
+permit = await queue.get()
+try:
+    await run_to_completion(permit.item)
+finally:
+    permit.release()
+```
+
+Each permit covers one dispatch. To reuse the window during a model wait,
+release on the first observed `suspended_llm` and keep watching for the
+terminal event. Releasing the same permit again is harmless. The example
+also caps live watchers at 32 to leave room for control connections.
+Cancelling a waiting `get()` consumes nothing. After acceptance, keep the
+returned task IDs and use the daemon API for status or cancellation.
+
+Among ready sources, the queue selects the least total observed permit
+time, then fewer outstanding permits, then rotation order. Within each
+source, new and continuation items alternate when both lanes have work.
+Both lanes keep FIFO order. Use one identity per real producer. Inventing
+sources per item distorts the shares. A single source can still queue a
+new item behind its entire earlier batch. The queue is in memory, with
+unbounded intake and a scan of active sources per dispatch. Bound producers
+if necessary. It provides no cross-client fairness or crash recovery.
+Direct submissions and daemon scheduling are unchanged.
+
+## Rotate through calls from the same producer
+
+If a workspace submits a large batch and then issues another command,
+`FairQueue` preserves their FIFO order within the fresh lane. To let
+later calls take turns with the batch, use the opt-in `BatchQueue`.
+Run the [example](examples/batch_submit.py) with a committed repository
+and the local daemon's default Git backend.
+
+```sh
+python sdk/python/examples/batch_submit.py /path/to/repo
+```
+
+```python
+from hocket import BatchQueue, TaskSpec
+
+queue: BatchQueue[TaskSpec] = BatchQueue(window=2)
+queue.put_batch_nowait(workspace_id, independent_tasks)
+queue.put_nowait(workspace_id, later_task)
+```
+
+Use the same `get()` and `release()` pattern as above. Each call enters
+the back of its lane. After dispatching one item, a bulk call rotates
+behind the other waiting calls. Items within a batch keep their order.
+Use finite batches of independent work. The client materializes each
+batch in memory. `qsize()` counts the whole waiting tail. A loop of
+single-item submissions creates separate calls and can recreate a large
+queue. The ordering affects admission only. Already-running commands
+are never interrupted. This API provides no hard wait bound.
+
+### Let overlapping calls take a first turn
+
+The optional `CallQueue` accepts the same `put_batch_nowait`,
+`put_nowait` and `get` operations. To try it, use this constructor
+in place of the one above.
+
+```python
+from hocket import CallQueue, TaskSpec
+
+queue: CallQueue[TaskSpec] = CallQueue(window=2)
+```
+
+The queue shares observed permit time across first turns and work that
+has already started. First turns rotate by producer. The remaining tails
+and continuations share service by producer, alternating lanes. Mark a
+dependent call with `continuation=True`. All groups share the same window.
+Call splitting can distort shares. Input is finite and materialized in
+memory. The window bounds starts and cannot limit the waiting batch.
+Use a single event loop, stable producer identities and real batch
+boundaries. Direct SDK submissions do not use either queue automatically.
+
 ## Use the client
 
 ```python
