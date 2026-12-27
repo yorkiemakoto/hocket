@@ -295,6 +295,28 @@ state to see whether the fallback worked. Use `git-cli` or `gix` explicitly
 to select one backend. The `plain` test backend skips Git checkout and
 creates a directory containing only the `.hocket-owner` marker.
 
+On a host with no committer name, email or date set, `auto` and `gix`
+use `Hocket <worktree@hocket.invalid>` for the new worktree's initial
+detached HEAD reflog entry. This lets a clean host create worktrees without
+invoking Git for every checkout. Hocket passes the fallback to gix in
+memory. Only the reflog records it. Git configuration, commits and task
+environments stay unchanged. With `user.useConfigOnly=true`, a task still
+needs its own configured identity to commit.
+
+Configured identities keep their usual precedence. A partial or explicitly
+empty identity, an explicit committer date (including `GIT_COMMITTER_DATE`)
+or an invalid `user.useConfigOnly` or `core.logAllRefUpdates` setting prevents
+Hocket from supplying the fallback. In those cases gix can still fail and
+`auto` can still retry via Git. Disabled reflogs stay disabled. `git-cli`
+always uses Git's own identity rules.
+
+To inspect `auto` creation attempts, run the daemon with
+`RUST_LOG=info,hocket_core::worktree=debug`. Each returning backend emits a
+`worktree create` event with `task`, `backend` (`primary` for gix, `fallback`
+for Git CLI) and `success`. A successful retry has two events for one task.
+These diagnostics cover creation only. Check the task's terminal state
+separately. Use `git-cli` explicitly if you require Git's `post-checkout` hook.
+
 Use [different directories](#task-files) for `--worktrees-root` and `--outputs-root`.
 Hocket appends the same task ID to both paths, so sharing a directory
 would let worktree cleanup delete the logs and the task's home directory.
