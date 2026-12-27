@@ -15,12 +15,14 @@ from audit import FIXTURE, check, delays, digest, exports, percentile, source
 REJECTED = "1ee6477d88f715d541a0c5fa8543dcb0164fe844d36f21e91a3533c6c76a50fe"
 PILOT = "73f09f2ce812834f07346cffa76ad2bac118280d958e90c146740bafd1a37e18"
 CODE = "9a5235e8d78a136c0464550cf86b80135a985ddb11ed264b2fbe309ba4316e4e"
+CURRENT = "f06bd07674da1adc97c2e0c61aba5b1ccb59f67252ab6cc05b14395d63ee5e69"
 DECISION = "1f817e0021dc08dbf5c05f20a69bb74d3e8059de49aee1605b588890ef0e76ca"
 CROSSOVER = "ddcf19934c59a2477722ebd07b83142b9ba462b8f0adaa3a967f9aeedd830571"
 PILOT_INIT = "5b0bf2610ee135d9290551cb30db9f5a432fe591e7581358f7d1755b0e85642c"
 FIELDS = ("kind id source due submit receipt permit dispatch send ack watch headers first "
           "slot start exit suspend on off cleanup terminal closed done release delay_ms events "
           "notice_us state clear export ok").split()
+CURRENT_FIELDS = FIELDS+["close_attempt"]
 SAMPLES = "us load free driver_kib daemon_kib waiting live completed".split()
 
 
@@ -29,16 +31,16 @@ def inputs(meta):
     paths.append(ROOT/"sdk/python/examples/repair_executor.py")
     paths += [HERE.parent/f for f in ("protocol.py", "run.py", "fair/trial.py", "fair/payload.py",
                                       "fixture/regression.py", "fixture/shipping.py", "fixture/oversize.py")]
-    check(digest(b"".join(p.read_bytes() for p in paths)) == CODE,
+    check(digest(b"".join(p.read_bytes() for p in paths)) == CURRENT,
           "measurement source or protocol changed")
     allowed = {"example": (REJECTED, PILOT, CODE), "full": (CODE,), "pilot": (PILOT, CODE)}
-    check(meta["protocol"] in allowed[meta["mode"]], "wrong series revision")
+    check(meta["protocol"] in (*allowed[meta["mode"]], CURRENT), "wrong series revision")
     sdk = {p.name: digest(p.read_bytes()) for p in (ROOT/"sdk/python/src/hocket").glob("*.py")}
     if meta["protocol"] in (PILOT, REJECTED):
         sdk.pop("calls.py", None)
         sdk.pop("call_queue.py", None)
         sdk["__init__.py"] = PILOT_INIT
-    elif "calls.py" in meta["installed"]["files"] and "call_queue.py" in sdk:
+    elif meta["protocol"] == CODE and "calls.py" in meta["installed"]["files"] and "call_queue.py" in sdk:
         # Only the module name changed after the recorded wheel. Recreate
         # its import line and verify the queue implementation byte-for-byte.
         sdk["calls.py"] = sdk.pop("call_queue.py")
@@ -101,13 +103,28 @@ def rejected(data):
             f"{n-len(repairs)}/{n} repairs missing")
 
 
+def delivery(rows, planned, sdk):
+    """Keep conditional fixes in the plan even if the read never finished."""
+    def count(field):
+        return sum(r.get(field) is not None for r in rows)
+    sent, ack = count("send"), count("ack")
+    terminal = count("terminal") if sdk else None
+    return dict(planned=planned, received=count("submit"), dispatched=count("dispatch"),
+                sent=sent, ack=ack, terminal=terminal, unconfirmed=sent-ack,
+                unresolved=ack-terminal if sdk else None, unsent=planned-sent,
+                closed=count("closed") if sdk else None, verified=count("done"))
+
+
 def loss(data, case):
     path, n, seed, width = case
     expected = plan(n)
+    fields = data.get("keys", FIELDS)
+    check(fields in (FIELDS, CURRENT_FIELDS), "partial schema")
+    sdk = path.upper() != "A"
     rows = {}
     for j, raw in enumerate(data.get("rows", []), 1):
-        check(len(raw) == len(FIELDS), "partial column count")
-        row = dict(zip(FIELDS, raw))
+        check(len(raw) == len(fields), "partial column count")
+        row = dict(zip(fields, raw))
         kind, i = key = row["kind"], row["id"]
         check(key not in rows and row["receipt"] == j and type(i) is int, "partial receipt")
         if kind in ("read", "fix"):
@@ -115,6 +132,19 @@ def loss(data, case):
         else:
             check(key in expected and row["due"] == expected[key] and
                   row["source"] == (i+seed)%width, "partial short command")
+        for a, b in (("submit", "dispatch"), ("dispatch", "send"), ("send", "ack"),
+                     ("ack", "terminal"), ("terminal", "done") if sdk else ("ack", "done")):
+            if row[b] is not None:
+                check(type(row[a]) is int and row[a] <= row[b], "partial clock order")
+        check((row["ok"] is True) == (row["done"] is not None), "partial result")
+        if sdk:
+            check((row["state"] in ("completed", "failed", "cancelled")) ==
+                  (row["terminal"] is not None), "partial terminal")
+        if sdk and fields == CURRENT_FIELDS:
+            if row["closed"] is not None:
+                check(row["headers"] <= row["close_attempt"] <= row["closed"], "stream exit")
+            if row["send"] is not None:
+                check(row["release"] is not None, "missing permit return")
         if row["ok"] is True:
             check(row["submit"] <= row["start"] <= row["exit"] <= row["done"]
                   and (path.upper() == "A" or (row["clear"] and row["state"] == "completed"
@@ -122,6 +152,23 @@ def loss(data, case):
             if kind == "fix":
                 check(row["export"] == i%2 and rows["read", i]["ok"], "partial export")
         rows[key] = row
+    all_stages = delivery(list(rows.values()), 2*n+len(expected), sdk)
+    shorts = delivery([row for key, row in rows.items() if key in expected], len(expected), sdk)
+    stops = [r["terminal"] for r in rows.values() if r["state"] in ("failed", "cancelled")]
+    after_failure = sorted(r["permit"] for r in rows.values()
+                           if stops and r["send"] is not None and r["send"] > min(stops))
+    halt = data.get("audit", {}).get("halt")
+    if fields == CURRENT_FIELDS:
+        if halt:
+            check(halt["sent"] == all_stages["sent"] and halt["issued"] == all_stages["dispatched"]
+                  and all(r[k] is None or r[k] <= halt["us"] for r in rows.values()
+                          for k in ("dispatch", "send")), "dispatch after stop")
+        check(not stops or (halt and not after_failure), "missing or late stop")
+        if sdk and rows:
+            check(data["audit"]["live_after_join"] == 0 and
+                  data["audit"]["unconfirmed_closes"] == sum(
+                      r["headers"] is not None and r["closed"] is None for r in rows.values()),
+                  "inconsistent cleanup")
     def distribution(kind, actual=False):
         values = []
         for key, due in expected.items():
@@ -134,7 +181,7 @@ def loss(data, case):
     zero = rows.get(("git", 0), {})
     stamps = [r[k] for r in rows.values() for k in
               "submit dispatch send ack watch headers first slot start exit on off cleanup "
-              "terminal closed done release".split() if type(r[k]) is int]
+              "terminal close_attempt closed done release".split() if type(r.get(k)) is int]
     stamps.extend(s[0] for s in data.get("samples", []))
     return dict(case=case, outcome=data["outcome"], timed=distribution("git"),
                 actual=distribution("git", True), digest=distribution("digest"),
@@ -146,6 +193,7 @@ def loss(data, case):
                 first_missing=sum(rows.get(("read", i), {}).get("start") is None for i in range(n)),
                 repairs=sum(rows.get(("fix", i), {}).get("ok") is True for i in range(n)),
                 failures=sum(r["state"] in ("failed", "cancelled") for r in rows.values()),
+                stages=all_stages, short=shorts, after_failure=after_failure,
                 last=max(stamps, default=None), diagnostics=data.get("diagnostics", {}))
 
 
@@ -153,7 +201,7 @@ def validate(data, case, history):
     path, n, seed, width = case
     sdk = path.upper() != "A"
     check(data["outcome"] == "complete", rejected(data))
-    check(data["case"] == case and data["commit"] == FIXTURE and data["keys"] == FIELDS
+    check(data["case"] == case and data["commit"] == FIXTURE and data["keys"] in (FIELDS, CURRENT_FIELDS)
           and data["removed"] is True and 1 <= data["peak_live"] <= 32, "cell metadata")
     expected = plan(n)
     waits = delays(history, n, seed or 81000)
@@ -163,8 +211,8 @@ def validate(data, case, history):
     records, checks = {}, []
     prev = 0
     for j, row in enumerate(data["rows"], 1):
-        check(len(row) == len(FIELDS), "field count")
-        r = dict(zip(FIELDS, row))
+        check(len(row) == len(data["keys"]), "field count")
+        r = dict(zip(data["keys"], row))
         kind, i = key = r["kind"], r["id"]
         check(type(i) is int and key not in records and r["receipt"] == j and r["ok"] is True,
               "receipt or outcome")
@@ -190,6 +238,8 @@ def validate(data, case, history):
                   <= r["closed"] <= r["done"] and r["exit"] <= r["terminal"]
                   and r["state"] == "completed" and r["clear"] is True and r["events"] >= 1
                   and type(r["notice_us"]) is int, "incomplete SDK path")
+            if data["keys"] == CURRENT_FIELDS:
+                check(r["terminal"] <= r["close_attempt"] <= r["closed"], "stream exit")
             check(r["slot"] is None or r["first"] <= r["slot"] <= r["terminal"], "SSE slot")
         else:
             check(r["dispatch"] == r["send"] == r["ack"] <= r["slot"] <= r["start"]
@@ -223,6 +273,9 @@ def validate(data, case, history):
         origins[lane].append(r["receipt"])
     check(all(x == sorted(x) for x in origins.values()), "within-call or continuation order")
     audit = data["audit"]
+    if data["keys"] == CURRENT_FIELDS:
+        check("halt" not in audit and audit["live_after_join"] == 0 and (not sdk or
+              audit["daemon_exit"] == audit["unconfirmed_closes"] == 0), "incomplete teardown")
     check(audit["clean_source"] and audit["trees_clear"] and bool(audit.get("read_back")) == sdk
           and max(r["done"] for r in ordered) <= audit["checked_us"] <= audit["shutdown_us"]
           <= data["removed_us"], "verification or cleanup")
@@ -243,6 +296,7 @@ def verify(folder, prior=None):
     history, sequence = inputs(meta), cases(meta["mode"])
     seen, last, losses = [], 0, []
     auto_stop = None
+    last_stop = False
     files = set()
     if (folder/"cross.json").exists():
         prior = prior or ROOT/"docs/repair-client"
@@ -274,17 +328,21 @@ def verify(folder, prior=None):
               data["installed"] == meta["installed"] and data["outcome"] == entry["outcome"],
               "order, resources or environment")
         last = entry["end"]
+        check(data["keys"] == (CURRENT_FIELDS if meta["protocol"] == CURRENT else FIELDS),
+              "wrong fields for driver")
         if data["outcome"] != "complete":
-            check(data["case"] == sequence[j] and data["keys"] == FIELDS
+            check(data["case"] == sequence[j]
                   and data["commit"] == FIXTURE and data["removed"] is True, rejected(data))
             record = loss(data, sequence[j])
             losses.append(record)
-            if meta["state"] == "auto-rejected" and sequence[j][0].upper() == "G":
-                check(not auto_stop and name == meta.get("auto_stop") and record["failures"]
+            if name == meta.get("auto_stop"):
+                check(meta["mode"] == "full" and sequence[j][0].upper() == "G"
+                      and data["outcome"] == "ValueError" and record["failures"]
                       and record["diagnostics"], "wrong auto stop")
                 auto_stop = name
             else:
                 check(meta["state"] == "arm-stop" and j == len(meta["order"])-1, rejected(data))
+                last_stop = True
             continue
         try:
             records = validate(data, sequence[j], history)
@@ -292,8 +350,14 @@ def verify(folder, prior=None):
             raise ValueError(f"{name}: {exc}") from exc
         seen.append((data, records))
     check({p.name for p in folder.glob("*.json.gz")} == files, "unexpected or missing files")
-    if meta["state"] == "arm-stop":
-        check(losses and not auto_stop, "missing stop")
+    check(meta.get("auto_stop") == auto_stop, "missing auto stop")
+    if meta["state"] in ("arm-stop", "host-stop"):
+        if meta["state"] == "arm-stop":
+            check(last_stop, "missing final stop")
+        else:
+            stop = meta["stop"]
+            check(len(meta["order"]) < len(sequence) and stop["case"] == sequence[len(meta["order"])]
+                  and (stop["load"] > 8 or stop["free"] < 10*1024**3), "invalid pre-start pause")
         for case in sequence[len(meta["order"]):]:
             losses.append(loss(dict(outcome="not-started"), case))
     else:
@@ -301,7 +365,17 @@ def verify(folder, prior=None):
               meta["state"] == "auto-rejected" and auto_stop) and
               len(seen)+len(losses) == len(sequence), "unfinished or mixed series")
     if seen:
-        exported(folder)
+        try:
+            exported(folder)
+        except (OSError, ValueError) as exc:
+            # Partial forensic copies can omit exports. Keep the rejection
+            # while still exposing both stops and the untouched suffix.
+            if not losses:
+                raise
+            stopped = [f"{r['case']} {r['outcome']} {r['repairs']}/{r['case'][1]} repairs, "
+                       f"{len(r['timed'])} timed Git" for r in losses if r["outcome"] != "not-started"]
+            suffix = sum(r["outcome"] == "not-started" for r in losses)
+            raise ValueError(f"invalid exports, {stopped}, {suffix} unstarted") from exc
     meta["losses"] = losses
     return meta, seen
 
@@ -337,6 +411,11 @@ def main():
     if meta["losses"]:
         print("Archive contains rejected or unstarted plans.")
         print(summary.split("## Completed cells")[0])
+        print("The frozen Unsent column counts missing outer receipts. Here unsent counts missing sends.")
+        for item in meta["losses"]:
+            print(*item["case"], item["outcome"], "permits sent after failure", item["after_failure"])
+            for scope in ("stages", "short"):
+                print(" ", scope, *(f"{k}={v}" for k, v in item[scope].items() if v is not None))
         if not args.check and not args.write:
             raise SystemExit(1)
 

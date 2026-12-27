@@ -3,6 +3,9 @@ import copy
 import gzip
 import json
 import math
+import shutil
+import tempfile
+from pathlib import Path
 import unittest
 
 import verify as audit
@@ -58,6 +61,87 @@ class ClientEvidence(unittest.TestCase):
         self.assertEqual(loss["missing"], 201)
         self.assertEqual(loss["actual"], [math.inf]*160)
         self.assertIsNone(loss["last"])
+
+    def test_actual_unconfirmed_posts_are_distinct_from_unsent(self):
+        main = audit.ROOT/"docs/repair-client"
+        full = json.loads(gzip.decompress((main/"cell-04.json.gz").read_bytes()))
+        for data, after, plan, sent, ack, terminal in [
+            (self.failed, 320, 327, 320, 319, 315), (full, 51, 2249, 51, 50, 47)
+        ]:
+            loss = audit.loss(data, data["case"])
+            self.assertEqual(loss["after_failure"], [after])
+            stages = loss["stages"]
+            self.assertEqual((stages["planned"], stages["sent"], stages["ack"], stages["terminal"]),
+                             (plan, sent, ack, terminal))
+            self.assertEqual(stages["unconfirmed"], 1)
+            self.assertEqual(stages["unresolved"], ack-terminal)
+            self.assertEqual(stages["unsent"], plan-sent)
+        self.assertEqual(loss["missing"], 163)
+        self.assertEqual(loss["short"], dict(planned=201, received=38, dispatched=21, sent=21,
+                         ack=20, terminal=19, unconfirmed=1, unresolved=1, unsent=180,
+                         closed=18, verified=18))
+
+    def test_current_verifier_rejects_post_after_halt_even_on_tied_clocks(self):
+        # The first row was already in flight, with unknown acceptance.
+        row = dict(kind="read", id=0, source=0, receipt=1, due=0, submit=0, dispatch=1,
+                   permit=1, send=1, release=2)
+        data = dict(case=["G", 8, 0, 4], keys=audit.CURRENT_FIELDS, outcome="OSError",
+                    audit=dict(halt=dict(us=1, issued=1, sent=1), live_after_join=0,
+                               unconfirmed_closes=0),
+                    rows=[[row.get(k) for k in audit.CURRENT_FIELDS]])
+        loss = audit.loss(data, data["case"])
+        self.assertEqual(loss["stages"]["unconfirmed"], 1)
+        self.assertEqual(loss["stages"]["unsent"], 31)
+        data["audit"]["halt"]["sent"] = 0
+        with self.assertRaisesRegex(ValueError, "dispatch after stop"):
+            audit.loss(data, data["case"])
+
+    def test_auto_rejection_then_second_stop(self):
+        main = audit.ROOT/"docs/repair-client"
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            for f in main.iterdir():
+                if f.name.startswith(("0.", "1.", "cell-01.", "cell-02.", "cell-03.", "cell-04.")):
+                    shutil.copyfile(f, target/f.name)
+            meta = json.loads((main/"series.json").read_bytes())
+            meta.update(state="host-stop", order=meta["order"][:4],
+                        stop=dict(case=meta["order"][4]["case"], load=9, free=2**40))
+            def write():
+                (target/"series.json").write_text(json.dumps(meta))
+
+            write()
+            paused, _ = audit.verify(target)
+            self.assertEqual(paused["losses"][1]["outcome"], "not-started")
+            self.assertEqual(len(paused["losses"]), 19)
+            fifth = json.loads((main/"series.json").read_bytes())["order"][4]
+            meta["order"].append(dict(fifth, outcome="host-stop"))
+            del meta["stop"]
+            meta["state"] = "arm-stop"
+            part = json.loads(gzip.decompress((main/"cell-05.json.gz").read_bytes()))
+            part.update(outcome="host-stop", rows=[], samples=[], peak_live=0, audit={}, diagnostics={})
+            (target/"cell-05.json.gz").write_bytes(gzip.compress(json.dumps(part).encode()))
+            write()
+            result, complete = audit.verify(target)
+            self.assertEqual(len(complete), 3)
+            first, second, *suffix = result["losses"]
+            self.assertEqual((first["repairs"], first["outcome"]), (11, "ValueError"))
+            self.assertEqual((second["first_missing"], second["outcome"]), (1024, "host-stop"))
+            self.assertEqual(second["short"]["unsent"], 201)
+            self.assertEqual(second["timed"], [math.inf]*160)
+            self.assertEqual(len(suffix), 17)
+            self.assertTrue(all(i["outcome"] == "not-started" for i in suffix))
+            meta["auto_stop"] = "cell-03.json.gz"
+            write()
+            with self.assertRaises(ValueError):
+                audit.verify(target)
+
+    def test_historical_module_alias_only_applies_to_old_measurements(self):
+        meta = json.loads((audit.ROOT/"docs/repair-client/series.json").read_bytes())
+        self.assertIn("calls.py", meta["installed"]["files"])
+        audit.inputs(meta)
+        meta["protocol"] = audit.CURRENT
+        with self.assertRaisesRegex(ValueError, "installed SDK hash mismatch"):
+            audit.inputs(meta)
 
     def test_registered_orders_are_balanced(self):
         order = audit.cases("full")

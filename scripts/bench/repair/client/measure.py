@@ -31,7 +31,7 @@ import run
 # Trial also imports an old standalone queue. Replace it before any admission.
 STAGES = ("kind id source due submit receipt permit dispatch send ack watch headers "
           "first slot start exit suspend on off cleanup terminal closed done release "
-          "delay_ms events notice_us state clear export ok").split()
+          "delay_ms events notice_us state clear export ok close_attempt").split()
 SAMPLES = "us load free driver_kib daemon_kib waiting live completed".split()
 WATCH = {8: 60, 128: 120, 1024: 300}
 
@@ -110,6 +110,60 @@ class Cell(Trial):
         self.executor = self.process = None
         self.audit = {}
 
+    # Separate the synchronous stop decision from failure propagation. An
+    # observer can still be closing its SSE context when another task runs.
+    failure = None
+    halt = None
+
+    def stopped(self):
+        return self.failure is not None or self.finished.done()
+
+    def stop(self, exc):
+        if not self.stopped():
+            self.failure = exc
+            self.halt = dict(us=self.us(), issued=self.issued,
+                             sent=sum("send" in r for r in self.rows.values()),
+                             error=type(exc).__name__)
+
+    def spawn(self, coro, *, observer=None):
+        # The frozen Run.spawn propagates errors only in a task callback.
+        # Close the gate inline, even on a sample, injection or resume error.
+        async def guarded():
+            try:
+                await coro
+            except BaseException as exc:
+                self.stop(exc)
+                raise
+
+        def done(task):
+            self.tasks.discard(task)
+            if task.cancelled():
+                # A task cancelled before its first poll never ran its finally.
+                coro.close()
+                error = asyncio.CancelledError()
+            else:
+                error = task.exception()
+            if error is not None:
+                self.stop(error)
+                if not self.finished.done():
+                    self.finished.set_exception(self.failure)
+            if observer is not None and observer[1].get("_active"):
+                self.retire(*observer)
+
+        task = asyncio.create_task(guarded())
+        self.tasks.add(task)
+        task.add_done_callback(done)
+
+    def retire(self, ticket, row):
+        # live counts client-owned slots, never the number of remote tasks.
+        # The queue's release is idempotent, including after suspension.
+        if ticket is not None:
+            row.setdefault("release", self.us())
+            ticket.release()
+        if row.pop("_active", False):
+            self.live -= 1
+            self.limit.release()
+
     def receipt(self, kind, i, due, owner):
         key = kind, i
         self.rows[key] = dict(kind=kind, id=i, source=owner, due=due, submit=self.us(),
@@ -130,6 +184,8 @@ class Cell(Trial):
         for due, kind, i in self.arrivals:
             if due:
                 await asyncio.sleep(max(0, due-self.us())/1e6)
+            if self.stopped():
+                return
             source = self.owner(i)
             self.queue.put_nowait(source, self.receipt(kind, i, due, source))
 
@@ -144,8 +200,9 @@ class Cell(Trial):
                     json.loads((self.files/f"{i}.report").read_bytes()) == report, "export")
             row["export"] = i%2
         row.update(ok=True, done=self.us())
-        self.live -= 1
-        self.limit.release()
+        self.retire(None, row)
+        if self.stopped():
+            return
         if kind == "read":
             owner = row["source"]
             key = self.receipt("fix", i, row["done"], owner)
@@ -157,12 +214,14 @@ class Cell(Trial):
 
     async def observe(self, ticket, task_id, row):
         try:
-            await self.executor.observe(ticket, task_id, row)
+            await self.executor.observe(ticket, task_id, row, self.stop)
             await self.exits[ticket.item].wait()
             self.terminal(row)
+        except BaseException as exc:
+            self.stop(exc)
+            raise
         finally:
-            row.setdefault("release", self.us())
-            ticket.release()
+            self.retire(ticket, row)
 
     async def worker(self):
         # Run provides two local workers. Only one serial sender feeds the SDK.
@@ -170,35 +229,58 @@ class Cell(Trial):
             if self.posting:
                 return
             self.posting = True
-        while True:
+        while not self.stopped():
             await self.limit.acquire()
-            ticket = await self.queue.get()
-            self.issued += 1
-            self.live += 1
-            self.peak_live = max(self.peak_live, self.live)
-            row = self.rows[ticket.item]
-            row.update(permit=self.issued, dispatch=self.us())
-            if self.executor:
-                kind, i = ticket.item
-                spec = dict(repo=str(self.root/"fixture"), base_ref="HEAD",
-                            commands=[shlex.join(self.command(kind, i))], llm_provider="mock",
-                            llm_wait_ms=self.waits[i] if kind == "read" else 0, keep_worktree=False)
-                try:
+            ticket = row = None
+            handed_off = False
+            try:
+                if self.stopped():
+                    return
+                ticket = await self.queue.get()
+                if self.stopped():
+                    return
+                self.issued += 1
+                self.live += 1
+                self.peak_live = max(self.peak_live, self.live)
+                row = self.rows[ticket.item]
+                row.update(permit=self.issued, dispatch=self.us(), _active=True)
+                if self.executor:
+                    kind, i = ticket.item
+                    spec = dict(repo=str(self.root/"fixture"), base_ref="HEAD",
+                                commands=[shlex.join(self.command(kind, i))], llm_provider="mock",
+                                llm_wait_ms=self.waits[i] if kind == "read" else 0, keep_worktree=False)
+                    # No yield from this check to recording send and invoking create_task.
+                    if self.stopped():
+                        return
                     task_id = await self.executor.start(ticket, spec, row)
-                except BaseException:
-                    ticket.release()
-                    raise
-                self.spawn(self.observe(ticket, task_id, row))
-            else:
-                row["send"] = row["ack"] = row["dispatch"]
-                try:
+                    if self.stopped():
+                        return  # The in-flight request was acknowledged. Keep that fact.
+                    self.spawn(self.observe(ticket, task_id, row), observer=(ticket, row))
+                    handed_off = True
+                else:
+                    row["send"] = row["ack"] = row["dispatch"]
                     async with self.compute:
+                        if self.stopped():
+                            return
                         self.running += 1
-                        await self.stage(ticket.item)
-                        self.running -= 1
-                finally:
-                    row["release"] = self.us()
-                    ticket.release()
+                        try:
+                            await self.stage(ticket.item)
+                        finally:
+                            self.running -= 1
+                    if "suspend" in row:
+                        row["release"] = self.us()
+                        ticket.release()
+                        handed_off = True  # Local resume owns the live slot.
+            except BaseException as exc:
+                self.stop(exc)
+                raise
+            finally:
+                if row is None:
+                    if ticket is not None:
+                        ticket.release()
+                    self.limit.release()
+                elif not handed_off:
+                    self.retire(ticket, row)
 
     async def sample(self):
         ids = [os.getpid()] + ([self.process.pid] if self.process else [])
@@ -222,7 +304,17 @@ class Cell(Trial):
             self.process = process
             if client:
                 self.executor = RepairExecutor(client, self.us)
-            await super().run(binary)
+            try:
+                await super().run(binary)
+            finally:
+                # Run has joined its children. Also account for local resumes
+                # cancelled while suspended or before their first poll.
+                if self.live:
+                    for row in self.rows.values():
+                        self.retire(None, row)
+                self.audit["live_after_join"] = self.live
+                if self.halt is not None:
+                    self.audit["halt"] = self.halt
             require(self.live == 0 and self.issued == len(self.rows), "missing commands")
             self.audit["trees_clear"] = True  # Run.run checked task directories.
             if client:
@@ -252,9 +344,13 @@ async def child(case, output, binary, payload):
         outcome = "complete"
         try:
             await cell.measure(binary, output)
-        except Exception as error:
+        except (Exception, asyncio.CancelledError) as error:
             # Exception text, paths, daemon IDs and log contents are not published.
             outcome = "host-stop" if str(error) == "host guard" else type(error).__name__
+        if cell.process is not None:
+            cell.audit["daemon_exit"] = cell.process.returncode
+            cell.audit["unconfirmed_closes"] = sum(
+                "headers" in r and "closed" not in r for r in cell.rows.values())
         result = dict(case=case, commit=cell.commit, outcome=outcome, keys=STAGES,
                       rows=[[r.get(k) for k in STAGES] for r in cell.rows.values()],
                       samples=cell.samples, sample_keys=SAMPLES, peak_live=cell.peak_live,

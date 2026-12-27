@@ -105,7 +105,8 @@ def main():
         # isolated A/P comparison running in its original order.
         if (args.mode == "full" and case[0].upper() == "G" and data["outcome"] == "ValueError"
                 and data["removed"] and data["installed"] == meta["installed"]
-                and data.get("diagnostics")):
+                and data.get("diagnostics") and data["audit"].get("daemon_exit") == 0
+                and data["audit"].get("unconfirmed_closes") == 0):
             meta["auto_stop"] = name
             save("running")
             print("Auto backend rejected", name, data["diagnostics"], flush=True)
