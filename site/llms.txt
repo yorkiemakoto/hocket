@@ -1,0 +1,22 @@
+# Hocket
+
+> Hocket is an Apache-2.0 Rust execution kernel for trusted coding agents on one host. It queues shell commands, prepares a separate Git worktree per task by default, schedules CPU and I/O slots, and keeps output logs after cleanup.
+
+The daemon runs commands as its user. Keep it on loopback with trusted clients and code. Hocket does not provide authentication, a sandbox or hard CPU and memory limits. Clients own agent sessions and real model calls. The daemon's optional model step is a mock wait.
+
+## Guides
+
+- [Overview and common questions]({{base}}): architecture, scope and quickstart
+- [Documentation]({{base}}docs/): install on macOS or Linux, submit a task, read logs and use the SDKs
+- [CLI, HTTP API and MCP]({{docs}}reference.md)
+- [API specification]({{repo}}/blob/main/openapi.json)
+- [Operating limits]({{docs}}limitations.md)
+- [Source code and license]({{repo}})
+
+## Measurement sources
+
+- [64-session benchmark]({{base}}benchmarks/): single-host offline replay with scripted edits and independent tests. Each configuration ran once for a ten-second arrival window. The results do not establish sustained capacity.
+- [Methods and exact builds]({{docs}}repair-sessions.md): the candidate used d9b36ed plus the #39 worktree changes. The measured SDK predates #36.
+- [Six-pair candidate timings]({{base}}data/repair-64.csv): 281 jobs, scheduled arrival and completion in microseconds
+- [Run summaries]({{base}}data/repair-sessions.csv): 20 configurations including failures
+- [Separate 1,024-repair replay]({{docs}}repair-w4.md): different builds, arrival schedule and queue

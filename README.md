@@ -10,7 +10,7 @@ shell commands, limits how many run at once and keeps logs after cleanup.
 Each task gets its own Git worktree by default. Submit work from the CLI,
 Python, a browser or HTTP.
 
-[Quickstart](#quickstart) · [Python](sdk/python/README.md) · [Web](sdk/web/README.md) · [HTTP API](docs/reference.md#http-api) · [CLI](docs/reference.md#cli) · [Session results](#short-git-checks-under-load) · [Compare runtimes](docs/comparison.md)
+[Website](https://yorkiemakoto.github.io/hocket/) · [Quickstart](#quickstart) · [Python](sdk/python/README.md) · [Web](sdk/web/README.md) · [HTTP API](docs/reference.md#http-api) · [CLI](docs/reference.md#cli) · [Session results](#short-git-checks-under-load) · [Compare runtimes](docs/comparison.md)
 
 **Can a short Git check finish while agents are busy?** In a
 [10-second offline replay](docs/repair-sessions.md) on one Mac, a

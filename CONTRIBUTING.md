@@ -16,6 +16,7 @@ out, how to build and test it, and what CI runs on a change.
 | `sdk/` | [Web client and browser example](sdk/web/README.md) and [Python client and agent script](sdk/python/README.md) |
 | `scripts/` | `bench-tools.sh` and the three measurement drivers behind [Comparison](docs/comparison.md) |
 | `openapi.json` | the OpenAPI 3.1 contract the daemon serves at `/openapi.json` |
+| `site/` | [Website](#website) templates, local assets and static build |
 | `docs/` | the documents linked from the [README](README.md) |
 | `.github/workflows/` | the workflows described in [CI](#ci) |
 
@@ -97,6 +98,30 @@ against the corresponding table. The [runtime charts](docs/comparison.md#measure
 use a logarithmic axis. Check the rendered pages at desktop and phone
 widths on light and dark backgrounds.
 
+## Website
+
+From the repository root, build and preview the [Hocket website](https://yorkiemakoto.github.io/hocket/)
+with Python 3.9 or newer. The build uses the standard library.
+
+```sh
+python3 site/build.py
+python3 -m http.server 8000 --bind 127.0.0.1 --directory _site
+```
+
+Open [the local preview](http://127.0.0.1:8000/) and check the three pages at
+desktop and phone widths. Edit the HTML in `site/` and shared files under
+`site/assets/`. The Geist Latin variable font comes from
+[`@fontsource-variable/geist` 6.0.1](https://www.npmjs.com/package/@fontsource-variable/geist/v/6.0.1)
+under the [SIL Open Font License](site/assets/geist-license.txt).
+
+Keep the benchmark text, [sources](docs/repair-sessions.md), timing CSVs and
+`site/llms.txt` aligned. The build reads the run summaries, checks links
+and writes HTML, structured data and a sitemap to the ignored `_site/`.
+The canonical project URL lives in `site/build.py`. Use GitHub Actions as
+the repository's Pages source. Only the generated site is uploaded.
+Each push to `main` starts a build. The deployment job checks the current
+branch tip to skip superseded builds. To retry, dispatch Pages on `main`.
+
 ## CI
 
 All workflows in `.github/workflows/` also support manual runs.
@@ -104,6 +129,7 @@ All workflows in `.github/workflows/` also support manual runs.
 | Workflow | Automatic triggers | What it runs |
 | --- | --- | --- |
 | `ci.yml` | push to `main`, pull requests | rustfmt, Clippy and workspace tests (default and all features), and Rust docs (all features). See [Testing](#testing) |
+| `pages.yml` | pull requests, push to `main`, manual on `main` | build and check the [website](#website), deploy from `main` only |
 | `benchmark.yml` | weekly | `hocket-bench` with available competitor toolchains, with the report saved as a step summary and an artifact |
 | `audit.yml` | push to `main`, pull requests, weekly | `cargo audit` against the RustSec advisory database |
 | `checks.yml` | push to `main`, pull requests | `shellcheck` on `scripts/bench-tools.sh`, Python and Node syntax checks, and `scripts/check_readme_links.py` on the Markdown docs |

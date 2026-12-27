@@ -1,0 +1,67 @@
+<div class="wrap subpage">
+  <div class="eyebrow">Benchmarks · Offline replay</div>
+  <h1>Git latency under load</h1>
+  <p class="lead">Can short Git checks stay responsive while longer repairs finish? On one Mac, a Hocket candidate with six CPU and six I/O slots finished 256 verified repairs and 25 Git checks in ten seconds.</p>
+  <div class="columns">
+    <aside aria-label="Benchmark sections">
+      <a href="#slots">Slot counts</a>
+      <a href="#progress">Session progress</a>
+      <a href="#controls">Asyncio comparison</a>
+      <a href="#method">Method and limits</a>
+      <a href="#data">Data and sources</a>
+    </aside>
+    <div class="article">
+      <section id="slots">
+        <h2>Which slot count met the target?</h2>
+        <p>With 64 simulated sessions, only the run with six pairs met every target. One pair is one CPU and one I/O slot. The client and the daemon both limited concurrency.</p>
+        <figure>
+          <figcaption>Steady Git latency at p95 <span>Lower is better</span></figcaption>
+          {{chart}}
+        </figure>
+        <p>Steady Git p95 fell from 2,579 ms with two pairs to 123 ms with six. This includes queueing, checkout, <code>git rev-parse --verify HEAD</code> and cleanup. The steady group had 19 jobs, so nearest-rank p95 is the slowest one.</p>
+      </section>
+      <section id="progress">
+        <h2>Did longer tasks fall behind?</h2>
+        <p>Each session was due one repair every 2.5 seconds. Backlog includes all scheduled repairs and Git checks still unfinished, even if the client has yet to submit them. Progress counts sessions that completed a repair in every interval.</p>
+        <div class="scroll" role="region" tabindex="0" aria-label="Backlog at each cutoff">
+          <table>
+            <thead><tr><th>Pairs</th><th>2.5s</th><th>5s</th><th>7.5s</th><th>10s</th><th>Progress</th></tr></thead>
+            <tbody>{{backlog}}</tbody>
+          </table>
+        </div>
+        <p>With six pairs, one Git job crossed the five-second boundary. By ten seconds all work had finished. With two pairs, the remaining 115 repairs and four checks took another 5.87 seconds to drain.</p>
+        <h3>Machine time per verified repair</h3>
+        <p>At six pairs the full run, including setup, waits, audit and teardown, took 10.790 seconds. Dividing by 256 verified repairs gives <strong>42.15 machine milliseconds per repair</strong>. Individual repair p95 was 1.484 seconds because jobs overlapped. Moving from two to six pairs raised aggregate CPU time from 29.18 to 35.54 seconds.</p>
+        <a href="{{docs}}repair-sessions.md#what-the-cost-estimate-covers">Check the host cost assumptions {{icon:out}}</a>
+      </section>
+      <section id="controls">
+        <h2>How did asyncio compare?</h2>
+        <p>The same workload ran with six execution permits and 16 simulated model streams per configuration. Two Python asyncio controls called Git directly. Both serialized removals. The narrow lock released after registration became visible, while the full lock covered the whole worktree add.</p>
+        <div class="scroll" role="region" tabindex="0" aria-label="Six-permit control runs">
+          <table>
+            <thead><tr><th>Configuration</th><th>Jobs left at 10s</th><th>Steady Git p95</th><th>Host busy</th></tr></thead>
+            <tbody>{{controls}}</tbody>
+          </table>
+        </div>
+        <p>The full-lock control had 61 repair timeouts, one child error and a failed cleanup check. Its latency is excluded. The other three runs eventually passed all checks. At four permits the narrow lock left 108 jobs, fewer than at six. Host load varied between runs, so the table cannot establish a general speedup.</p>
+      </section>
+      <section id="method">
+        <h2>Method and limits</h2>
+        <p>On 27 December 2026, each configuration ran once on a 12-logical-CPU, 32 GiB arm64 Mac. Sessions read a real Python fixture, reproduced an error, applied a scripted edit and ran independent checks. Model replies and waits were replayed offline.</p>
+        <p>Both Hocket runs used the Python SDK from <a href="{{repo}}/tree/d9b36ed3cba13399e192acb524c06190207cb011/sdk/python">d9b36ed</a>. The candidate added the <a href="{{repo}}/pull/39">#39 worktree patch</a> to that baseline. The same patch landed in <a href="{{repo}}/pull/40">#40</a>. The replay predates the newer SDK queues.</p>
+        <p>Timing starts at scheduled arrival. Targets included sub-second p95 for both Git groups, repair p95 under 2.5 seconds, progress in every interval, no net backlog growth, drain within 2.5 seconds and all jobs verified. This short replay does not measure sustainable capacity, real model costs or cloud performance.</p>
+      </section>
+      <section id="data">
+        <h2>Data and sources</h2>
+        <p>Use the six-pair timing extract to recompute p95 and backlog without running a workload. The 20 summaries include failed runs. Full process logs and the local driver are outside the repository.</p>
+        <ul class="refs">
+          <li><a href="{{root}}data/repair-64.csv" download>281 job timings · CSV</a></li>
+          <li><a href="{{root}}data/repair-sessions.csv" download>20 run summaries · CSV</a></li>
+          <li><a href="{{docs}}repair-sessions.md#check-the-numbers-offline">Recalculate the results with Python {{icon:out}}</a></li>
+          <li><a href="{{docs}}comparison.md">Runtime comparison and controls {{icon:out}}</a></li>
+          <li><a href="{{docs}}repair-w4.md">Separate 1,024-repair experiment {{icon:out}}</a></li>
+        </ul>
+      </section>
+    </div>
+  </div>
+</div>
