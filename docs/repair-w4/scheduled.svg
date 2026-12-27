@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 430" role="img" aria-labelledby="title description">
+<title id="title">Busy Git completion in the W4 replay</title>
+<desc id="description">Each row shows four scheduled completion p95 values as open circles and one pooled p95 as a diamond. The vertical target is 1000 ms.</desc>
+<rect width="1040" height="430" rx="12" fill="#fafaf7"/>
+<g font-family="system-ui, sans-serif" font-size="15" fill="#20313b">
+<text x="28" y="38" font-size="23" font-weight="bold">Busy Git completion · scheduled p95</text>
+<text x="28" y="66">Open circles show four serial blocks in order from top to bottom. Diamonds pool their Git requests.</text>
+<text x="890" y="106" text-anchor="end">Pooled</text>
+<text x="1014" y="106" text-anchor="end">Under 1 s</text>
+<path d="M224.0,118 V364" stroke="#cfd9dc" stroke-dasharray="4 3"/>
+<text x="224.0" y="106" text-anchor="middle">0</text>
+<path d="M338.0,118 V364" stroke="#cfd9dc" stroke-dasharray="4 3"/>
+<text x="338.0" y="106" text-anchor="middle">500</text>
+<path d="M452.0,118 V364" stroke="#b74128" stroke-dasharray="4 3"/>
+<text x="452.0" y="106" text-anchor="middle">1000</text>
+<path d="M566.0,118 V364" stroke="#cfd9dc" stroke-dasharray="4 3"/>
+<text x="566.0" y="106" text-anchor="middle">1500</text>
+<path d="M680.0,118 V364" stroke="#cfd9dc" stroke-dasharray="4 3"/>
+<text x="680.0" y="106" text-anchor="middle">2000</text>
+<path d="M794.0,118 V364" stroke="#cfd9dc" stroke-dasharray="4 3"/>
+<text x="794.0" y="106" text-anchor="middle">2500</text>
+<text x="28" y="153" font-weight="bold" fill="#934417">A · SDK + #37 auto</text>
+<path d="M224,148 H794" stroke="#d8dedc"/>
+<circle cx="733.7" cy="127" r="4" fill="white" stroke="#934417" stroke-width="2"><title>Seed 1 · 2235.611 ms</title></circle>
+<circle cx="762.0" cy="137" r="4" fill="white" stroke="#934417" stroke-width="2"><title>Seed 2 · 2359.461 ms</title></circle>
+<circle cx="737.5" cy="159" r="4" fill="white" stroke="#934417" stroke-width="2"><title>Seed 3 · 2251.983 ms</title></circle>
+<circle cx="729.5" cy="169" r="4" fill="white" stroke="#934417" stroke-width="2"><title>Seed 41004 · 2217.297 ms</title></circle>
+<path d="M741.3,142 l6,6 -6,6 -6,-6 z" fill="#934417"/>
+<text x="890" y="153" font-weight="bold" text-anchor="end">2268.9 ms</text>
+<text x="1014" y="153" text-anchor="end">460/640</text>
+<text x="28" y="213" font-weight="bold" fill="#525398">B · asyncio + Git CLI</text>
+<path d="M224,208 H794" stroke="#d8dedc"/>
+<circle cx="315.0" cy="187" r="4" fill="white" stroke="#525398" stroke-width="2"><title>Seed 1 · 398.965 ms</title></circle>
+<circle cx="323.1" cy="197" r="4" fill="white" stroke="#525398" stroke-width="2"><title>Seed 2 · 434.767 ms</title></circle>
+<circle cx="341.7" cy="219" r="4" fill="white" stroke="#525398" stroke-width="2"><title>Seed 3 · 516.090 ms</title></circle>
+<circle cx="327.5" cy="229" r="4" fill="white" stroke="#525398" stroke-width="2"><title>Seed 41004 · 453.923 ms</title></circle>
+<path d="M330.9,202 l6,6 -6,6 -6,-6 z" fill="#525398"/>
+<text x="890" y="213" font-weight="bold" text-anchor="end">468.8 ms</text>
+<text x="1014" y="213" text-anchor="end">640/640</text>
+<text x="28" y="273" font-weight="bold" fill="#007367">C · SDK + #39 auto</text>
+<path d="M224,268 H794" stroke="#d8dedc"/>
+<circle cx="246.6" cy="247" r="4" fill="white" stroke="#007367" stroke-width="2"><title>Seed 1 · 98.950 ms</title></circle>
+<circle cx="245.8" cy="257" r="4" fill="white" stroke="#007367" stroke-width="2"><title>Seed 2 · 95.507 ms</title></circle>
+<circle cx="245.8" cy="279" r="4" fill="white" stroke="#007367" stroke-width="2"><title>Seed 3 · 95.510 ms</title></circle>
+<circle cx="246.4" cy="289" r="4" fill="white" stroke="#007367" stroke-width="2"><title>Seed 41004 · 98.425 ms</title></circle>
+<path d="M246.3,262 l6,6 -6,6 -6,-6 z" fill="#007367"/>
+<text x="890" y="273" font-weight="bold" text-anchor="end">97.6 ms</text>
+<text x="1014" y="273" text-anchor="end">640/640</text>
+<text x="28" y="333" font-weight="bold" fill="#436681">D · SDK + #39 named</text>
+<path d="M224,328 H794" stroke="#d8dedc"/>
+<circle cx="246.3" cy="307" r="4" fill="white" stroke="#436681" stroke-width="2"><title>Seed 1 · 97.856 ms</title></circle>
+<circle cx="245.8" cy="317" r="4" fill="white" stroke="#436681" stroke-width="2"><title>Seed 2 · 95.471 ms</title></circle>
+<circle cx="246.3" cy="339" r="4" fill="white" stroke="#436681" stroke-width="2"><title>Seed 3 · 97.784 ms</title></circle>
+<circle cx="245.6" cy="349" r="4" fill="white" stroke="#436681" stroke-width="2"><title>Seed 41004 · 94.582 ms</title></circle>
+<path d="M246.3,322 l6,6 -6,6 -6,-6 z" fill="#436681"/>
+<text x="890" y="333" font-weight="bold" text-anchor="end">97.6 ms</text>
+<text x="1014" y="333" text-anchor="end">640/640</text>
+<text x="28" y="398">Milliseconds from planned arrival to verified success. Shared queue, four sources, local replay. Only D has a fixture identity.</text>
+</g></svg>

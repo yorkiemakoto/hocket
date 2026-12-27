@@ -138,6 +138,15 @@ identity local to the fixture it was **96 ms** and **430 ms**. The SDK
 missed the one-second target in every anonymous block. This is a
 fixture configuration effect with different Git lock scopes.
 
+[A fresh four-block runtime comparison](docs/repair-w4.md) held the
+installed SDK and shared four-source CallQueue fixed. Without a fixture
+committer, busy Git p95 from planned arrival to verified completion was
+**2,269 ms** on the original #37 build, **98 ms** on #39 and **469 ms**
+on native asyncio with guarded Git CLI worktrees. Both #39 and asyncio
+finished 640/640 timed requests under one second. On #39 some repairs
+still waited **52 s** to start. These are separate release builds on a
+local replay with different Git lock scopes and transport costs.
+
 ### One command across runtimes
 
 On the same runner, a Hocket task took **7.1 ms** at p50 with a gix
