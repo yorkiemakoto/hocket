@@ -1,0 +1,90 @@
+{
+  "scope": "recheck-only",
+  "mode": "probe",
+  "state": "stopped",
+  "records": [
+    {
+      "role": "baseline",
+      "backend": "git-cli",
+      "variant": "absent",
+      "debug": false,
+      "planned": 1,
+      "state": "unrun"
+    },
+    {
+      "role": "baseline",
+      "backend": "gix",
+      "variant": "configured",
+      "debug": false,
+      "planned": 1,
+      "state": "unrun"
+    },
+    {
+      "role": "baseline",
+      "backend": "auto",
+      "variant": "absent",
+      "debug": false,
+      "planned": 1,
+      "state": "unrun"
+    },
+    {
+      "role": "candidate",
+      "backend": "auto",
+      "variant": "absent",
+      "debug": true,
+      "planned": 1,
+      "state": "unrun"
+    },
+    {
+      "role": "candidate",
+      "backend": "auto",
+      "variant": "configured",
+      "debug": true,
+      "planned": 1,
+      "state": "unrun"
+    },
+    {
+      "role": "candidate",
+      "backend": "auto",
+      "variant": "partial",
+      "debug": true,
+      "planned": 1,
+      "state": "unrun"
+    },
+    {
+      "role": "candidate",
+      "backend": "auto",
+      "variant": "invalid-date",
+      "debug": true,
+      "planned": 1,
+      "state": "unrun"
+    },
+    {
+      "role": "candidate",
+      "backend": "auto",
+      "variant": "overridden",
+      "debug": true,
+      "planned": 1,
+      "state": "unrun"
+    },
+    {
+      "role": "candidate",
+      "backend": "auto",
+      "variant": "user-overflow",
+      "debug": true,
+      "planned": 1,
+      "state": "unrun"
+    },
+    {
+      "role": "candidate",
+      "backend": "auto",
+      "variant": "core-overflow",
+      "debug": true,
+      "planned": 1,
+      "state": "unrun"
+    }
+  ],
+  "checkout": "133313692cd60bc31e9ee9a4003998121bb76233",
+  "planned": 10,
+  "error": "ValueError"
+}

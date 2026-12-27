@@ -1,0 +1,272 @@
+{
+  "scope": "recheck-only",
+  "mode": "smoke",
+  "state": "passed",
+  "records": [
+    {
+      "role": "baseline",
+      "arm": "A",
+      "debug": false,
+      "planned": 32,
+      "state": "passed",
+      "guards": [
+        {
+          "total": 218.8,
+          "top": 96.1,
+          "builds": 0,
+          "load": 3.86474609375,
+          "free": 13447790592
+        }
+      ],
+      "session": {
+        "empty_before": true,
+        "empty_after": true,
+        "removed": true,
+        "listener_before": true,
+        "listener_after": true,
+        "delivery": "reported",
+        "returncode": 0,
+        "left_at_exit": 0
+      },
+      "installed": {
+        "files": {
+          "__init__.py": "47f422f4d845df8b337fa609ea8d297148298f73be359065e6ad1308c9041694",
+          "admission.py": "b2694bb97b6864f424ff95f0be8c48e773ee77a672b35ebcb4e66dd0f65c2a8d",
+          "batches.py": "e195284edb6493c15cccc75d9e6cc503d49257b7370a7f9c1aa2bdebde639c0c",
+          "call_queue.py": "75e933049d15b28eb765bceb55126be51728d007c6bd1c79287245f9d4c7cdfd",
+          "client.py": "680a8df408c09de5fa2f0a0a76aaac1eec4fc899cd14971e1c0d7df5a4cb857f",
+          "models.py": "2ebf03036ee0c5c4743cc10139c0961205e1eddcdd353170646a28c769f80362"
+        },
+        "versions": {
+          "hocket-sdk": "0.1.0",
+          "httpx": "0.29.0",
+          "httpx-sse": "0.4.3",
+          "httpcore": "1.0.9",
+          "anyio": "4.16.0",
+          "h11": "0.16.0",
+          "certifi": "2026.11.20",
+          "idna": "3.22",
+          "typing-extensions": "4.16.0"
+        }
+      },
+      "file": "cell-01.json.gz",
+      "sha256": "1aa32d8b21a059876aa48a9d55965f3fd61b0413b98e5db61640ebaf8aafb215",
+      "outcome": "complete",
+      "verified": 32
+    },
+    {
+      "role": null,
+      "arm": "B",
+      "debug": false,
+      "planned": 32,
+      "state": "passed",
+      "guards": [
+        {
+          "total": 314.1,
+          "top": 90.1,
+          "builds": 0,
+          "load": 3.79541015625,
+          "free": 13440606208
+        }
+      ],
+      "session": {
+        "empty_before": true,
+        "empty_after": true,
+        "removed": true,
+        "listener_before": null,
+        "listener_after": null,
+        "delivery": "reported",
+        "returncode": 0,
+        "left_at_exit": 0
+      },
+      "installed": {
+        "files": {
+          "__init__.py": "47f422f4d845df8b337fa609ea8d297148298f73be359065e6ad1308c9041694",
+          "admission.py": "b2694bb97b6864f424ff95f0be8c48e773ee77a672b35ebcb4e66dd0f65c2a8d",
+          "batches.py": "e195284edb6493c15cccc75d9e6cc503d49257b7370a7f9c1aa2bdebde639c0c",
+          "call_queue.py": "75e933049d15b28eb765bceb55126be51728d007c6bd1c79287245f9d4c7cdfd",
+          "client.py": "680a8df408c09de5fa2f0a0a76aaac1eec4fc899cd14971e1c0d7df5a4cb857f",
+          "models.py": "2ebf03036ee0c5c4743cc10139c0961205e1eddcdd353170646a28c769f80362"
+        },
+        "versions": {
+          "hocket-sdk": "0.1.0",
+          "httpx": "0.29.0",
+          "httpx-sse": "0.4.3",
+          "httpcore": "1.0.9",
+          "anyio": "4.16.0",
+          "h11": "0.16.0",
+          "certifi": "2026.11.20",
+          "idna": "3.22",
+          "typing-extensions": "4.16.0"
+        }
+      },
+      "file": "cell-02.json.gz",
+      "sha256": "86cecb440c2b08be3e2e9744985165dfdfaca6c1eb4656d3c0949ef372b81ed6",
+      "outcome": "complete",
+      "verified": 32
+    },
+    {
+      "role": "candidate",
+      "arm": "D",
+      "debug": false,
+      "planned": 32,
+      "state": "passed",
+      "guards": [
+        {
+          "total": 327.2,
+          "top": 93.5,
+          "builds": 0,
+          "load": 5.0126953125,
+          "free": 13435797504
+        }
+      ],
+      "session": {
+        "empty_before": true,
+        "empty_after": true,
+        "removed": true,
+        "listener_before": true,
+        "listener_after": true,
+        "delivery": "reported",
+        "returncode": 0,
+        "left_at_exit": 0
+      },
+      "installed": {
+        "files": {
+          "__init__.py": "47f422f4d845df8b337fa609ea8d297148298f73be359065e6ad1308c9041694",
+          "admission.py": "b2694bb97b6864f424ff95f0be8c48e773ee77a672b35ebcb4e66dd0f65c2a8d",
+          "batches.py": "e195284edb6493c15cccc75d9e6cc503d49257b7370a7f9c1aa2bdebde639c0c",
+          "call_queue.py": "75e933049d15b28eb765bceb55126be51728d007c6bd1c79287245f9d4c7cdfd",
+          "client.py": "680a8df408c09de5fa2f0a0a76aaac1eec4fc899cd14971e1c0d7df5a4cb857f",
+          "models.py": "2ebf03036ee0c5c4743cc10139c0961205e1eddcdd353170646a28c769f80362"
+        },
+        "versions": {
+          "hocket-sdk": "0.1.0",
+          "httpx": "0.29.0",
+          "httpx-sse": "0.4.3",
+          "httpcore": "1.0.9",
+          "anyio": "4.16.0",
+          "h11": "0.16.0",
+          "certifi": "2026.11.20",
+          "idna": "3.22",
+          "typing-extensions": "4.16.0"
+        }
+      },
+      "file": "cell-03.json.gz",
+      "sha256": "14b2d97b4ff0514b51984ecfb147e89b08a2d42d8e3e72951599e862c4357e17",
+      "outcome": "complete",
+      "verified": 32
+    },
+    {
+      "role": "candidate",
+      "arm": "C",
+      "debug": false,
+      "planned": 32,
+      "state": "passed",
+      "guards": [
+        {
+          "total": 250.9,
+          "top": 96.1,
+          "builds": 0,
+          "load": 5.0126953125,
+          "free": 13436170240
+        }
+      ],
+      "session": {
+        "empty_before": true,
+        "empty_after": true,
+        "removed": true,
+        "listener_before": true,
+        "listener_after": true,
+        "delivery": "reported",
+        "returncode": 0,
+        "left_at_exit": 0
+      },
+      "installed": {
+        "files": {
+          "__init__.py": "47f422f4d845df8b337fa609ea8d297148298f73be359065e6ad1308c9041694",
+          "admission.py": "b2694bb97b6864f424ff95f0be8c48e773ee77a672b35ebcb4e66dd0f65c2a8d",
+          "batches.py": "e195284edb6493c15cccc75d9e6cc503d49257b7370a7f9c1aa2bdebde639c0c",
+          "call_queue.py": "75e933049d15b28eb765bceb55126be51728d007c6bd1c79287245f9d4c7cdfd",
+          "client.py": "680a8df408c09de5fa2f0a0a76aaac1eec4fc899cd14971e1c0d7df5a4cb857f",
+          "models.py": "2ebf03036ee0c5c4743cc10139c0961205e1eddcdd353170646a28c769f80362"
+        },
+        "versions": {
+          "hocket-sdk": "0.1.0",
+          "httpx": "0.29.0",
+          "httpx-sse": "0.4.3",
+          "httpcore": "1.0.9",
+          "anyio": "4.16.0",
+          "h11": "0.16.0",
+          "certifi": "2026.11.20",
+          "idna": "3.22",
+          "typing-extensions": "4.16.0"
+        }
+      },
+      "file": "cell-04.json.gz",
+      "sha256": "d0cdcd1e989766bcbf627eb755e30c5e30d0069507a42e4efc7c205a38a0304f",
+      "outcome": "complete",
+      "verified": 32
+    }
+  ],
+  "checkout": "0dea5f740b34b911b71a5de47d9162960f7d202f",
+  "planned": 128,
+  "pin": {
+    "scope": "recheck-only",
+    "registration": "6d8d01e782885054afb66520269685353eeb8b5d",
+    "lock": "0c34bb6721735ef1414907d449f6b4f3bb6c40b15f14117f1dc71d0b76ff60eb",
+    "driver": "c9d401293b0fe2b3052a6a499bb9d2ece74b90c6",
+    "tree": "e537f4e597f826f3cb9397cce156717cda340b96",
+    "scripts": {
+      "candidate.py": "c14e85454feba83f01c07a2748eb1a24deb61b96724ad13344d7683784c41be9",
+      "candidate_probe.py": "2e6536c95b4c804bdfbc9163a9f407da74aa992345b48b5f2c961d0c8e53391c",
+      "candidate_events.py": "109c1db0a9a63c75c437e0a7200d9b25cbd1300f50282df6c6a1175437dfa4ce",
+      "identity_report.py": "08a362e643a693f9b50678c04d621e47541665718047d4e974c9082934071503",
+      "session_guard.py": "05cbbf2c537144467ce9a2ba84ef5b9b6ae1bbb9e2017d06d110e72240da15e1",
+      "recheck_gate.py": "e21953883013a1f2c0399d524d5d38027a947c8e7261652de47cf875aed202ff",
+      "recheck.py": "eb8cf5875216de5cb1748e405ff99f4717caad4adcb42df91017cff423813e2a",
+      "recheck_checks.py": "3298f6e5ba4c5874fe922271eeeef0c6d361c210224a9cf6a88a562b8221f15a"
+    },
+    "releases": {
+      "baseline": {
+        "commit": "951dd219bc64ea2e52caff4ff9a931ccc09cce4b",
+        "parent": "d67793e3033434759ffd644fed74b9e085650edc",
+        "tree": "b3131b359eb77d9ebe7320fc2561394be730d98b",
+        "version": "hocketd 0.1.0",
+        "sha256": "0846dc308338e841b0f1a82ab775571b63522a5116e7343435319d0737a892af",
+        "build_sha256": "befce1f4e26f0524712b325aaf7e5f0933e02ee7bb0d245ca2d98bbbc8d75570"
+      },
+      "candidate": {
+        "commit": "ac181b7b5b87cfefcfbfd5ca9a6d332ccecddd06",
+        "parent": "c761cda6db3e895c9fd8a486c5cc6f1554f7b5b6",
+        "tree": "f6a8e6b0b1ab04b2b78d43bdb29516def9641801",
+        "version": "hocketd 0.1.0",
+        "sha256": "b71b1bfdf935e8ca3eafe98e51d7b7a65987e3a5c2f0df3129d5af9bb335112b",
+        "build_sha256": "4804efff35dcd14cacf855196554756e1d496384e46459b0dfb290370178528e"
+      }
+    },
+    "formal_enabled": false,
+    "formal_excluded": [
+      "c761cda6db3e895c9fd8a486c5cc6f1554f7b5b6",
+      "ac181b7b5b87cfefcfbfd5ca9a6d332ccecddd06"
+    ]
+  },
+  "sdk_wheel": {
+    "hocket_sdk-0.1.0-py3-none-any.whl": "5b81aee80ed4c511ffe75c9d41a219d49f6e040d8abc2025cd63d7e1d928b807"
+  },
+  "pip": "26.3",
+  "platform": {
+    "system": "Darwin",
+    "machine": "arm64",
+    "kernel": "27.0.0",
+    "cpu": 12,
+    "driver": "3.12.16",
+    "payload": "3.9.6",
+    "git": "git version 2.54.0 (Apple Git-157)"
+  },
+  "tools": {
+    "driver": "5876b6b67134e32522aea8d9a17cd505dd2cbbdce657a508b09344c24c068be9",
+    "payload": "de598544fe9820c083bc3e8dbbf0f658dbcfe08f71c3280e3bdb96c694179b19",
+    "git": "5c5d6527325adcf024e229a9eb540cc0bdd21e1e23ce8f125cf3d8b3704e2659"
+  },
+  "environment_removed": true
+}
