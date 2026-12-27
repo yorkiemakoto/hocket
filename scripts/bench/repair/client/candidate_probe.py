@@ -60,15 +60,17 @@ def install(work, wheels, lock):
         shutil.copyfile(sdk/name, src/name)
     env = dict(ENV, HOME=str(work), PIP_CONFIG_FILE="/dev/null", SOURCE_DATE_EPOCH="1700000000")
 
-    def run(*args):
+    def run(*args, umask=-1):
         subprocess.run(args, env=env, check=True, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=45)
+                       stderr=subprocess.DEVNULL, timeout=45, umask=umask)
 
     run(sys.executable, "-IB", "-m", "venv", work/"env")
     py = work/"env/bin/python"
     pip = [py, "-IB", "-m", "pip", "--disable-pip-version-check"]
     options = ["--no-cache-dir", "--no-index", "--only-binary=:all:", "--find-links", deps]
-    run(*pip, "wheel", *options, "--no-deps", "--wheel-dir", built, src)
+    # ZIP metadata includes mode bits. Reproduce the preregistered build
+    # mask only for pip wheel, inside this private temporary directory.
+    run(*pip, "wheel", *options, "--no-deps", "--wheel-dir", built, src, umask=0o022)
     gates.check_wheels(built, lock["sdk_wheel"])
     run(*pip, "install", *options, built/next(iter(lock["sdk_wheel"])))
     run(*pip, "check")
