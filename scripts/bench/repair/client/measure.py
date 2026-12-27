@@ -65,7 +65,7 @@ def schedule(n):
 
 @contextlib.asynccontextmanager
 async def server(root, binary, path):
-    if path == "A":
+    if path in ("A", "D"):
         yield None, None
         return
     args = [str(binary), "--addr", "127.0.0.1:0", "--cpu-slots", "2", "--io-slots", "2",
@@ -176,8 +176,11 @@ class Cell(Trial):
 
     async def inject(self):
         # Include every bulk item in the clock, even while copying a call.
-        chunk = self.n//self.width
-        for j in range(self.width):
+        # The merged-source control changes only the mapping of the four
+        # original calls. Do not coalesce the calls or reorder the inputs.
+        calls = 4 if self.width == 1 else self.width
+        chunk = self.n//calls
+        for j in range(calls):
             owner = self.owner(j)
             keys = [self.receipt("read", i, 0, owner) for i in range(j*chunk, (j+1)*chunk)]
             self.queue.put_batch_nowait(owner, keys)
@@ -325,6 +328,9 @@ class Cell(Trial):
                                              cwd=self.root/"fixture", env=ENV)
             require(not status, "fixture modified")
             self.audit["clean_source"] = True
+            self.audit["registrations_clear"] = not any(
+                (self.root/"fixture/.git/worktrees").glob("*"))
+            require(self.audit["registrations_clear"], "worktree registration left behind")
             for i in (0, 1):
                 for ext in ("request", "answer", "report", "patch"):
                     name = f"{i}.{ext}"
@@ -337,10 +343,58 @@ class Cell(Trial):
         self.audit["shutdown_us"] = self.us()
 
 
+class GitCell(Cell):
+    """Native asyncio with a fresh detached Git CLI checkout per command."""
+
+    async def worktree(self, *args):
+        code, _, _ = await run.execute(
+            ["/usr/bin/git", "worktree", *args], self.root/"fixture",
+            dict(ENV, HOME=str(self.root)), self.launcher)
+        require(code == 0, "worktree "+args[0])
+        key = "git_"+args[0]
+        self.audit[key] = self.audit.get(key, 0)+1
+
+    async def remove(self, tree, row):
+        row["cleanup"] = self.us()
+        await self.worktree("remove", "--force", "--", str(tree))
+        self.terminal(row)
+
+    async def resume(self, tree, row):
+        await self.delay(row)
+        async with self.compute:
+            self.running += 1
+            try:
+                await self.remove(tree, row)
+            finally:
+                self.running -= 1
+
+    async def stage(self, key):
+        kind, i = key
+        row = self.rows[key]
+        row["slot"] = self.us()
+        tree, logs = self.trees/(kind+str(i)), self.logs/(kind+str(i))
+        await self.worktree("add", "--detach", "--quiet", "--", str(tree), "HEAD")
+        require((tree/".git").is_file(), "missing linked worktree")
+        home = logs/"home"
+        home.mkdir(parents=True)
+        code, out, err = await run.execute(
+            self.command(kind, i), tree, dict(ENV, HOME=str(home)), self.launcher)
+        (logs/"stdout.log").write_bytes(out)
+        (logs/"stderr.log").write_bytes(err)
+        require(code == 0, "command failed")
+        await self.exits[key].wait()
+        if kind == "read":
+            row["suspend"] = self.us()
+            self.spawn(self.resume(tree, row))
+        else:
+            await self.remove(tree, row)
+
+
 async def child(case, output, binary, payload):
     with tempfile.TemporaryDirectory(prefix="hocket-sdk-") as tmp:
         root = Path(tmp).resolve()
-        cell = Cell(root, case, payload)
+        factory = GitCell if case[0].upper() == "D" else Cell
+        cell = factory(root, case, payload)
         outcome = "complete"
         try:
             await cell.measure(binary, output)

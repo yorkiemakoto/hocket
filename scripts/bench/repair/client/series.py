@@ -15,11 +15,12 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import pairing
 from measure import ENV, EXAMPLES, ROOT, installed, require
 
 
 def fingerprint():
-    files = [HERE/f for f in ("PROTOCOL.md", "bench.sh", "measure.py", "series.py")]
+    files = [HERE/f for f in ("PROTOCOL.md", "bench.sh", "measure.py", "series.py", "pairing.py", "PAIRED.md")]
     files += [EXAMPLES/"repair_executor.py"]
     files += [HERE.parent/f for f in ("protocol.py", "run.py", "fair/trial.py", "fair/payload.py",
                                      "fixture/regression.py", "fixture/shipping.py", "fixture/oversize.py")]
@@ -27,6 +28,8 @@ def fingerprint():
 
 
 def cases(mode):
+    if mode in pairing.MODES:
+        return pairing.schedule(mode)
     if mode == "pilot":
         return [[a, 128, 0, 4] for a in "APG"]
     if mode == "full":
@@ -38,12 +41,22 @@ def cases(mode):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("output", type=Path)
-    p.add_argument("--mode", default="example", choices=("example", "pilot", "full"))
-    p.add_argument("--binary", type=Path, default=ROOT/"target/release/hocketd")
+    p.add_argument("--mode", default="example", choices=("example", "pilot", "full", *pairing.MODES))
+    p.add_argument("--binary", type=Path)
+    p.add_argument("--runtime-commit")
+    p.add_argument("--runtime-sha256")
+    p.add_argument("--dry-run", action="store_true")
     p.add_argument("--payload", default="/usr/bin/python3")
     p.add_argument("--continue-after-host-stop", action="store_true")
     args = p.parse_args()
-    folder, binary = args.output.resolve(), args.binary.resolve()
+    paired = args.mode in pairing.MODES
+    if paired:
+        require(args.binary and args.binary.is_absolute() and args.runtime_commit and
+                args.runtime_sha256, "supply absolute --binary, --runtime-commit and --runtime-sha256")
+    else:
+        require(not (args.runtime_commit or args.runtime_sha256 or args.dry_run), "use --paired")
+    folder = args.output.resolve()
+    binary = (args.binary or ROOT/"target/release/hocketd").resolve()
     require(resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1200, "need 1200 open files")
     payload, version = subprocess.check_output([args.payload, "-I", "-B", "-c",
         "import platform,sys;print(sys.executable);print(platform.python_version())"],
@@ -54,6 +67,25 @@ def main():
                 machine=platform.machine(), system=platform.system())
     if args.mode == "full":
         meta["decision"] = hashlib.sha256((HERE/"DECISION.md").read_bytes()).hexdigest()
+    if paired:
+        require(meta["daemon"] == args.runtime_sha256, "runtime SHA-256 mismatch")
+        def output(*cmd):
+            return subprocess.check_output(cmd, cwd=ROOT, env=ENV, text=True, timeout=10).strip()
+        meta["combination"] = dict(
+            driver_commit=output("/usr/bin/git", "rev-parse", "HEAD"),
+            declared_runtime_commit=args.runtime_commit, expected_sha256=args.runtime_sha256,
+            runtime_version=output(str(binary), "--version"),
+            git_version=output("/usr/bin/git", "--version"))
+        pairing.validate_build(meta, dry_run=args.dry_run)
+        if args.dry_run:
+            require(not args.continue_after_host_stop, "cannot resume a plan")
+            folder.mkdir(parents=True)
+            plan = cases(args.mode)
+            (folder/"plan.json").write_text(json.dumps(dict(meta, plan=plan), indent=2)+"\n")
+            print(f"Planned {len(plan)} cells, no arms started")
+            return
+        require(not output("/usr/bin/git", "status", "--porcelain", "--untracked-files=no"),
+                "use a clean tracked driver checkout")
     folder.mkdir(parents=True, exist_ok=args.continue_after_host_stop)
     manifest = folder/"series.json"
     if args.continue_after_host_stop:
@@ -92,6 +124,10 @@ def main():
             meta["stop"] = info
             save("host-stop")
             raise SystemExit("Host too busy or less than 10 GiB free")
+        if paired:
+            require(hashlib.sha256(binary.read_bytes()).hexdigest() == args.runtime_sha256
+                    and output("/usr/bin/git", "rev-parse", "HEAD") == meta["combination"]["driver_commit"]
+                    and fingerprint() == meta["protocol"], "paired inputs changed during preflight")
         save("running")
         print("Starting", name, *case, flush=True)
         raw = subprocess.check_output([sys.executable, "-I", "-B", str(HERE/"measure.py"),

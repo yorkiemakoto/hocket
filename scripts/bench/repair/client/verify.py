@@ -9,13 +9,15 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
-sys.path.insert(0, str(HERE.parent))
+sys.path[:0] = [str(HERE), str(HERE.parent)]
+import pairing
 from audit import FIXTURE, check, delays, digest, exports, percentile, source
 
 REJECTED = "1ee6477d88f715d541a0c5fa8543dcb0164fe844d36f21e91a3533c6c76a50fe"
 PILOT = "73f09f2ce812834f07346cffa76ad2bac118280d958e90c146740bafd1a37e18"
 CODE = "9a5235e8d78a136c0464550cf86b80135a985ddb11ed264b2fbe309ba4316e4e"
-CURRENT = "f06bd07674da1adc97c2e0c61aba5b1ccb59f67252ab6cc05b14395d63ee5e69"
+CURRENT = "6d7721791f879e76b850bca098977764b1a55b2d3526c4fac94312388a5f15e9"
+STOP_REVISION = "f06bd07674da1adc97c2e0c61aba5b1ccb59f67252ab6cc05b14395d63ee5e69"
 DECISION = "1f817e0021dc08dbf5c05f20a69bb74d3e8059de49aee1605b588890ef0e76ca"
 CROSSOVER = "ddcf19934c59a2477722ebd07b83142b9ba462b8f0adaa3a967f9aeedd830571"
 PILOT_INIT = "5b0bf2610ee135d9290551cb30db9f5a432fe591e7581358f7d1755b0e85642c"
@@ -27,14 +29,19 @@ SAMPLES = "us load free driver_kib daemon_kib waiting live completed".split()
 
 
 def inputs(meta):
-    paths = [HERE/f for f in ("PROTOCOL.md", "bench.sh", "measure.py", "series.py")]
+    paths = [HERE/f for f in ("PROTOCOL.md", "bench.sh", "measure.py", "series.py", "pairing.py", "PAIRED.md")]
     paths.append(ROOT/"sdk/python/examples/repair_executor.py")
     paths += [HERE.parent/f for f in ("protocol.py", "run.py", "fair/trial.py", "fair/payload.py",
                                       "fixture/regression.py", "fixture/shipping.py", "fixture/oversize.py")]
     check(digest(b"".join(p.read_bytes() for p in paths)) == CURRENT,
           "measurement source or protocol changed")
     allowed = {"example": (REJECTED, PILOT, CODE), "full": (CODE,), "pilot": (PILOT, CODE)}
-    check(meta["protocol"] in (*allowed[meta["mode"]], CURRENT), "wrong series revision")
+    if meta["mode"] in pairing.MODES:
+        check(meta["protocol"] == CURRENT, "wrong paired driver")
+        pairing.validate_build(meta)
+    else:
+        check(meta["protocol"] in (*allowed[meta["mode"]], STOP_REVISION, CURRENT),
+              "wrong series revision")
     sdk = {p.name: digest(p.read_bytes()) for p in (ROOT/"sdk/python/src/hocket").glob("*.py")}
     if meta["protocol"] in (PILOT, REJECTED):
         sdk.pop("calls.py", None)
@@ -67,6 +74,8 @@ def exported(folder):
 
 
 def cases(mode):
+    if mode in pairing.MODES:
+        return pairing.schedule(mode)
     if mode == "example":
         return [["G", 8, 0, 4]]
     if mode == "pilot":
@@ -163,7 +172,7 @@ def loss(data, case):
     expected = plan(n)
     fields = data.get("keys", FIELDS)
     check(fields in (FIELDS, CURRENT_FIELDS), "partial schema")
-    sdk = path.upper() != "A"
+    sdk = path.upper() not in ("A", "D")
     rows = {}
     diagnostics = data.get("diagnostics", {})
     invalid_completed = []
@@ -190,7 +199,7 @@ def loss(data, case):
                 invalid_completed.append(row["terminal"])
         if row["ok"] is True:
             check(row["submit"] <= row["start"] <= row["exit"] <= row["done"]
-                  and (path.upper() == "A" or (row["clear"] and row["state"] == "completed"
+                  and (not sdk or (row["clear"] and row["state"] == "completed"
                        and row["closed"] <= row["done"])), "invalid partial success")
             if kind == "fix":
                 check(type(row["export"]) is int and row["export"] == i%2
@@ -215,14 +224,17 @@ def loss(data, case):
                   data["audit"]["unconfirmed_closes"] == sum(
                       r["headers"] is not None and r["closed"] is None for r in rows.values()),
                   "inconsistent cleanup")
-    def distribution(kind, actual=False):
+    repairs = [r["done"] for r in rows.values() if r["kind"] == "fix" and r["ok"] is True]
+    end_busy = max(repairs) if len(repairs) == n else math.inf
+
+    def distribution(kind, actual=False, busy=False, endpoint="done"):
         values = []
         for key, due in expected.items():
-            if key[0] != kind or key == ("git", 0):
+            if key[0] != kind or key == ("git", 0) or (busy and due >= end_busy):
                 continue
             r = rows.get(key, {})
-            values.append(r["done"]-(r["submit"] if actual else due)
-                          if r.get("ok") is True else math.inf)
+            values.append(r[endpoint]-(r["submit"] if actual else due)
+                          if r.get(endpoint) is not None else math.inf)
         return values
     zero = rows.get(("git", 0), {})
     stamps = [r[k] for r in rows.values() for k in
@@ -231,6 +243,9 @@ def loss(data, case):
     stamps.extend(s[0] for s in data.get("samples", []))
     return dict(case=case, outcome=data["outcome"], timed=distribution("git"),
                 actual=distribution("git", True), digest=distribution("digest"),
+                busy=distribution("git", busy=True), busy_actual=distribution("git", True, True),
+                entry=distribution("git", False, True, "start"),
+                actual_entry=distribution("git", True, True, "start"),
                 zero=zero.get("done") if zero.get("ok") else None, permit=zero.get("permit"),
                 missing=sum(rows.get(key, {}).get("submit") is None for key in expected),
                 late=sum((rows.get(key, {}).get("submit") or 0) > t+10000 for key, t in expected.items()
@@ -249,7 +264,7 @@ def loss(data, case):
 
 def validate(data, case, history):
     path, n, seed, width = case
-    sdk = path.upper() != "A"
+    sdk = path.upper() not in ("A", "D")
     check(data["outcome"] == "complete", rejected(data))
     check(not data.get("diagnostics"), "success with error diagnostics")
     check(data["case"] == case and data["commit"] == FIXTURE and data["keys"] in (FIELDS, CURRENT_FIELDS)
@@ -321,9 +336,13 @@ def validate(data, case, history):
         live = [x for x in live if x > t]+[r["done"]]
         check(len(leases) <= 2 and len(live) <= data["peak_live"], "concurrency")
         lane = (r["source"], r["kind"] if r["kind"] in ("read", "fix") else "singleton")
+        if width == 1 and r["kind"] == "read":
+            lane += (r["id"]//(n//4),)
         origins[lane].append(r["receipt"])
     check(all(x == sorted(x) for x in origins.values()), "within-call or continuation order")
     audit = data["audit"]
+    if path.upper() == "D":
+        check(audit["git_add"] == audit["git_remove"] == count, "incomplete Git checkout cycle")
     if data["keys"] == CURRENT_FIELDS:
         check("halt" not in audit and audit["live_after_join"] == 0 and (not sdk or
               audit["daemon_exit"] == audit["unconfirmed_closes"] == 0), "incomplete teardown")
@@ -388,7 +407,7 @@ def verify(folder, prior=None):
               data["installed"] == meta["installed"] and data["outcome"] == entry["outcome"],
               "order, resources or environment")
         last = entry["end"]
-        check(data["keys"] == (CURRENT_FIELDS if meta["protocol"] == CURRENT else FIELDS),
+        check(data["keys"] == (CURRENT_FIELDS if meta["protocol"] in (CURRENT, STOP_REVISION) else FIELDS),
               "wrong fields for driver")
         if data["outcome"] != "complete":
             check(data["case"] == sequence[j]
@@ -405,6 +424,8 @@ def verify(folder, prior=None):
             continue
         try:
             records = validate(data, sequence[j], history)
+            if meta["mode"] in pairing.MODES:
+                check(data["audit"]["registrations_clear"] is True, "residual registration")
         except (TypeError, KeyError, ValueError) as exc:
             raise ValueError(f"{name}: {exc}") from exc
         seen.append((data, records))
@@ -464,7 +485,9 @@ def main():
             check((folder/name).read_bytes() == content.encode(), name+" mismatch")
     print(f"Verified {len(records)} complete {meta['mode']} runs, {sum(len(r) for d,r in records)} stages in those runs")
     cells = [collect(*r) for r in records]
-    for result in list(combine(cells)) or cells:
+    paired = "combination" in meta
+    pools = list(combine(cells, paired)) if not paired or meta["state"] == "finished" else []
+    for result in pools or cells:
         print(result["label"], q(result["v"]["busy"]), "us",
               ("pass" if result["ok"] else "miss") if "pool" in result["label"] else "diagnostic")
     if meta["losses"]:

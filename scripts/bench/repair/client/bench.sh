@@ -12,8 +12,15 @@ case "$out" in
     /*) ;;
     *) out="$PWD/$out" ;;
 esac
+paired=
+if [ "${1:-}" = --paired ]; then
+    case "${2:-}" in smoke|full) paired=pair-$2 ;; *) echo 'Use --paired smoke or full' >&2; exit 2 ;; esac
+    shift 2
+fi
 cd "$(dirname "$0")/../../../.."
-cargo build --release --frozen -p hocketd
+if [ -z "$paired" ]; then
+    cargo build --release --frozen -p hocketd
+fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/hocket-client.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 "$driver" -I -m venv "$work/venv"
@@ -23,5 +30,9 @@ cp -R sdk/python/src sdk/python/pyproject.toml sdk/python/README.md "$work/sdk/"
 env -i PATH=/usr/bin:/bin HOME="$work/home" PIP_CONFIG_FILE=/dev/null \
     "$py" -I -m pip --disable-pip-version-check install --no-cache-dir --no-index \
     --find-links "$wheels" -q --only-binary=:all: "$work/sdk"
-"$py" -I -B scripts/bench/repair/client/series.py "$out" \
-    --binary "${CARGO_TARGET_DIR:-target}/release/hocketd" "$@"
+if [ -n "$paired" ]; then
+    "$py" -I -B scripts/bench/repair/client/series.py "$out" "$@" --mode "$paired"
+else
+    "$py" -I -B scripts/bench/repair/client/series.py "$out" \
+        --binary "${CARGO_TARGET_DIR:-target}/release/hocketd" "$@"
+fi

@@ -5,7 +5,7 @@ from itertools import chain
 
 from audit import percentile
 
-NAMES = {"A": "asyncio", "P": "SDK plain", "G": "SDK auto"}
+NAMES = {"A": "asyncio", "P": "SDK plain", "G": "SDK auto", "D": "asyncio Git CLI"}
 
 
 def fmt(value, unit=1000):
@@ -31,7 +31,7 @@ def title(code):
 def collect(data, rows):
     path, n, seed, w = data["case"]
     label = f"{title(path)} · {seed} · W{w}"
-    r = dict(path=path, n=n, label=label)
+    r = dict(path=path, n=n, width=w, label=label)
     repairs = [rows["fix", i]["done"] for i in range(n)]
     reads = [rows["read", i] for i in range(n)]
     git = [x for x in rows.values() if x["kind"] == "git" and x["id"]]
@@ -40,6 +40,8 @@ def collect(data, rows):
     elapsed = max(x["done"] for x in rows.values())
     values = dict(busy=[x["done"]-x["due"] for x in busy],
                   actual=[x["done"]-x["submit"] for x in busy],
+                  entry=[x["start"]-x["due"] for x in busy],
+                  actual_entry=[x["start"]-x["submit"] for x in busy],
                   inclusive=[zero["done"]]+[x["done"]-x["due"] for x in git],
                   timed=[x["done"]-x["due"] for x in git],
                   digest=[v["done"]-v["due"] for v in rows.values() if v["kind"] == "digest"],
@@ -70,16 +72,17 @@ def collect(data, rows):
     return r
 
 
-def combine(runs):
+def combine(runs, paired=False):
     groups = defaultdict(list)
     for r in runs:
         if r["n"] == 1024:
-            groups[r["path"]].append(r)
-    for code in "AaPpGg":
-        group = groups.get(code)
-        if group and len(group) == 3:
+            groups[r["path"], r["width"]].append(r)
+    for code, width in sorted(groups, key=lambda x: ("AaPpDdGg".index(x[0]), x[1])):
+        group = groups[code, width]
+        if len(group) == 3:
             values = {k: list(chain.from_iterable(r["v"][k] for r in group)) for k in group[0]["v"]}
-            result = dict(path=code, n=1024, label=title(code)+" · pool", v=values,
+            label = title(code)+(f" · W{width}" if paired else "")+" · pool"
+            result = dict(path=code, n=1024, label=label, v=values,
                           ok=len(group) == 3 and all(r["ok"] for r in group)
                           and q(values["busy"]) < 1000000)
             for key in ("elapsed", "missing", "late", "missed"):
@@ -89,7 +92,10 @@ def combine(runs):
 
 def table(meta, records):
     runs = [collect(*x) for x in records]
-    pools = list(combine(runs))
+    paired = "combination" in meta
+    pools = list(combine(runs, paired))
+    if paired and meta["state"] != "finished":
+        pools = []
     combined = pools+runs
     out = ["# Installed client · "+meta["mode"], "",
            "[Methods and limits](../repair-client.md) · [Run order](series.json)", "",
@@ -97,6 +103,16 @@ def table(meta, records):
            "Labels give path, policy, seed and producer count. Pool uses all three N=1,024 "
            "rounds. Seed 0 uses N=128 except in the eight-repair example. "
            "A dash means unavailable."]
+
+    if paired:
+        build = meta["combination"]
+        out[2] = "[Combination protocol](../../scripts/bench/repair/client/PAIRED.md) · [Run order](series.json)"
+        out[-1] = out[-1].replace("Seed 0 uses N=128 except in the eight-repair example.",
+                                  "Seed 0 is an eight-repair wiring check.")
+        out.extend(["", f"Driver `{build['driver_commit']}` with separately supplied "
+                    f"`{build['runtime_version']}`, declared source `{build['declared_runtime_commit']}`, "
+                    f"SHA-256 `{meta['daemon']}`. Shared queue, simulated waits. "
+                    "Asyncio Git CLI has real detached checkouts. Other asyncio rows use empty directories."])
 
     def row(*args):
         out.append("| "+" | ".join(map(str, args))+" |")
@@ -123,6 +139,18 @@ def table(meta, records):
         for d in meta["losses"]:
             for receipt, hints in d["diagnostics"].items():
                 out.extend(["", f"Receipt {receipt} matched " + ", ".join(hints)+"."])
+        if paired:
+            heading("Incomplete paired cells", "Busy Git from plan and receipt. Missing endpoints count at infinity. "
+                    "Unknown remote state and stream exit are separate.",
+                    "Case|Entry planned|Entry actual|Success planned|Success actual|Failed / cancelled / invalid "
+                    "completed|No ACK / no terminal / missing close|Repairs/s")
+            for d in meta["losses"]:
+                path, n, seed, w = d["case"]
+                stages = d["stages"]
+                row(f"{title(path)} · {seed} · W{w}", *(triple(d[key]) for key in
+                    ("entry", "actual_entry", "busy", "busy_actual")),
+                    f"{d['failed']} / {d['cancelled']} / {d['invalid_completed']}",
+                    f"{stages['unconfirmed']} / {stages['unresolved']} / {d['unconfirmed_closes']}", "—")
     if not records:
         return "\n".join(out)+"\n"
     out.extend(["", "## Completed cells", "", "The remaining tables cover only fully verified "
@@ -135,6 +163,14 @@ def table(meta, records):
         gate = ("pass" if r["ok"] else "miss") if r in pools else "—"
         row(r["label"], triple(v["busy"]), triple(v["actual"]), fraction(v["busy"]),
             fraction(v["actual"]), gate)
+    if paired:
+        heading("Busy Git entry", "Command entry from planned arrival and receipt. "
+                "Start times include Git checkout when the backend creates one.",
+                "Case|Planned|Actual|Planned <1 s|Actual <1 s")
+        for r in combined:
+            v = r["v"]
+            row(r["label"], triple(v["entry"]), triple(v["actual_entry"]),
+                fraction(v["entry"]), fraction(v["actual_entry"]))
     heading("Full schedule", "Timed includes idle Git arrivals. Inclusive adds the N+1 check. "
             "Digest is separate. Lag >10 ms is counted from the original due time.",
             "Case|Timed p95|Timed <1 s|Inclusive <1 s|Burst / paced p95|Digest p95|Digest <1 s|Late / max lag")
@@ -171,7 +207,7 @@ def table(meta, records):
             "Case|Ack to watcher|Stream headers|First snapshot after headers|Exit to terminal|"
             "Notice lag|Close stream|Close to success")
     for r in combined:
-        if r["path"].upper() != "A":
+        if r["path"].upper() not in ("A", "D"):
             row(r["label"], *(fmt(q(r["v"][key])) for key in ("ack_watch","watch_headers",
                 "headers_first","exit_terminal","notice","terminal_closed","closed_done")))
     heading("Resources and teardown", "Repairs by last timed Git due time per source (min–max). "
