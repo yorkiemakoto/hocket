@@ -27,5 +27,8 @@ tokio = { version = "1.53.4", features = ["full"] }
 tracing = "0.1.45"
 uuid = { version = "1.20.0", features = ["v4", "serde"] }
 
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1"
+
 [dev-dependencies]
 tempfile = "3.27.0"

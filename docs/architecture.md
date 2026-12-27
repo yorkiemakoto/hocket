@@ -95,17 +95,32 @@ See [restart behavior](reference.md#durable-tasks).
 Each backend locks `.hocket-owners/<task-id>` under the worktree root while
 creating or removing a task directory. The lock covers rollback even if Git
 deletes the checkout before reporting an error. A failed add only reconciles
-the attempted destination. On Unix, gix backends lock the common Git directory
-while preparing a registration so another task cannot read a partially written
-link. On other platforms this coordination is process-local. The backends
-release this lock before checking out files.
+the attempted destination. On Unix, both Git backends lock the common Git
+directory when registering or removing worktrees. This keeps Hocket tasks
+using the same repository from scanning a sibling's partially written links.
+On other platforms this coordination is process-local. The gix backend releases
+the lock before checking out files. The CLI backend runs a single native
+`git worktree add`. While Git is running, Hocket checks for both worktree
+links and a readable `commondir` pointing to the source repository. Once
+those are in place, Hocket releases the common lock so a `post-checkout`
+hook can wait for another task in the same repository. Hocket keeps the
+task reservation and takes the common lock again for rollback. Unrelated
+repositories and task commands can still run concurrently.
 
-The file retains a random ID after creation. Hocket writes the same ID to
-`.hocket-owner` in the linked worktree's private Git directory, or inside the
-task directory for the plain backend. Removal checks both IDs and, for Git,
-the links in both directions. This also works after a daemon restart. If a
-worktree was created before these markers existed, or its metadata is missing
-or inconsistent, Hocket leaves it for manual inspection and cleanup.
+After creation the file retains a random ID and the identity of the directory
+Hocket opened. A matching record goes into `.hocket-owner` in the linked
+worktree's private Git directory, or inside the plain task directory.
+The record uses the device and inode on Unix, the volume and file index on
+Windows, and the creation time when available. File numbers can be reused,
+and some filesystems can change them across mounts.
+
+Removal keeps a directory handle open while waiting for the repository lock.
+It checks the handle, both records and, for Git, the links in both directions.
+An ownership mismatch stops fallback. This also protects fresh backends after a
+restart. Older records containing only a random ID lack directory identity.
+Hocket leaves these and inconsistent checkouts for manual inspection and
+cleanup. These checks cannot prevent an external process from changing files
+between verification and deletion.
 
 ## Command execution
 

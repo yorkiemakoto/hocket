@@ -86,6 +86,79 @@ fn concurrent_gix_creates_share_a_repository() {
     assert_eq!(registrations(&repo).len(), 8);
 }
 
+#[cfg(unix)]
+#[test]
+fn git_backends_wait_for_sibling_registrations() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    let commit = git(&repo, &["rev-parse", "HEAD"]);
+    fs::write(repo.join("README.md"), "newer").unwrap();
+    git(&repo, &["commit", "-am", "second"]);
+    git(&repo, &["worktree", "add", "--detach", "../linked", "HEAD"]);
+    let refs = git(&repo, &["show-ref", "--head"]);
+    let linked = repo.parent().unwrap().join("linked");
+    let root = dir.path().join("tasks");
+    let cli = GitCliBackend::new(&root).unwrap();
+    let gix = GixBackend::new(&root).unwrap();
+    let sibling = gix.create(&repo, "HEAD", "sibling").unwrap();
+    let admin = repo.join(".git/worktrees/sibling");
+    fs::write(sibling.join("keep"), "keep").unwrap();
+
+    // Freeze the interval between creating commondir and writing its contents.
+    // Git scans sibling registrations even for a detached add or removal.
+    let during_write = |operation: &(dyn Fn() -> hocket_core::Result<()> + Sync)| {
+        std::thread::scope(|scope| {
+            let guard = fs::File::open(repo.join(".git")).unwrap();
+            guard.lock().unwrap();
+            let link = admin.join("commondir");
+            let original = fs::read(&link).unwrap();
+            fs::write(&link, b"").unwrap();
+            let (tx, rx) = mpsc::channel();
+            scope.spawn(move || tx.send(operation()).unwrap());
+            let early = rx.recv_timeout(Duration::from_millis(250));
+            fs::write(link, original).unwrap();
+            drop(guard);
+            assert!(
+                matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+                "operation finished during a sibling write: {early:?}"
+            );
+            rx.recv_timeout(common::WAIT).unwrap().unwrap();
+        });
+    };
+
+    during_write(&|| cli.create_from_root(&linked, "HEAD~1", "first").map(drop));
+    let first = root.join("first").canonicalize().unwrap();
+    assert_eq!(git(&first, &["rev-parse", "HEAD"]), commit);
+    assert!(git(&first, &["branch", "--show-current"]).trim().is_empty());
+    assert_eq!(
+        fs::read_to_string(first.join("README.md")).unwrap(),
+        "hocket\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sibling.join("README.md")).unwrap(),
+        "newer"
+    );
+    during_write(&|| gix.remove(&first));
+    let second = gix.create(&repo, "HEAD", "second").unwrap();
+    during_write(&|| cli.remove(&second));
+    assert!(sibling.join("keep").is_file());
+    assert!(!first.exists() && !second.exists());
+    assert_eq!(registrations(&repo).len(), 2);
+    gix.remove(&sibling).unwrap();
+    assert_eq!(registrations(&repo).len(), 1);
+    assert_eq!(git(&repo, &["show-ref", "--head"]), refs);
+    assert_eq!(
+        fs::read_dir(root.join(".hocket-owners")).unwrap().count(),
+        0
+    );
+}
+
 #[test]
 fn fresh_backends_can_remove_worktrees_under_the_same_root() {
     if !git_available() {
@@ -196,6 +269,93 @@ fn removal_refuses_a_replacement_checkout_after_restart() {
 }
 
 #[test]
+fn removal_requires_the_created_directory_even_if_git_links_and_tokens_match() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    for kind in [WorktreeKind::Gix, WorktreeKind::GitCli, WorktreeKind::Auto] {
+        let root = dir.path().join(format!("{kind:?}"));
+        let path = build_worktree_backend(kind, &root)
+            .unwrap()
+            .create(&repo, "HEAD", "task")
+            .unwrap();
+        let fresh = build_worktree_backend(kind, &root).unwrap();
+        let state = root.join(".hocket-owners/task");
+        let owner = registrations(&repo)[0].join(".hocket-owner");
+        let token = fs::read(&state).unwrap();
+
+        // Reuse just the link in a second directory, leaving both original
+        // ownership records and the reverse link intact.
+        let original = root.join("original");
+        fs::rename(&path, &original).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::copy(original.join(".git"), path.join(".git")).unwrap();
+        fs::write(path.join("keep"), "keep").unwrap();
+        let err = fresh.remove(&path).unwrap_err();
+        assert!(matches!(err, HocketError::WorktreeOwnership(_)), "{err}");
+        assert_eq!(fs::read_to_string(path.join("keep")).unwrap(), "keep");
+        assert!(original.join("README.md").is_file());
+        assert_eq!(fs::read(&state).unwrap(), token);
+        assert_eq!(fs::read(&owner).unwrap(), token);
+
+        fs::rename(&path, root.join("replacement")).unwrap();
+        fs::rename(&original, &path).unwrap();
+        // A legacy token on both sides lacks proof of directory identity.
+        for marker in [&state, &owner] {
+            fs::write(marker, &token[..16]).unwrap();
+        }
+        assert!(matches!(
+            fresh.remove(&path),
+            Err(HocketError::WorktreeOwnership(_))
+        ));
+        assert!(path.join("README.md").exists());
+        for marker in [&state, &owner] {
+            fs::write(marker, &token).unwrap();
+        }
+        fresh.remove(&path).unwrap();
+        assert!(registrations(&repo).is_empty());
+        assert!(root.join("replacement/keep").is_file());
+    }
+}
+
+#[test]
+fn failed_gix_checkout_releases_the_registration_and_task_id() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    let root = dir.path().join("tasks");
+    let backend = GixBackend::new(&root).unwrap();
+    // A valid tree with a filename too long for the checkout filesystem.
+    let blob = git(&repo, &["rev-parse", "HEAD:README.md"]);
+    git(
+        &repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "100644",
+            blob.trim(),
+            &"z".repeat(5000),
+        ],
+    );
+    let tree = git(&repo, &["write-tree"]);
+    let commit = git(&repo, &["commit-tree", tree.trim(), "-m", "long name"]);
+    let err = backend.create(&repo, commit.trim(), "task").unwrap_err();
+    assert!(err.to_string().contains("gix could not add"), "{err}");
+    assert!(registrations(&repo).is_empty());
+    assert!(!root.join("task").exists());
+    assert!(!root.join(".hocket-owners/task").exists());
+
+    let path = backend.create(&repo, "HEAD", "task").unwrap();
+    assert!(path.join("README.md").is_file());
+    backend.remove(&path).unwrap();
+}
+
+#[test]
 fn failed_add_keeps_unrelated_registrations() {
     if !git_available() {
         return;
@@ -276,6 +436,62 @@ fn install_hook(repo: &Path, script: &str) {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn post_checkout_can_wait_for_another_task_in_the_same_repo() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    let first = git(&repo, &["rev-parse", "HEAD"]);
+    fs::write(repo.join("README.md"), "second").unwrap();
+    git(&repo, &["commit", "-am", "second"]);
+    let root = dir.path().join("tasks");
+    let other = init_repo(&dir.path().join("other"));
+    let cli = GitCliBackend::new(&root).unwrap();
+    let gix = GixBackend::new(&root).unwrap();
+    install_hook(
+        &repo,
+        r#"
+        test "$(git rev-parse HEAD)" = "$2"
+        git diff --cached --quiet HEAD --
+        test "$(cat README.md)" = hocket
+        echo "$@" >> ../calls
+        i=0
+        while ! test -f ../ready; do
+            i=$((i+1))
+            test "$i" -lt 200 || { echo "inner task blocked" >&2; exit 1; }
+            sleep 0.02
+        done
+        "#,
+    );
+    let source = repo.clone();
+    let outer = tokio::task::spawn_blocking(move || cli.create(&source, "HEAD~1", "outer"));
+    common::wait_until(
+        || root.join("calls").exists() || outer.is_finished(),
+        common::WAIT,
+        "post-checkout",
+    )
+    .await;
+    for source in [&other, &repo] {
+        let inner = gix.create(source, "HEAD", "inner").unwrap();
+        gix.remove(&inner).unwrap();
+    }
+    fs::write(root.join("ready"), "").unwrap();
+    let path = outer.await.unwrap().unwrap();
+    let id = first.trim();
+    assert_eq!(
+        fs::read_to_string(root.join("calls")).unwrap(),
+        format!("{} {id} 1\n", "0".repeat(id.len()))
+    );
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), first);
+    assert!(git(&path, &["status", "--porcelain"]).is_empty());
+    gix.remove(&path).unwrap();
+    assert!(registrations(&repo).is_empty());
+    assert!(registrations(&other).is_empty());
+}
+
+#[cfg(unix)]
 #[test]
 fn successful_hook_cannot_claim_a_replacement_checkout() {
     if !git_available() {
@@ -325,8 +541,9 @@ fn failed_checkout_rolls_back_before_fallback() {
     // Git returns the hook's failure after registering and populating the checkout.
     let primary = Arc::new(GitCliBackend::new(&root).unwrap());
     for action in [":", "rm -f .git", ": > .git"] {
-        install_hook(&repo, &format!("{action}\nexit 1"));
-        assert!(primary.create(&repo, "HEAD", "task").is_err());
+        install_hook(&repo, &format!("{action}\necho rejected >&2\nexit 1"));
+        let err = primary.create(&repo, "HEAD", "task").unwrap_err();
+        assert!(err.to_string().contains("rejected"), "{err}");
         assert!(
             !root.join("task").exists(),
             "hook left a directory after {action}"
