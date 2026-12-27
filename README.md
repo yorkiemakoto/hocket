@@ -111,6 +111,16 @@ were **462 s** and **506 s**. Fixed workers measured **3,273 ms** in one
 limited window, with 8,849 repairs still queued. These offline replay
 timings include the client queue. The SDK example uses a different transport.
 
+[Run the installed SDK repair example](sdk/python/README.md#repair-a-local-fixture-offline)
+to check a failing test, replay a bounded answer, apply a fix in a
+private directory and export a tested patch. In the
+[1,024-repair SDK study](docs/repair-client.md), the default Git backend
+missed the target at **1,174 ms** and a later run stopped on a worktree
+failure. With the explicit `plain` backend and optional `CallQueue`,
+busy Git p95 fell from **435 to 101 ms**. Native asyncio measured
+**98 ms** with the same queue. The 10,000-repair numbers above used
+the earlier benchmark driver.
+
 ### One command across runtimes
 
 On the same runner, a Hocket task took **7.1 ms** at p50 with a gix

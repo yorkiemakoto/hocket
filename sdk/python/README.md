@@ -34,6 +34,53 @@ Use a trusted local daemon. The repository path must be readable on the daemon
 host. The daemon runs commands with its own user's privileges and has no
 authentication by default. See [known limitations](../../docs/limitations.md).
 
+## Repair a local fixture offline
+
+From the repository root, this command builds the release daemon from
+cached Cargo dependencies, creates a temporary virtual environment,
+builds and installs this SDK from local files, and starts a private daemon
+on loopback. Use Python 3.12, a new output directory, a POSIX host with
+Git, `/usr/bin/python3`, at least 1,200 open files and 10 GiB free. Supply
+a local directory of wheels for [these dependencies](../../scripts/bench/repair/client/wheels.txt).
+The wheelhouse must include setuptools. The script installs with
+`--no-index` and builds with `--frozen`.
+
+```sh
+WHEELHOUSE=/path/to/wheels PYTHON_DRIVER=python3.12 scripts/bench/repair/client/bench.sh /tmp/hocket-repair
+```
+
+Expect `8 repairs validated in …s, task directories and root removed`.
+Inspect `/tmp/hocket-repair/0.request` for the failing boundary, `0.answer`
+for the allowed response, `0.patch` for the applied edit and `0.report` for
+three passing cases. Case 1 makes the opposite boundary change. All eight
+repairs are checked before the two unique sets of files are retained.
+Verify the records without starting a daemon.
+
+```sh
+python3 -B scripts/bench/repair/client/verify.py /tmp/hocket-repair
+```
+
+The [executor](examples/repair_executor.py) uses the public client to
+submit each command, observe leases and completion, and read back one
+finished task and its log. The daemon uses its default Git worktree
+backend, an in-memory task store and **mock** waits with 16 streams.
+The example changes scheduling limits to two CPU and two I/O slots.
+The [coordinator](../../scripts/bench/repair/client/measure.py) runs beside
+the daemon. It feeds four simulated producers through one `BatchQueue`,
+checks the pre-test failure, supplies one of two fixed response tokens,
+submits a separate fix, verifies the exports and removes the private root.
+Patches are written to shared local storage by the commands. The SDK
+does not generate a repair, apply it to your checkout or download an
+artifact bundle. This example makes no real model calls.
+
+The [measured limits and failed trials](../../docs/repair-client.md)
+include default-backend task failures at 128 and 1,024 repairs. Use the
+small example as a functional check. It provides no latency guarantee.
+For your own daemon, `--worktree-backend plain` creates empty private
+directories. Only use it if the command brings its own inputs. It
+does not check out the repository. The full comparison uses both
+backends explicitly, with a separate daemon for each SDK run.
+
 ## Share a submission window
 
 If independent workspaces feed a single client, give each a stable source
@@ -107,6 +154,27 @@ batch in memory. `qsize()` counts the whole waiting tail. A loop of
 single-item submissions creates separate calls and can recreate a large
 queue. The ordering affects admission only. Already-running commands
 are never interrupted. This API provides no hard wait bound.
+
+### Let overlapping calls take a first turn
+
+The optional `CallQueue` accepts the same `put_batch_nowait`,
+`put_nowait` and `get` operations. To try it, use this constructor
+in place of the one above.
+
+```python
+from hocket import CallQueue, TaskSpec
+
+queue: CallQueue[TaskSpec] = CallQueue(window=2)
+```
+
+The queue shares observed permit time across first turns and work that
+has already started. First turns rotate by producer. The remaining tails
+and continuations share service by producer, alternating lanes. Mark a
+dependent call with `continuation=True`. All groups share the same window.
+Call splitting can distort shares. Input is finite and materialized in
+memory. The window bounds starts and cannot limit the waiting batch.
+Use a single event loop, stable producer identities and real batch
+boundaries. Direct SDK submissions do not use either queue automatically.
 
 ## Use the client
 

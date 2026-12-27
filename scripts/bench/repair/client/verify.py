@@ -1,0 +1,345 @@
+"""Offline archive audit. No SDK, measurement imports, daemon or network."""
+import argparse
+import collections
+import gzip
+import json
+import math
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[3]
+sys.path.insert(0, str(HERE.parent))
+from audit import FIXTURE, check, delays, digest, exports, percentile, source
+
+REJECTED = "1ee6477d88f715d541a0c5fa8543dcb0164fe844d36f21e91a3533c6c76a50fe"
+PILOT = "73f09f2ce812834f07346cffa76ad2bac118280d958e90c146740bafd1a37e18"
+CODE = "9a5235e8d78a136c0464550cf86b80135a985ddb11ed264b2fbe309ba4316e4e"
+DECISION = "1f817e0021dc08dbf5c05f20a69bb74d3e8059de49aee1605b588890ef0e76ca"
+CROSSOVER = "ddcf19934c59a2477722ebd07b83142b9ba462b8f0adaa3a967f9aeedd830571"
+PILOT_INIT = "5b0bf2610ee135d9290551cb30db9f5a432fe591e7581358f7d1755b0e85642c"
+FIELDS = ("kind id source due submit receipt permit dispatch send ack watch headers first "
+          "slot start exit suspend on off cleanup terminal closed done release delay_ms events "
+          "notice_us state clear export ok").split()
+SAMPLES = "us load free driver_kib daemon_kib waiting live completed".split()
+
+
+def inputs(meta):
+    paths = [HERE/f for f in ("PROTOCOL.md", "bench.sh", "measure.py", "series.py")]
+    paths.append(ROOT/"sdk/python/examples/repair_executor.py")
+    paths += [HERE.parent/f for f in ("protocol.py", "run.py", "fair/trial.py", "fair/payload.py",
+                                      "fixture/regression.py", "fixture/shipping.py", "fixture/oversize.py")]
+    check(digest(b"".join(p.read_bytes() for p in paths)) == CODE,
+          "measurement source or protocol changed")
+    allowed = {"example": (REJECTED, PILOT, CODE), "full": (CODE,), "pilot": (PILOT, CODE)}
+    check(meta["protocol"] in allowed[meta["mode"]], "wrong series revision")
+    sdk = {p.name: digest(p.read_bytes()) for p in (ROOT/"sdk/python/src/hocket").glob("*.py")}
+    if meta["protocol"] in (PILOT, REJECTED):
+        sdk.pop("calls.py", None)
+        sdk.pop("call_queue.py", None)
+        sdk["__init__.py"] = PILOT_INIT
+    elif "calls.py" in meta["installed"]["files"] and "call_queue.py" in sdk:
+        # Only the module name changed after the recorded wheel. Recreate
+        # its import line and verify the queue implementation byte-for-byte.
+        sdk["calls.py"] = sdk.pop("call_queue.py")
+        init = (ROOT/"sdk/python/src/hocket/__init__.py").read_bytes()
+        sdk["__init__.py"] = digest(init.replace(b"from .call_queue import", b"from .calls import"))
+    if meta["mode"] == "full":
+        check(digest((HERE/"DECISION.md").read_bytes()) == meta["decision"] == DECISION,
+              "decision changed")
+    check(sdk == meta["installed"]["files"], "installed SDK hash mismatch")
+    check(len(meta["daemon"]) == 64 and int(meta["daemon"], 16) > 0, "binary hash")
+    return source()
+
+
+def exported(folder):
+    exports(folder)
+    for i, name in enumerate(("shipping", "oversize")):
+        request = json.loads((folder/f"{i}.request").read_bytes())
+        check(request == dict(source=(HERE.parent/"fixture"/(name+".py")).read_text(),
+              failure=([5000, 0, 499], [2000, 0, 300])[i],
+              instruction="Fix the fee boundary. Choose strict or inclusive."), "wrong failing input")
+        token = ("inclusive", "strict")[i]
+        check((folder/f"{i}.answer").read_bytes() == ('{"rule":"'+token+'"}').encode(),
+              "wrong response")
+
+
+def cases(mode):
+    if mode == "example":
+        return [["G", 8, 0, 4]]
+    if mode == "pilot":
+        return [[a, 128, 0, 4] for a in "APG"]
+    check(mode == "full", "unknown series")
+    return [[a, 1024, i//6+1, 4] for i, a in enumerate("APGgpapgaAGPGaPpAg")] + [
+        [a, 128, 0, 16] for a in "GAag"]
+
+
+def plan(n):
+    count = {8: 12, 128: 56, 1024: 160}[n]
+    events = {}
+    for i in range(count+1):
+        t = i*40000 if n == 8 else min(40, i)*100000 + max(0, i-40)*250000
+        events["git", i] = t
+        if i and i%4 == 0:
+            events["digest", i//4-1] = t + (20000 if n == 8 else 50000)
+    return events
+
+
+def rejected(data):
+    n = data["case"][1]
+    good, repairs = {}, set()
+    for raw in data["rows"]:
+        r = dict(zip(data["keys"], raw))
+        if r.get("ok") is True and type(r.get("done")) is int:
+            if r["kind"] == "git":
+                good[r["id"]] = r["done"]
+            if r["kind"] == "fix" and 0 <= r["id"] < n:
+                repairs.add(r["id"])
+    times = [good.get(i, math.inf)-t for (kind, i), t in plan(n).items() if kind == "git"]
+    return (f"Rejected {data['outcome']}, Git including zero {sum(t < 1e6 for t in times)}/"
+            f"{len(times)} below 1 s, p95 {percentile(times,95)} us, "
+            f"{n-len(repairs)}/{n} repairs missing")
+
+
+def loss(data, case):
+    path, n, seed, width = case
+    expected = plan(n)
+    rows = {}
+    for j, raw in enumerate(data.get("rows", []), 1):
+        check(len(raw) == len(FIELDS), "partial column count")
+        row = dict(zip(FIELDS, raw))
+        kind, i = key = row["kind"], row["id"]
+        check(key not in rows and row["receipt"] == j and type(i) is int, "partial receipt")
+        if kind in ("read", "fix"):
+            check(0 <= i < n and row["source"] == (i*width//n+seed)%width, "partial repair")
+        else:
+            check(key in expected and row["due"] == expected[key] and
+                  row["source"] == (i+seed)%width, "partial short command")
+        if row["ok"] is True:
+            check(row["submit"] <= row["start"] <= row["exit"] <= row["done"]
+                  and (path.upper() == "A" or (row["clear"] and row["state"] == "completed"
+                       and row["closed"] <= row["done"])), "invalid partial success")
+            if kind == "fix":
+                check(row["export"] == i%2 and rows["read", i]["ok"], "partial export")
+        rows[key] = row
+    def distribution(kind, actual=False):
+        values = []
+        for key, due in expected.items():
+            if key[0] != kind or key == ("git", 0):
+                continue
+            r = rows.get(key, {})
+            values.append(r["done"]-(r["submit"] if actual else due)
+                          if r.get("ok") is True else math.inf)
+        return values
+    zero = rows.get(("git", 0), {})
+    stamps = [r[k] for r in rows.values() for k in
+              "submit dispatch send ack watch headers first slot start exit on off cleanup "
+              "terminal closed done release".split() if type(r[k]) is int]
+    stamps.extend(s[0] for s in data.get("samples", []))
+    return dict(case=case, outcome=data["outcome"], timed=distribution("git"),
+                actual=distribution("git", True), digest=distribution("digest"),
+                zero=zero.get("done") if zero.get("ok") else None, permit=zero.get("permit"),
+                missing=sum(rows.get(key, {}).get("submit") is None for key in expected),
+                late=sum((rows.get(key, {}).get("submit") or 0) > t+10000 for key, t in expected.items()
+                         if key[0] == "git" and key[1]),
+                incomplete=sum(rows.get(key, {}).get("ok") is not True for key in expected),
+                first_missing=sum(rows.get(("read", i), {}).get("start") is None for i in range(n)),
+                repairs=sum(rows.get(("fix", i), {}).get("ok") is True for i in range(n)),
+                failures=sum(r["state"] in ("failed", "cancelled") for r in rows.values()),
+                last=max(stamps, default=None), diagnostics=data.get("diagnostics", {}))
+
+
+def validate(data, case, history):
+    path, n, seed, width = case
+    sdk = path.upper() != "A"
+    check(data["outcome"] == "complete", rejected(data))
+    check(data["case"] == case and data["commit"] == FIXTURE and data["keys"] == FIELDS
+          and data["removed"] is True and 1 <= data["peak_live"] <= 32, "cell metadata")
+    expected = plan(n)
+    waits = delays(history, n, seed or 81000)
+    bound = {8: 60, 128: 120, 1024: 300}[n]*1000000
+    count = 2*n + len(expected)
+    check(len(data["rows"]) == count, "incomplete stage count")
+    records, checks = {}, []
+    prev = 0
+    for j, row in enumerate(data["rows"], 1):
+        check(len(row) == len(FIELDS), "field count")
+        r = dict(zip(FIELDS, row))
+        kind, i = key = r["kind"], r["id"]
+        check(type(i) is int and key not in records and r["receipt"] == j and r["ok"] is True,
+              "receipt or outcome")
+        check(prev <= r["submit"] and 0 <= r["due"] <= r["submit"] <= r["dispatch"] <=
+              r["send"] <= r["ack"] <= r["done"] <= bound and
+              r["send"] <= r["start"] <= r["exit"] <= r["done"], "clock order")
+        prev = r["submit"]
+        if j <= n+1:
+            check(key == (("read", j-1) if j <= n else ("git", 0)), "initial submissions")
+        if kind in ("read", "fix"):
+            check(0 <= i < n and r["source"] == (i*width//n+seed)%width, "repair owner")
+            if kind == "read":
+                check(r["due"] == 0 and r["delay_ms"] == waits[i], "historical delay")
+            else:
+                check(r["due"] == records["read", i]["done"] and type(r["export"]) is int
+                      and r["export"] == i%2, "fix dependencies")
+        else:
+            check(key in expected and r["due"] == expected[key] and r["source"] == (i+seed)%width,
+                  "short command schedule")
+            checks.append(key)
+        if sdk:
+            check(r["ack"] <= r["watch"] <= r["headers"] <= r["first"] <= r["terminal"]
+                  <= r["closed"] <= r["done"] and r["exit"] <= r["terminal"]
+                  and r["state"] == "completed" and r["clear"] is True and r["events"] >= 1
+                  and type(r["notice_us"]) is int, "incomplete SDK path")
+            check(r["slot"] is None or r["first"] <= r["slot"] <= r["terminal"], "SSE slot")
+        else:
+            check(r["dispatch"] == r["send"] == r["ack"] <= r["slot"] <= r["start"]
+                  and r["exit"] <= r["cleanup"] <= r["done"] and all(r[k] is None for k in
+                  ("events", "notice_us", "clear", "watch", "headers", "first", "state",
+                   "terminal", "closed")), "asyncio path")
+        if kind == "read" and r["suspend"] is not None:
+            check(r["exit"] <= r["suspend"] <= r["release"] <= r["done"], "suspension")
+            if not sdk or r["on"] is not None:
+                check(r["suspend"] <= r["on"] <= r["off"] <= r["done"], "stream interval")
+        else:
+            check(r["done"] <= r["release"] and r["suspend"] is None and
+                  r["on"] is None and r["off"] is None, "permit release")
+            check(sdk or kind != "read", "local wait missing")
+        if kind != "read":
+            check(r["delay_ms"] is None, "unexpected delay")
+        check(kind == "fix" or r["export"] is None, "unexpected artifact")
+        records[key] = r
+    check(checks == list(expected), "missing or reordered check")
+    ordered = sorted(records.values(), key=lambda r: r["permit"])
+    prev = records["git", 0]["submit"]
+    leases, live, origins = [], [], collections.defaultdict(list)
+    for j, r in enumerate(ordered, 1):
+        t = r["dispatch"]
+        check(r["permit"] == j and prev <= t, "dispatch or overlapping POST")
+        prev = r["ack"] if sdk else t
+        leases = [x for x in leases if x > t]+[r["release"]]
+        live = [x for x in live if x > t]+[r["done"]]
+        check(len(leases) <= 2 and len(live) <= data["peak_live"], "concurrency")
+        lane = (r["source"], r["kind"] if r["kind"] in ("read", "fix") else "singleton")
+        origins[lane].append(r["receipt"])
+    check(all(x == sorted(x) for x in origins.values()), "within-call or continuation order")
+    audit = data["audit"]
+    check(audit["clean_source"] and audit["trees_clear"] and bool(audit.get("read_back")) == sdk
+          and max(r["done"] for r in ordered) <= audit["checked_us"] <= audit["shutdown_us"]
+          <= data["removed_us"], "verification or cleanup")
+    check(data["samples"] and data["sample_keys"] == SAMPLES, "missing telemetry")
+    prev, high = -1, 0
+    for t, load, free, driver, daemon, waiting, live, done in data["samples"]:
+        high = high+1 if load > 18 else 0
+        check(prev < t <= bound and 0 <= load and high < 30 and free > 8*1024**3
+              and driver > 0 and (daemon > 0) == sdk and driver+daemon < 512*1024
+              and 0 <= waiting <= count and 0 <= live <= data["peak_live"]
+              and 0 <= done <= n+len(expected), "sample or guard")
+        prev = t
+    return records
+
+
+def verify(folder, prior=None):
+    meta = json.loads((folder/"series.json").read_bytes())
+    history, sequence = inputs(meta), cases(meta["mode"])
+    seen, last, losses = [], 0, []
+    auto_stop = None
+    files = set()
+    if (folder/"cross.json").exists():
+        prior = prior or ROOT/"docs/repair-client"
+        check(not (prior/"cross.json").exists(), "nested crossover")
+        info = json.loads((folder/"cross.json").read_bytes())
+        parent, _ = verify(prior)
+        check(info["prior"] == digest((prior/"series.json").read_bytes()) and
+              info["protocol"] == CROSSOVER == digest((HERE/"CROSSOVER.md").read_bytes()
+              +(HERE/"cross.py").read_bytes()) and parent["state"] == "auto-rejected",
+              "wrong crossover source or parent")
+        check(all(parent[k] == meta[k] for k in ("daemon", "driver", "payload", "installed",
+              "system", "machine", "cpu", "kernel", "protocol", "decision")), "different host or SDK")
+        check([t["case"][0] for t in parent["order"] if t["case"][1:] == [128, 0, 16]
+               and t["outcome"] == "complete"] == ["A", "a"], "missing A/a")
+        last = max(x.get("end", 0) for x in parent["order"])
+        sequence = [[a, 128, 0, 16] for a in "pP"]
+        meta["mode"] = "crossover"
+    for j, entry in enumerate(meta["order"]):
+        name = f"cell-{j+1:02}.json.gz"
+        check(j < len(sequence) and entry["case"] == sequence[j], "serial order")
+        if auto_stop and entry["case"][0].upper() == "G":
+            check(entry["outcome"] == "not-started", "auto retried")
+            losses.append(loss(entry, entry["case"]))
+            continue
+        files.add(name)
+        data = json.loads(gzip.decompress((folder/name).read_bytes()))
+        check(entry["case"] == sequence[j] and last <= entry["start"] < entry["end"]
+              and entry["free"] >= 10*1024**3 and entry["load"] <= 8 and
+              data["installed"] == meta["installed"] and data["outcome"] == entry["outcome"],
+              "order, resources or environment")
+        last = entry["end"]
+        if data["outcome"] != "complete":
+            check(data["case"] == sequence[j] and data["keys"] == FIELDS
+                  and data["commit"] == FIXTURE and data["removed"] is True, rejected(data))
+            record = loss(data, sequence[j])
+            losses.append(record)
+            if meta["state"] == "auto-rejected" and sequence[j][0].upper() == "G":
+                check(not auto_stop and name == meta.get("auto_stop") and record["failures"]
+                      and record["diagnostics"], "wrong auto stop")
+                auto_stop = name
+            else:
+                check(meta["state"] == "arm-stop" and j == len(meta["order"])-1, rejected(data))
+            continue
+        try:
+            records = validate(data, sequence[j], history)
+        except (TypeError, KeyError, ValueError) as exc:
+            raise ValueError(f"{name}: {exc}") from exc
+        seen.append((data, records))
+    check({p.name for p in folder.glob("*.json.gz")} == files, "unexpected or missing files")
+    if meta["state"] == "arm-stop":
+        check(losses and not auto_stop, "missing stop")
+        for case in sequence[len(meta["order"]):]:
+            losses.append(loss(dict(outcome="not-started"), case))
+    else:
+        check((meta["state"] == "finished" and not losses or
+              meta["state"] == "auto-rejected" and auto_stop) and
+              len(seen)+len(losses) == len(sequence), "unfinished or mixed series")
+    if seen:
+        exported(folder)
+    meta["losses"] = losses
+    return meta, seen
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("--prior", type=Path)
+    flags = parser.add_mutually_exclusive_group()
+    flags.add_argument("--write", action="store_true")
+    flags.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    folder = args.folder
+    meta, records = verify(folder, args.prior)
+    from readout import table, collect, combine, q
+    summary = table(meta, records)
+    files = [folder/"series.json", *sorted(folder.glob("*.json.gz"))]
+    if meta["mode"] == "crossover":
+        files.append(folder/"cross.json")
+    if records:
+        files += [folder/f"{i}.{ext}" for i in (0, 1) for ext in ("request","answer","patch","report")]
+    hashes = "".join(digest(f.read_bytes())+"  "+f.name+"\n" for f in files)
+    for name, content in (("rounds.md", summary), ("SHA256SUMS", hashes)):
+        if args.write:
+            (folder/name).write_text(content)
+        if args.check:
+            check((folder/name).read_bytes() == content.encode(), name+" mismatch")
+    print(f"Verified {len(records)} complete {meta['mode']} runs, {sum(len(r) for d,r in records)} stages in those runs")
+    cells = [collect(*r) for r in records]
+    for result in list(combine(cells)) or cells:
+        print(result["label"], q(result["v"]["busy"]), "us",
+              ("pass" if result["ok"] else "miss") if "pool" in result["label"] else "diagnostic")
+    if meta["losses"]:
+        print("Archive contains rejected or unstarted plans.")
+        print(summary.split("## Completed cells")[0])
+        if not args.check and not args.write:
+            raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

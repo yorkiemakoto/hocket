@@ -1,0 +1,299 @@
+{
+  "mode": "full",
+  "protocol": "9a5235e8d78a136c0464550cf86b80135a985ddb11ed264b2fbe309ba4316e4e",
+  "installed": {
+    "files": {
+      "__init__.py": "b5e57586ba4cefbd99d25e029f3266134650148428b052c9c7e1ab7f8a3a26c3",
+      "admission.py": "b2694bb97b6864f424ff95f0be8c48e773ee77a672b35ebcb4e66dd0f65c2a8d",
+      "batches.py": "e195284edb6493c15cccc75d9e6cc503d49257b7370a7f9c1aa2bdebde639c0c",
+      "calls.py": "75e933049d15b28eb765bceb55126be51728d007c6bd1c79287245f9d4c7cdfd",
+      "client.py": "680a8df408c09de5fa2f0a0a76aaac1eec4fc899cd14971e1c0d7df5a4cb857f",
+      "models.py": "2ebf03036ee0c5c4743cc10139c0961205e1eddcdd353170646a28c769f80362"
+    },
+    "versions": {
+      "hocket-sdk": "0.1.0",
+      "httpx": "0.29.0",
+      "httpx-sse": "0.4.3",
+      "httpcore": "1.0.9",
+      "anyio": "4.16.0",
+      "h11": "0.16.0",
+      "certifi": "2026.11.20",
+      "idna": "3.22",
+      "typing-extensions": "4.16.0"
+    }
+  },
+  "daemon": "6a197b78c20e55b34c9d778c7ae7aefd02650a90fd4d7a134c5716de2194e1da",
+  "payload": "3.9.6",
+  "driver": "3.12.16",
+  "cpu": 12,
+  "kernel": "27.0.0",
+  "machine": "arm64",
+  "system": "Darwin",
+  "decision": "1f817e0021dc08dbf5c05f20a69bb74d3e8059de49aee1605b588890ef0e76ca",
+  "order": [
+    {
+      "case": [
+        "A",
+        1024,
+        1,
+        4
+      ],
+      "free": 14242910208,
+      "load": 6.00048828125,
+      "start": 1798328798037772000,
+      "end": 1798328881494582000,
+      "outcome": "complete"
+    },
+    {
+      "case": [
+        "P",
+        1024,
+        1,
+        4
+      ],
+      "free": 13991051264,
+      "load": 7.26904296875,
+      "start": 1798329051681130000,
+      "end": 1798329104086932000,
+      "outcome": "complete"
+    },
+    {
+      "case": [
+        "G",
+        1024,
+        1,
+        4
+      ],
+      "free": 13992312832,
+      "load": 7.080078125,
+      "start": 1798329154167168000,
+      "end": 1798329270254847000,
+      "outcome": "complete"
+    },
+    {
+      "case": [
+        "g",
+        1024,
+        1,
+        4
+      ],
+      "free": 14006923264,
+      "load": 7.39990234375,
+      "start": 1798329270284900000,
+      "end": 1798329273458689000,
+      "outcome": "ValueError"
+    },
+    {
+      "case": [
+        "p",
+        1024,
+        1,
+        4
+      ],
+      "free": 14052470784,
+      "load": 7.76806640625,
+      "start": 1798329273470775000,
+      "end": 1798329325699020000,
+      "outcome": "complete"
+    },
+    {
+      "case": [
+        "a",
+        1024,
+        1,
+        4
+      ],
+      "free": 14009737216,
+      "load": 6.66845703125,
+      "start": 1798329325728581000,
+      "end": 1798329376655368000,
+      "outcome": "complete"
+    },
+    {
+      "case": [
+        "p",
+        1024,
+        2,
+        4
+      ],
+      "free": 14003392512,
+      "load": 6.79833984375,
+      "start": 1798329376696114000,
+      "end": 1798329423600092000,
+      "outcome": "complete"
+    },
+    {
+      "case": [
+        "g",
+        1024,
+        2,
+        4
+      ],
+      "outcome": "not-started"
+    },
+    {
+      "case": [
+        "a",
+        1024,
+        2,
+        4
+      ],
+      "free": 14011039744,
+      "load": 5.66748046875,
+      "start": 1798329423629667000,
+      "end": 1798329475122685000,
+      "outcome": "complete"
+    },
+    {
+      "case": [
+        "A",
+        1024,
+        2,
+        4
+      ],
+      "free": 14006059008,
+      "load": 6.4072265625,
+      "start": 1798329475163251000,
+      "end": 1798329520862757000,
+      "outcome": "complete"
+    },
+    {
+      "case": [
+        "G",
+        1024,
+        2,
+        4
+      ],
+      "outcome": "not-started"
+    },
+    {
+      "case": [
+        "P",
+        1024,
+        2,
+        4
+      ],
+      "free": 14001946624,
+      "load": 5.78759765625,
+      "start": 1798329520903823000,
+      "end": 1798329567807357000,
+      "outcome": "complete"
+    },
+    {
+      "case": [
+        "G",
+        1024,
+        3,
+        4
+      ],
+      "outcome": "not-started"
+    },
+    {
+      "case": [
+        "a",
+        1024,
+        3,
+        4
+      ],
+      "free": 13998940160,
+      "load": 5.4697265625,
+      "start": 1798329567836952000,
+      "end": 1798329613622734000,
+      "outcome": "complete"
+    },
+    {
+      "case": [
+        "P",
+        1024,
+        3,
+        4
+      ],
+      "free": 13984780288,
+      "load": 5.603515625,
+      "start": 1798329613663546000,
+      "end": 1798329660927885000,
+      "outcome": "complete"
+    },
+    {
+      "case": [
+        "p",
+        1024,
+        3,
+        4
+      ],
+      "free": 14000132096,
+      "load": 5.5986328125,
+      "start": 1798329660957468000,
+      "end": 1798329708417372000,
+      "outcome": "complete"
+    },
+    {
+      "case": [
+        "A",
+        1024,
+        3,
+        4
+      ],
+      "free": 13999464448,
+      "load": 6.12744140625,
+      "start": 1798329708447086000,
+      "end": 1798329754671751000,
+      "outcome": "complete"
+    },
+    {
+      "case": [
+        "g",
+        1024,
+        3,
+        4
+      ],
+      "outcome": "not-started"
+    },
+    {
+      "case": [
+        "G",
+        128,
+        0,
+        16
+      ],
+      "outcome": "not-started"
+    },
+    {
+      "case": [
+        "A",
+        128,
+        0,
+        16
+      ],
+      "free": 13996675072,
+      "load": 5.69384765625,
+      "start": 1798329754719508000,
+      "end": 1798329763031500000,
+      "outcome": "complete"
+    },
+    {
+      "case": [
+        "a",
+        128,
+        0,
+        16
+      ],
+      "free": 13995151360,
+      "load": 5.359375,
+      "start": 1798329763044846000,
+      "end": 1798329771346231000,
+      "outcome": "complete"
+    },
+    {
+      "case": [
+        "g",
+        128,
+        0,
+        16
+      ],
+      "outcome": "not-started"
+    }
+  ],
+  "state": "auto-rejected",
+  "auto_stop": "cell-04.json.gz"
+}
