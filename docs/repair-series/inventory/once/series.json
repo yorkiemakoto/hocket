@@ -1,0 +1,74 @@
+{
+  "mode": "smoke",
+  "state": "stopped",
+  "records": [
+    {
+      "role": "baseline",
+      "arm": "A",
+      "case": [
+        "g",
+        8,
+        0,
+        4
+      ],
+      "debug": false,
+      "state": "unknown",
+      "planned": 32,
+      "session": {
+        "left_at_exit": null,
+        "empty_before": true,
+        "empty_after": true,
+        "removed": true,
+        "listener_before": null,
+        "listener_after": null,
+        "delivery": "unknown",
+        "cleanup_confirmed": true,
+        "enumeration_errors": [
+          "TimeoutExpired"
+        ]
+      }
+    },
+    {
+      "role": null,
+      "arm": "B",
+      "case": [
+        "d",
+        8,
+        0,
+        4
+      ],
+      "debug": false,
+      "state": "unrun",
+      "planned": 32
+    },
+    {
+      "role": "candidate",
+      "arm": "D",
+      "case": [
+        "g",
+        8,
+        0,
+        4
+      ],
+      "debug": false,
+      "state": "unrun",
+      "planned": 32
+    },
+    {
+      "role": "candidate",
+      "arm": "C",
+      "case": [
+        "g",
+        8,
+        0,
+        4
+      ],
+      "debug": false,
+      "state": "unrun",
+      "planned": 32
+    }
+  ],
+  "checkout": "15854e8d9f37d2a05d8ad7981d838b4740199c78",
+  "planned": 128,
+  "error": "TimeoutExpired"
+}
