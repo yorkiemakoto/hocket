@@ -304,7 +304,12 @@ checks the roots before accepting tasks. On Unix this check follows
 symlinks without requiring permission to list either directory. The
 default sibling directories work as-is.
 
-`Ctrl-C` and `SIGTERM` stop admission and cancel queued and running tasks.
+Before binding the HTTP listener or opening the task database, `hocketd`
+installs handlers for `SIGTERM` and `SIGINT` (Ctrl-C) on Unix and for Ctrl-C
+on Windows. If any required handler fails to install, startup fails.
+Applications that embed `hocketd::router` manage their own signal handlers.
+
+Receiving a shutdown signal stops admission and cancels queued and running tasks.
 The daemon waits for lease release and worktree cleanup before exiting.
 Cancellation retains outputs and honors `keep_worktree`. See
 [Cancellation and shutdown](architecture.md#cancellation-and-shutdown).

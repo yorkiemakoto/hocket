@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -90,6 +91,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         llm: Arc::new(MockLlmClient::new()) as Arc<dyn LlmClient>,
         policy: Arc::new(AllowAllPolicy),
     };
+    // Axum polls the shutdown future in a separate task, possibly after
+    // serving requests. Install the handlers before binding or recovering work.
+    let signal = shutdown_signal()?;
     let listener = tokio::net::TcpListener::bind(args.addr).await?;
     let addr = listener.local_addr()?;
     let scheduler = match args.database {
@@ -106,7 +110,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let served = axum::serve(listener, router(state))
         .with_graceful_shutdown(async move {
             tokio::select! {
-                _ = shutdown_signal() => {}
+                _ = signal => tracing::info!("shutdown signal received"),
                 _ = shutdown.storage_failure() => {}
             }
             // SSE connections drain only after their tasks reach a terminal state.
@@ -177,27 +181,29 @@ fn default_isolation() -> Arc<dyn IsolationBackend> {
     Arc::new(hocket_core::NoopBackend)
 }
 
-async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        match signal(SignalKind::terminate()) {
-            Ok(mut terminate) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = terminate.recv() => {}
-                }
-            }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-            }
+#[cfg(unix)]
+fn shutdown_signal() -> Result<impl Future<Output = ()>, String> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut terminate = signal(SignalKind::terminate())
+        .map_err(|err| format!("failed to install SIGTERM handler: {err}"))?;
+    let mut interrupt = signal(SignalKind::interrupt())
+        .map_err(|err| format!("failed to install SIGINT handler: {err}"))?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-    tracing::info!("shutdown signal received");
+    })
+}
+
+#[cfg(windows)]
+fn shutdown_signal() -> Result<impl Future<Output = ()>, String> {
+    let mut interrupt = tokio::signal::windows::ctrl_c()
+        .map_err(|err| format!("failed to install Ctrl-C handler: {err}"))?;
+    Ok(async move {
+        interrupt.recv().await;
+    })
 }
 
 #[cfg(test)]
@@ -255,11 +261,21 @@ mod tests {
         value.task_timeout_ms = Some(0);
         assert!(validate_args(&value).is_err());
         assert!(validate_args(&args()).is_ok());
+        assert!(WorktreeKind::parse(&args().worktree_backend).is_some());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn shutdown_signal_is_a_real_async_function() {
-        let _ = shutdown_signal;
-        assert!(WorktreeKind::parse("plain").is_some());
+    fn shutdown_registration_failure_is_a_startup_error() {
+        // A handle whose runtime has shut down has no live signal driver.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        drop(runtime);
+        let _guard = handle.enter();
+        let error = shutdown_signal().err().expect("registration must fail");
+        assert!(error.contains("SIGTERM"), "{error}");
     }
 }
