@@ -256,12 +256,50 @@ def verify_dispatch(tickets, records, arm, policy, mapping, width, n):
 def stopped(data):
     plan = schedule(data["n"], data["seed"], data["width"])
     rows = [dict(zip(data["keys"], row)) for row in data["rows"]]
-    times = {(r["kind"], r["id"]): r["done"]-r["due"] for r in rows
-             if r.get("ok") and r["done"] is not None}
-    scheduled = [times.get(key, math.inf) for key in plan if key[0] == "git"]
-    return (f"Rejected {data['outcome']}, Git including N+1 {sum(t<1e6 for t in scheduled)}/"
-            f"{len(scheduled)} under 1s, p95 {percentile(scheduled,95)} us, "
-            f"{data['n']-data['correct']} incomplete repairs")
+    records = {(r.get("kind"), r.get("id")): r for r in rows}
+    def success(r):
+        return r.get("ok") is True and type(r.get("done")) is int
+
+    def checks(kind):
+        scheduled, unsent, missing = [], 0, 0
+        for key, (due, _) in plan.items():
+            if key[0] != kind:
+                continue
+            r = records.get(key, {})
+            unsent += r.get("submit") is None
+            missing += r.get("done") is None
+            scheduled.append(r["done"]-due if success(r) and r["done"] >= due else math.inf)
+        failed = scheduled.count(math.inf)
+        return (f"{sum(t<1e6 for t in scheduled)}/{len(scheduled)} under 1s, "
+                f"p95 {percentile(scheduled,95)} us, {unsent} unsent, "
+                f"{failed-unsent} submitted without success, {missing} missing done")
+
+    n = data["n"]
+    reads = [records.get(("read", i), {}) for i in range(n)]
+    fixes = [records.get(("fix", i), {}) for i in range(n)]
+    correct = sum(map(success, fixes))
+    fields = "submit dispatch send ack slot start exit suspend on off cleanup done release".split()
+    events = [(r[k], k) for r in rows for k in fields if type(r.get(k)) is int]
+    events.extend((x[0], k) for k in ("samples", "health") for x in data.get(k, []) if x)
+    stamp = "%d us (%s)" % max(events) if events else "unknown"
+    latest = max((r["done"] for r in rows if success(r)), default="unknown")
+    state = "Censored" if data["outcome"] == "censored" else (
+        f"Rejected {data['outcome']} ({data.get('error', 'cause unknown')})")
+    return (f"{state}, Git including N+1 {checks('git')}. Digest {checks('digest')}. "
+            f"Repairs {correct}/{n}, {n-correct} incomplete repairs, "
+            f"{sum(r.get('start') is None for r in reads)} without first entry, "
+            f"{sum(r.get('dispatch') is None for r in reads)} without first dispatch, "
+            f"{sum(not r for r in fixes)} missing fix rows, "
+            f"{sum(r.get('done') is None for r in fixes)} missing fix completion. "
+            f"Last success (us) {latest}, latest observation {stamp}, "
+            "exact stop and outstanding final waits unknown.")
+
+
+def long_waits(data):
+    rows = [dict(zip(data["keys"], raw)) for raw in data["rows"]]
+    reads = [r for r in rows if r["kind"] == "read"]
+    return tuple(sum(r["start"]-r[key] > 480000000 for r in reads)
+                 for key in ("due", "submit"))
 
 
 def verify(folder, prior=None):
@@ -295,6 +333,11 @@ def verify(folder, prior=None):
           "mixed or missing archives")
     if meta["state"] == "finished":
         check(len(cases) == len(history), "truncated series")
+    # A stop can precede creation of any export. Preserve the plan and partial
+    # outcomes in diagnostics even when strict validation will reject the run.
+    if meta["state"] == "arm-stop" and history:
+        last_data = json.loads(gzip.decompress((folder/filename(history[-1]["case"])).read_bytes()))
+        print(stopped(last_data), flush=True)
     exports(folder)
     last = 0
     from summarize import summarize
@@ -313,7 +356,8 @@ def verify(folder, prior=None):
         try:
             records = validate(data, case, interrupted)
         except (TypeError, KeyError, ValueError) as error:
-            raise ValueError(f"{name}: {error}") from error
+            evidence = stopped(data)+" " if interrupted or data["outcome"] == "censored" else ""
+            raise ValueError(f"{name}: {evidence}{error}") from error
         r = summarize(data, records)
         check(info["outcome"] == data["outcome"], "series outcome")
         if "through" in meta:
@@ -351,6 +395,18 @@ def main():
     if meta.get("through") == 16:
         print("Smoke only")
         return
+    tails = []
+    for entry in meta["order"]:
+        case = entry["case"]
+        if entry["outcome"] == "censored":
+            print(stopped(json.loads(gzip.decompress((folder/filename(case)).read_bytes()))))
+        if case[0:2] == ["hocket", 10000] and entry["outcome"] == "complete":
+            counts = long_waits(json.loads(gzip.decompress((folder/filename(case)).read_bytes())))
+            tails.append(counts[0])
+            print(f"Seed {case[2]} Hocket first entry >480 s, "
+                  f"{counts[0]}/10000 planned, {counts[1]}/10000 from receipt")
+    if len(tails) == 2:
+        print(f"Two complete Hocket rounds above 480 s: {sum(tails)}/20000 ({sum(tails)/200:.3f}%)")
     from summarize import render
     files = render(meta, result)
     files["SHA256SUMS"] = manifest(folder)+digest((folder/"series.json").read_bytes())+"  series.json\n"
@@ -362,8 +418,7 @@ def main():
         elif args.check:
             check((folder/name).read_bytes() == data.encode(), name+" differs")
     if meta["state"] == "arm-stop":
-        data = json.loads(gzip.decompress((folder/filename(meta["order"][-1]["case"])).read_bytes()))
-        print("Archive verified. Performance series stopped.", stopped(data))
+        print("Archive verified. Performance series stopped.")
         if not args.check and not args.write:
             raise SystemExit(1)
 

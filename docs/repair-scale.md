@@ -8,8 +8,10 @@
 
 **At 10,000 repairs and four mixed producers**, planned busy Git p95
 was **447 ms on asyncio and 496 ms on Hocket**. Both passed the one-second
-target. Fixed measured 3,273 ms in its limited observation. One
-repair on Hocket waited more than eight minutes for its first command.
+target. Fixed measured 3,273 ms in its limited observation. **795 of
+20,000 Hocket repairs (3.975%)** waited more than eight minutes
+for their first command. These are shared-client driver measurements.
+See the [installed SDK study](repair-client.md) for the actual HTTPX path.
 
 The gain here belongs to a shared client queue. Grouping an actual bulk
 submission and rotating its tail let later calls from the **same developer**
@@ -64,6 +66,28 @@ All 82 unfinished repairs remain in the denominator. The temporary root
 was removed. Final lease state is unknown. **No 4,096 verdict or 10,000
 run in this series.** No failed observation was replaced.
 
+### Missing work and last observed events
+
+The verifier prints the following counts from the original stopped
+series and the independent fixed windows. All timestamps are seconds
+since planned zero. Missing fixes include both never-created rows and
+rows with no completion. All planned Git checks including Git 0 and
+all digests were received and completed in these three observations.
+
+| Series and path | Repairs done / planned | No read entry | Unfinished | Absent fix rows | Git / digest plans | Last success | Last observed release |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Original 4,096 asyncio | 4,014 / 4,096 | 62 | 82 | 70 | 537 / 134 | 241.226386 | 241.246236 |
+| Follow-up 4,096 fixed | 494 / 4,096 | 3,602 | 3,602 | 3,602 | 537 / 134 | 143.575004 | 143.575475 |
+| Follow-up 10,000 fixed | 1,151 / 10,000 | 8,849 | 8,849 | 8,849 | 1,305 / 326 | 335.180635 | 335.180695 |
+
+At the host stop, 62 reads and 11 fixes had no dispatch. Eight reads
+and one fix had dispatch but no successful terminal observation. A
+suspended read can already have released its permit. The last health
+sample at 241.245411 s preceded the final recorded release. These are
+lower bounds on waiting for the undispatched reads. The exact shutdown
+instant, final waits and eventual outcomes are unknown. The two fixed
+windows intentionally drained already dispatched work.
+
 ## Independent capacity follow-up
 
 The [follow-up](../scripts/bench/repair/scale/EXTENSION.md) froze new
@@ -116,6 +140,13 @@ planned arrivals remained in the denominator.
   The longest fix submission-to-entry waits were 1.962 and 2.789 s.
   By 320 s each developer had completed at least 1,652 and 1,567 repairs.
   Maximum gaps between repairs including startup were 0.538 and 0.502 s.
+- Hocket had **491/10,000** first waits over 480 seconds on seed 3
+  and **304/10,000** on seed 4. Count `read.start - read.due > 480000000`
+  in microseconds, from planned zero through payload entry. Starting at
+  `read.submit` gives the same counts. This interval includes client
+  queueing, admission, setup and interpreter launch. It excludes command
+  execution after entry. All these workflows later completed, so the
+  observations show long waits without establishing starvation.
 - Fixed observed one 335 s window. After drain, 1,151 workflows had
   finished by 335.181 s, with 8,849 still waiting. Every producer had
   made progress. Its eventual completion time and starvation behavior
@@ -229,7 +260,8 @@ batch policy followed by the experiment. All 56 timed arrivals count.
 | 16 | Hocket | 1939 → 451 | 2204 → 940 | 7.697 → 5.861 | 126 → 128 |
 | 16 | Fixed | 11545 → 10186 | 13078 → 9618 | 31.914 → 31.901 | 28 → 30 |
 
-**Git 0 got worse at sixteen.** It moved from 881 to 1,126 ms on
+**Git 0 exceeded one second on both releasing paths at sixteen in the
+follow-up.** It moved from 881 to 1,126 ms on
 asyncio and from 993 to 1,228 ms on Hocket, dispatched 56th and 60th
 in the follow-up. All subsequent timed Git checks on those two paths
 were under a second. Fixed still had 0/56 under a second. One fixed

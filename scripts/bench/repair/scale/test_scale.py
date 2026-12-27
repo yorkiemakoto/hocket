@@ -32,9 +32,39 @@ class Evidence(unittest.TestCase):
                 audit.validate(altered, self.case)
 
     def test_missing_checks_are_infinite(self):
-        data = dict(self.original, outcome="TimeoutError", rows=[], correct=0)
+        data = dict(self.original, outcome="TimeoutError", rows=[], correct=0, samples=[], health=[])
         self.assertIn("0/57 under 1s, p95 inf", audit.stopped(data))
         self.assertIn("128 incomplete repairs", audit.stopped(data))
+        self.assertIn("latest observation unknown", audit.stopped(data))
+        self.assertIn("57 unsent", audit.stopped(data))
+
+    def test_early_stop_preserves_submit_failure_and_missing_coverage(self):
+        data = copy.deepcopy(self.original)
+        data.update(outcome="ValueError", error="host pressure", rows=data["rows"][:130],
+                    correct=0, samples=[], health=[])
+        for field, val in (("done", None), ("ok", False)):
+            data["rows"][129][data["keys"].index(field)] = val
+        text = audit.stopped(data)
+        self.assertIn("host pressure", text)
+        self.assertIn("55 unsent, 1 submitted without success, 56 missing done", text)
+        self.assertIn("Digest 0/14 under 1s", text)
+        self.assertIn("128 missing fix rows", text)
+        with self.assertRaises(ValueError):
+            audit.validate(data, self.case, interrupted=True)
+
+    def test_cutoff_and_eight_minute_tail(self):
+        folder = HERE.parents[3]/"docs/repair-extension"
+        for seed, count in ((3, 491), (4, 304)):
+            path = folder / f"10000-{seed}-batch-4-hocket.json.gz"
+            self.assertEqual(audit.long_waits(json.loads(gzip.decompress(path.read_bytes()))),
+                             (count, count))
+        for n, left, last in ((4096, 3602, 143575475), (10000, 8849, 335180695)):
+            path = folder / f"{n}-3-batch-4-fixed.json.gz"
+            text = audit.stopped(json.loads(gzip.decompress(path.read_bytes())))
+            self.assertIn(f"{left} without first entry", text)
+            self.assertIn(f"{left} missing fix rows", text)
+            self.assertIn(f"latest observation {last} us (release)", text)
+            self.assertIn("Censored", text)
 
     def test_host_stop_is_a_rejection_with_the_full_denominator(self):
         case = ["async", 4096, 1, "batch", 4]
@@ -51,6 +81,9 @@ class Evidence(unittest.TestCase):
         self.assertEqual(report["long"].count(float("inf")), 82)
         self.assertEqual(report["pending"], 73)
         self.assertIn("535/537 under 1s", audit.stopped(data))
+        self.assertIn("62 without first entry", audit.stopped(data))
+        self.assertIn("70 missing fix rows", audit.stopped(data))
+        self.assertIn("latest observation 241246236 us (release)", audit.stopped(data))
         data["health"][-1][1] = 18
         with self.assertRaisesRegex(ValueError, "30 consecutive"):
             audit.validate(data, case, interrupted=True)
