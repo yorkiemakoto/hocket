@@ -10,12 +10,15 @@
       <a href="#scheduling">Scheduling</a>
       <a href="#limits">Operating limits</a>
       <a href="#reference">Reference</a>
+      <a href="{{root}}examples/">Worked examples {{icon:arrow}}</a>
+      <a href="{{root}}operations/">Operations {{icon:arrow}}</a>
     </aside>
     <div class="article">
       <section id="install">
         <h2>Install and run</h2>
         <p>On macOS or Linux, install stable Rust with Cargo, a C compiler for bundled SQLite, and Git. Run these commands on a trusted machine. The daemon listens on <code>127.0.0.1:8787</code> by default and has no authentication.</p>
         {{setup}}
+        <p>Want to change code next? <a href="{{root}}examples/">Fix a queue boundary error</a> in two tasks and compare the resulting diff with the untouched repository.</p>
       </section>
       <section id="logs">
         <h2>Read the command output</h2>
@@ -79,6 +82,9 @@ npm run example</code></pre>
       <section id="reference">
         <h2>Reference</h2>
         <ul class="refs">
+          <li><a href="{{root}}examples/#http">Submit and stream a task with curl {{icon:arrow}}</a></li>
+          <li><a href="{{root}}operations/#slots">Choose CPU and I/O slots {{icon:arrow}}</a></li>
+          <li><a href="{{root}}operations/#trouble">Troubleshoot common failures {{icon:arrow}}</a></li>
           <li><a href="{{docs}}reference.md">CLI flags, HTTP API and MCP {{icon:out}}</a></li>
           <li><a href="{{repo}}/blob/main/openapi.json">OpenAPI 3.1 contract {{icon:out}}</a></li>
           <li><a href="{{docs}}architecture.md">Task lifecycle and storage {{icon:out}}</a></li>
