@@ -16,7 +16,8 @@ from audit import FIXTURE, check, delays, digest, exports, percentile, source
 REJECTED = "1ee6477d88f715d541a0c5fa8543dcb0164fe844d36f21e91a3533c6c76a50fe"
 PILOT = "73f09f2ce812834f07346cffa76ad2bac118280d958e90c146740bafd1a37e18"
 CODE = "9a5235e8d78a136c0464550cf86b80135a985ddb11ed264b2fbe309ba4316e4e"
-CURRENT = "abea81959d2cf0c477014bc4c1ee352c40cb308671645f3f5849eaaa0158ecee"
+PAIRED = "abea81959d2cf0c477014bc4c1ee352c40cb308671645f3f5849eaaa0158ecee"
+CURRENT = "4454f5928db7c154155eb561884d4a2cc84d277463ece1e85202adb1903545a9"
 WIRED = "6d7721791f879e76b850bca098977764b1a55b2d3526c4fac94312388a5f15e9"
 STOP_REVISION = "f06bd07674da1adc97c2e0c61aba5b1ccb59f67252ab6cc05b14395d63ee5e69"
 DECISION = "1f817e0021dc08dbf5c05f20a69bb74d3e8059de49aee1605b588890ef0e76ca"
@@ -38,10 +39,10 @@ def inputs(meta):
           "measurement source or protocol changed")
     allowed = {"example": (REJECTED, PILOT, CODE), "full": (CODE,), "pilot": (PILOT, CODE)}
     if meta["mode"] in pairing.MODES:
-        check(meta["protocol"] in (CURRENT, WIRED), "wrong paired driver")
+        check(meta["protocol"] in (CURRENT, PAIRED, WIRED), "wrong paired driver")
         pairing.validate_build(meta)
     else:
-        check(meta["protocol"] in (*allowed[meta["mode"]], STOP_REVISION, WIRED, CURRENT),
+        check(meta["protocol"] in (*allowed[meta["mode"]], STOP_REVISION, WIRED, PAIRED, CURRENT),
               "wrong series revision")
     sdk = {p.name: digest(p.read_bytes()) for p in (ROOT/"sdk/python/src/hocket").glob("*.py")}
     if meta["protocol"] in (PILOT, REJECTED):
@@ -255,6 +256,20 @@ def loss(data, case, history=None):
                            if stops and r["send"] is not None and r["send"] > min(stops))
     halt = data.get("audit", {}).get("halt")
     if fields == CURRENT_FIELDS:
+        if path.upper() == "D" and all_stages["dispatched"]:
+            audit = data["audit"]
+            entered = sum(r["start"] is not None for r in rows.values())
+            # An early failure can precede the first successful Git operation.
+            # Once a dependent milestone exists its counter must also exist.
+            check(audit.get("live_after_join") == 0, "missing native cleanup")
+            for name, minimum, maximum in (
+                    ("git_add", entered, all_stages["sent"]),
+                    ("git_remove", all_stages["verified"], entered)):
+                if minimum or name in audit:
+                    check(type(audit.get(name)) is int and minimum <= audit[name] <= maximum,
+                          "inconsistent partial Git counter")
+            if data["outcome"] == "ValueError" and all_stages["verified"] < all_stages["sent"]:
+                check(halt and halt["error"] == "ValueError", "missing native halt")
         if halt:
             check(halt["sent"] == all_stages["sent"] and halt["issued"] == all_stages["dispatched"]
                   and all(r[k] is None or r[k] <= halt["us"] for r in rows.values()
@@ -402,11 +417,64 @@ def validate(data, case, history):
     return records
 
 
-def check_paired(data, case, history, *, owners):
+def operations(data, rows, *, guarded=True):
+    """Audit new CLI events without inferring missing exit codes on cancellation."""
+    audit = data["audit"]
+    journal = audit["operations"]
+    issued = {r["permit"]: r for r in rows.values() if r["permit"] is not None}
+    groups = collections.defaultdict(list)
+    order = ["add", "setup", "command", "output", "remove", "result"]
+    last_git = previous = 0
+    errors = []
+    halt = audit.get("halt")
+    for seq, e in enumerate(journal, 1):
+        row = issued[e["permit"]]
+        op = e["op"]
+        check(e["seq"] == seq and (e["kind"], e["id"]) == (row["kind"], row["id"])
+              and row["slot"] <= e["begin"] <= e["end"] and previous <= e["begin"]
+              and (not halt or e["begin"] <= halt["us"]), "operation or stop order")
+        previous = e["begin"]
+        for peer in e["peers"]:
+            check(0 < peer < seq and journal[peer-1]["end"] >= e["begin"], "invalid peer")
+        if op in ("add", "remove"):
+            check(row["slot"] <= e["ready"] <= e["begin"] and
+                  (not guarded or last_git <= e["begin"]), "registry overlap")
+            last_git = e["end"]
+        if e["error"] is not None:
+            errors.append(e)
+            for peer in e["at_failure"]:
+                check(1 <= peer <= len(journal) and peer != seq
+                      and journal[peer-1]["begin"] <= e["failed_us"] <= journal[peer-1]["end"],
+                      "invalid failure peer")
+            check(e["begin"] <= e["failed_us"] <= e["end"] and row["done"] is None
+                  and (halt or e["error"] == "CancelledError"), "inconsistent operation failure")
+            if e["code"] is not None:
+                check(type(e["code"]) is int and e["code"] != 0 and
+                      (op == "command" or (op in ("add", "remove") and e.get("git"))),
+                      "inconsistent error code")
+        elif op in ("add", "remove", "command"):
+            check(type(e["code"]) is int and e["code"] == 0, "invalid exit code")
+        groups[e["permit"]].append(op)
+    if errors and halt and halt["error"] != "CancelledError":
+        check(any(e["failed_us"] <= halt["us"] and e["error"] == halt["error"] for e in errors)
+              or all(e["error"] == "CancelledError" for e in errors), "late failure report")
+    for permit, row in issued.items():
+        ops = groups[permit]
+        check(ops == order[:len(ops)] and (row["done"] is None or ops == order),
+              "incomplete or repeated operations")
+    for op in ("add", "remove"):
+        check(audit.get("git_"+op, 0) == sum(e["op"] == op and e["error"] is None
+                                           for e in journal), "incorrect operation count")
+
+
+def check_paired(data, case, history, *, owners, journal=True):
     rows = validate(data, case, history)
     check(data["audit"]["registrations_clear"] is True, "residual registration")
     if owners:
         check(data["audit"]["owners_clear"] is True, "residual ownership")
+    if journal and case[0].upper() == "D":
+        check("operations" in data["audit"], "missing CLI journal")
+        operations(data, rows)
     return rows
 
 
@@ -472,22 +540,25 @@ def verify(folder, prior=None):
               "order, resources or environment")
         last = entry["end"]
         if "missing_report" in data:
-            check(meta["protocol"] == CURRENT and meta["state"] == "arm-stop"
+            check(meta["protocol"] in (PAIRED, CURRENT) and meta["state"] == "arm-stop"
                   and j == len(meta["order"])-1 and data["outcome"] in
                   ("child-error", "invalid-report", "invalid-evidence"), "invalid child stop")
             losses.append(unknown_loss(data, sequence[j]))
             last_stop = True
             continue
         check(data["installed"] == meta["installed"], "wrong SDK")
-        check(data["keys"] == (CURRENT_FIELDS if meta["protocol"] in (CURRENT, WIRED, STOP_REVISION) else FIELDS),
+        check(data["keys"] == (CURRENT_FIELDS if meta["protocol"] in (CURRENT, PAIRED, WIRED, STOP_REVISION) else FIELDS),
               "wrong fields for driver")
         if data["outcome"] != "complete":
-            setup = (meta["protocol"] == CURRENT and data["outcome"] == "setup-error"
+            setup = (meta["protocol"] in (PAIRED, CURRENT) and data["outcome"] == "setup-error"
                      and data.get("setup_error") and not data["rows"] and data["commit"] is None)
-            cleanup = meta["protocol"] == CURRENT and data.get("cleanup_error")
+            cleanup = meta["protocol"] in (PAIRED, CURRENT) and data.get("cleanup_error")
             check(setup or (data["commit"] == FIXTURE and (data["removed"] is True or cleanup)),
                   rejected(data))
             record = loss(data, sequence[j], history)
+            if meta["protocol"] == CURRENT and not setup and sequence[j][0].upper() == "D":
+                partial = [dict(zip(data["keys"], raw)) for raw in data["rows"]]
+                operations(data, {r["receipt"]: r for r in partial})
             losses.append(record)
             if name == meta.get("auto_stop"):
                 check(meta["mode"] == "full" and sequence[j][0].upper() == "G", "wrong auto stop")
@@ -499,7 +570,9 @@ def verify(folder, prior=None):
             continue
         try:
             if meta["mode"] in pairing.MODES:
-                records = check_paired(data, sequence[j], history, owners=meta["protocol"] == CURRENT)
+                records = check_paired(data, sequence[j], history,
+                                       owners=meta["protocol"] in (PAIRED, CURRENT),
+                                       journal=meta["protocol"] == CURRENT)
             else:
                 records = validate(data, sequence[j], history)
         except (TypeError, KeyError, ValueError) as exc:

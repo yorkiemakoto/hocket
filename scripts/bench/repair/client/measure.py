@@ -74,8 +74,20 @@ def schedule(n):
     return sorted(result)
 
 
+def fallback_counts(logs):
+    counts = dict(create=0, remove=0, unknown=0, head_reflog=0)
+    for line in logs.splitlines():
+        if b"primary worktree backend failed, using fallback" in line:
+            clean = re.sub(rb"\x1b\[[0-9;]*m", b"", line)
+            key = "create" if b" task=" in clean else "remove" if b" path=" in clean else "unknown"
+            counts[key] += 1
+            if b"Could not initialize the linked worktree HEAD and its reflog" in clean:
+                counts["head_reflog"] += 1
+    return counts
+
+
 @contextlib.asynccontextmanager
-async def server(root, binary, path):
+async def server(root, binary, path, audit):
     if path in ("A", "D"):
         yield None, None
         return
@@ -104,7 +116,10 @@ async def server(root, binary, path):
                 await process.wait()
                 raise
         if output is not None:
-            await output
+            # The reviewed auto backend warns once per create/remove fallback.
+            # Never persist raw tracing output (paths, task IDs and errors).
+            logs = await output
+            audit["fallbacks"] = fallback_counts(logs)
         require(process.returncode == 0, "daemon shutdown")
 
 
@@ -315,7 +330,7 @@ class Cell(Trial):
 
     async def measure(self, binary, output):
         run.ARM_TIMEOUT = WATCH[self.n]
-        async with server(self.root, binary, self.path.upper()) as (process, client):
+        async with server(self.root, binary, self.path.upper(), self.audit) as (process, client):
             self.process = process
             if client:
                 self.executor = RepairExecutor(client, self.us)
@@ -360,18 +375,62 @@ class Cell(Trial):
 class GitCell(Cell):
     """Native asyncio with a fresh detached Git CLI checkout per command."""
 
-    async def worktree(self, *args):
-        code, _, _ = await run.execute(
-            ["/usr/bin/git", "worktree", *args], self.root/"fixture",
-            dict(ENV, HOME=str(self.root)), self.launcher)
-        require(code == 0, "worktree "+args[0])
-        key = "git_"+args[0]
-        self.audit[key] = self.audit.get(key, 0)+1
+    def __init__(self, *args):
+        super().__init__(*args)
+        # Each cell owns one private fixture. Only Git registry mutations
+        # share this gate. Never hold it over a payload, wait or verification.
+        self.registry = asyncio.Lock()
+        self.active = {}
+        self.audit["operations"] = []
+
+    @contextlib.contextmanager
+    def operation(self, row, op, ready=None):
+        if self.stopped():
+            raise asyncio.CancelledError()
+        journal = self.audit["operations"]
+        seq = len(journal)+1
+        event = dict(seq=seq, permit=row["permit"], kind=row["kind"], id=row["id"],
+                     op=op, ready=ready, begin=self.us(), peers=list(self.active),
+                     code=None, error=None)
+        journal.append(event)
+        self.active[seq] = op
+        try:
+            yield event
+        except BaseException as error:
+            event["error"] = type(error).__name__
+            # Record a snapshot and close admission before unlocking the
+            # fixture, returning a permit or waking another worker.
+            event["failed_us"] = self.us()
+            event["at_failure"] = [i for i in self.active if i != seq]
+            self.stop(error)
+            raise
+        finally:
+            event["end"] = self.us()
+            del self.active[seq]
+
+    async def worktree(self, row, op, *args):
+        ready = self.us()
+        async with self.registry:
+            with self.operation(row, op, ready) as event:
+                code, _, err = await run.execute(
+                    ["/usr/bin/git", "worktree", op, *args], self.root/"fixture",
+                    dict(ENV, HOME=str(self.root)), self.launcher)
+                event["code"] = code
+                if code != 0:
+                    detail = err.lower()
+                    hints = ("commondir", "cannot lock", "locked", "already exists",
+                             "not a working tree", "not a git repository", "permission denied",
+                             "no such file", "not empty", "not a directory", "no space left")
+                    event["git"] = [h for h in hints if h.encode() in detail] or ["other"]
+                    raise ValueError("worktree "+op)
+                key = "git_"+op
+                self.audit[key] = self.audit.get(key, 0)+1
 
     async def remove(self, tree, row):
         row["cleanup"] = self.us()
-        await self.worktree("remove", "--force", "--", str(tree))
-        self.terminal(row)
+        await self.worktree(row, "remove", "--force", "--", str(tree))
+        with self.operation(row, "result"):
+            self.terminal(row)
 
     async def resume(self, tree, row):
         await self.delay(row)
@@ -387,16 +446,20 @@ class GitCell(Cell):
         row = self.rows[key]
         row["slot"] = self.us()
         tree, logs = self.trees/(kind+str(i)), self.logs/(kind+str(i))
-        await self.worktree("add", "--detach", "--quiet", "--", str(tree), "HEAD")
-        require((tree/".git").is_file(), "missing linked worktree")
-        home = logs/"home"
-        home.mkdir(parents=True)
-        code, out, err = await run.execute(
-            self.command(kind, i), tree, dict(ENV, HOME=str(home)), self.launcher)
-        (logs/"stdout.log").write_bytes(out)
-        (logs/"stderr.log").write_bytes(err)
-        require(code == 0, "command failed")
-        await self.exits[key].wait()
+        await self.worktree(row, "add", "--detach", "--quiet", "--", str(tree), "HEAD")
+        with self.operation(row, "setup"):
+            require((tree/".git").is_file(), "missing linked worktree")
+            home = logs/"home"
+            home.mkdir(parents=True)
+        with self.operation(row, "command") as event:
+            code, out, err = await run.execute(
+                self.command(kind, i), tree, dict(ENV, HOME=str(home)), self.launcher)
+            event["code"] = code
+            require(code == 0, "command failed")
+        with self.operation(row, "output"):
+            (logs/"stdout.log").write_bytes(out)
+            (logs/"stderr.log").write_bytes(err)
+            await self.exits[key].wait()
         if kind == "read":
             row["suspend"] = self.us()
             self.spawn(self.resume(tree, row))

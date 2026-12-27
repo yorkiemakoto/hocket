@@ -21,8 +21,100 @@ with patch.dict(sys.modules, hocket=sdk), patch.object(sys, "path", [str(HERE), 
     sdk.Admission, sdk.FairQueue = Admission, FairQueue
     sdk.BatchQueue, sdk.CallQueue = BatchQueue, CallQueue
     sdk.AsyncHocketClient, sdk.TaskSpec = object, dict
+    import diagnose
     import measure
     from measure import Cell, RepairExecutor
+
+
+class NativeDiagnostics(unittest.IsolatedAsyncioTestCase):
+    def make(self, directory):
+        with patch.object(measure.run, "fixture", return_value="synthetic"):
+            cell = measure.GitCell(Path(directory), ["D", 8, 0, 1], None)
+        cell.origin = measure.clock()
+        for i in (1, 2):
+            cell.rows[i] = dict(permit=i, kind="read", id=i, slot=cell.us(), send=cell.us(), done=None)
+        cell.issued = 2
+        return cell
+
+    async def test_first_error_closes_gate_before_waiter_spawns(self):
+        for op in ("add", "remove"):
+            started, proceed = asyncio.Event(), asyncio.Event()
+            calls = []
+
+            async def execute(argv, *args):
+                calls.append(argv[2])
+                started.set()
+                await proceed.wait()
+                return 128, b"", b"fatal: error reading /sensitive/path/commondir"
+
+            with tempfile.TemporaryDirectory() as d, patch.object(measure.run, "execute", execute):
+                cell = self.make(d)
+                first = asyncio.create_task(cell.worktree(cell.rows[1], op))
+                await asyncio.wait_for(started.wait(), 1)
+                other = asyncio.create_task(cell.worktree(cell.rows[2], "add"))
+                await asyncio.sleep(0)
+                proceed.set()
+                with self.assertRaisesRegex(ValueError, "worktree "+op):
+                    await first
+                with self.assertRaises(asyncio.CancelledError):
+                    await other
+                self.assertEqual(calls, [op])
+                event, = cell.audit["operations"]
+                self.assertEqual((event["code"], event["git"]), (128, ["commondir"]))
+                self.assertLessEqual(event["failed_us"], cell.halt["us"])
+                self.assertLessEqual(cell.halt["us"], event["end"])
+                self.assertNotIn("sensitive", json.dumps(cell.audit))
+                self.assertFalse(cell.registry.locked())
+
+    async def test_independent_registries_and_payload_do_not_block(self):
+        async def execute(*args):
+            return 0, b"", b""
+
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b, \
+             patch.object(measure.run, "execute", execute):
+            one, two = self.make(a), self.make(b)
+            async with one.registry:
+                await asyncio.wait_for(two.worktree(two.rows[1], "remove"), 1)
+            with one.operation(one.rows[1], "command") as command:
+                await asyncio.wait_for(one.worktree(one.rows[2], "add"), 1)
+                command["code"] = 0
+            self.assertEqual(one.audit["operations"][1]["peers"], [1])
+            self.assertFalse(one.stopped() or two.stopped())
+
+    async def test_unknown_process_status_is_not_zero(self):
+        for error in (asyncio.TimeoutError(), asyncio.CancelledError(), OSError("private")):
+            with tempfile.TemporaryDirectory() as d, patch.object(measure.run, "execute", side_effect=error):
+                cell = self.make(d)
+                with self.assertRaises(type(error)):
+                    await cell.worktree(cell.rows[1], "add")
+                event, = cell.audit["operations"]
+                self.assertIsNone(event["code"])
+                self.assertEqual(event["error"], type(error).__name__)
+                self.assertNotIn("git_add", cell.audit)
+                self.assertTrue(cell.stopped())
+
+    def test_only_recognized_tracing_fields_survive(self):
+        warn = b"primary worktree backend failed, using fallback "
+        logs = (warn+b"Could not initialize the linked worktree HEAD and its reflog "
+                b"\x1b[3mtask\x1b[0m=private\n"+warn+b"path=/private\n"+warn+b"other\n")
+        self.assertEqual(measure.fallback_counts(logs),
+                         dict(create=1, remove=1, head_reflog=1, unknown=1))
+
+    async def test_weighted_group_keeps_started_turns_and_idempotent_release(self):
+        queue = diagnose.Budget(1)
+        for i in range(12):
+            for group in (True, False):
+                queue.put_nowait(group, group)
+        seen = []
+        with patch.dict(FairQueue.get.__globals__, monotonic_ns=itertools.count().__next__):
+            for _ in range(12):
+                ticket = await asyncio.wait_for(queue.get(), 1)
+                seen.append(ticket.item)
+                ticket.release()
+                ticket.release()
+        self.assertEqual(seen.count(True), 4)
+        self.assertEqual(seen.count(False), 8)
+        self.assertEqual(queue._free, 1)
 
 
 class Client:
