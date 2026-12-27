@@ -54,6 +54,24 @@ fn spawn(root: &Path, task_timeout_ms: Option<u64>) -> Child {
         .unwrap()
 }
 
+async fn listening_addr(child: &mut Child) -> String {
+    let mut lines = BufReader::new(child.stdout.as_mut().unwrap()).lines();
+    let line = timeout(WAIT, lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let addr = line
+        .split_once("listening addr=")
+        .expect(&line)
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap();
+    assert!(addr.starts_with("127.0.0.1:"));
+    addr.to_owned()
+}
+
 impl Daemon {
     async fn start(root: &Path) -> Self {
         Self::with_timeout(root, None).await
@@ -61,20 +79,7 @@ impl Daemon {
 
     async fn with_timeout(root: &Path, task_timeout_ms: Option<u64>) -> Self {
         let mut child = spawn(root, task_timeout_ms);
-        let mut lines = BufReader::new(child.stdout.as_mut().unwrap()).lines();
-        let line = timeout(WAIT, lines.next_line())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let addr = line
-            .split_once("listening addr=")
-            .expect(&line)
-            .1
-            .split_whitespace()
-            .next()
-            .unwrap();
-        assert!(addr.starts_with("127.0.0.1:"));
+        let addr = listening_addr(&mut child).await;
         let daemon = Self {
             child,
             base: format!("http://{addr}"),
@@ -87,11 +92,8 @@ impl Daemon {
     async fn stop(mut self) {
         let pid = Pid::from_raw(self.child.id().unwrap() as i32);
         kill(pid, Signal::SIGTERM).unwrap();
-        assert!(timeout(WAIT, self.child.wait())
-            .await
-            .unwrap()
-            .unwrap()
-            .success());
+        let status = timeout(WAIT, self.child.wait()).await.unwrap().unwrap();
+        assert!(status.success(), "expected clean shutdown, got {status}");
     }
 
     async fn crash(mut self) {
@@ -181,6 +183,24 @@ async fn assert_failed(child: Child, expected: &str) {
         "{output:?}"
     );
     assert!(error.contains(expected), "{error}");
+}
+
+#[tokio::test]
+async fn listening_daemon_handles_immediate_shutdown_across_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    for signal in [Signal::SIGTERM, Signal::SIGINT] {
+        let mut child = spawn(dir.path(), None);
+        // The listening log is the first readiness notification. Send the
+        // signal without waiting for an HTTP round trip or any other work.
+        listening_addr(&mut child).await;
+        kill(Pid::from_raw(child.id().unwrap() as i32), signal).unwrap();
+        let output = timeout(WAIT, child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(output.status.success(), "{signal:?}: {output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("shutdown signal received"));
+    }
 }
 
 #[tokio::test]
@@ -611,10 +631,7 @@ async fn failed_checkpoints_never_start_unclaimed_work_or_report_success() {
     }
 }
 
-#[tokio::test]
-async fn cancellation_must_commit_before_success() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+async fn reject_cancellation_writes(root: &Path) {
     Daemon::start(root).await.stop().await;
     sql(
         root,
@@ -622,6 +639,30 @@ async fn cancellation_must_commit_before_success() {
                WHEN json_extract(NEW.snapshot, '$.state') = 'cancelled'
                BEGIN SELECT RAISE(ABORT, 'cancellation failure'); END;",
     );
+}
+
+#[tokio::test]
+async fn shutdown_reports_a_failed_cancellation_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    reject_cancellation_writes(root).await;
+    let d = Daemon::start(root).await;
+    let id = d.submit(&spec(&[], 60_000), "shutdown").await;
+    d.wait(&id, "suspended_llm").await;
+    kill(Pid::from_raw(d.child.id().unwrap() as i32), Signal::SIGTERM).unwrap();
+    assert_failed(d.child, "Storage").await;
+
+    sql(root, "DROP TRIGGER inject");
+    let d = Daemon::start(root).await;
+    interrupted(&d, &id, "suspended_llm").await;
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn cancellation_must_commit_before_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    reject_cancellation_writes(root).await;
     let d = Daemon::start(root).await;
     let body = spec(&[], 60_000);
     let id = d.submit(&body, "cancel").await;
