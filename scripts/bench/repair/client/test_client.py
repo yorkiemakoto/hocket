@@ -1,4 +1,4 @@
-"""Offline checks on the retained public SDK pilot and failed readback."""
+"""Offline checks on synthetic SDK cells and failed readback."""
 import copy
 import gzip
 import json
@@ -9,19 +9,26 @@ from pathlib import Path
 import unittest
 
 import verify as audit
+import samples
+import synthetic
 from readout import collect, combine
 
 
 class ClientEvidence(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.folder = audit.ROOT/"docs/repair-client-pilot"
+        root = synthetic.temporary(cls)
+        cls.folder = root/"pilot"
+        cls.main = root/"full"
+        cls.rejected = root/"example"
+        for mode in ("pilot", "full", "example"):
+            samples.series(root/mode, mode)
         cls.local, cls.plain, cls.failed = [
             json.loads(gzip.decompress(f.read_bytes())) for f in sorted(cls.folder.glob("*.gz"))
         ]
         cls.history = audit.source()
 
-    def test_captured_wheel_and_coverage(self):
+    def test_sdk_inventory_and_coverage(self):
         meta, complete = audit.verify(self.folder)
         self.assertEqual(len(complete), 2)
         self.assertEqual(meta["state"], "arm-stop")
@@ -32,7 +39,7 @@ class ClientEvidence(unittest.TestCase):
         self.assertEqual(list(combine([collect(*x) for x in complete])), [])
 
     def test_no_performance_credit_for_failed_readback(self):
-        meta, complete = audit.verify(audit.ROOT/"docs/repair-client-rejected")
+        meta, complete = audit.verify(self.rejected)
         self.assertFalse(complete)
         self.assertEqual(meta["losses"][0]["repairs"], 8)
         self.assertEqual(meta["state"], "arm-stop")
@@ -62,8 +69,8 @@ class ClientEvidence(unittest.TestCase):
         self.assertEqual(loss["actual"], [math.inf]*160)
         self.assertIsNone(loss["last"])
 
-    def test_actual_unconfirmed_posts_are_distinct_from_unsent(self):
-        main = audit.ROOT/"docs/repair-client"
+    def test_legacy_unconfirmed_posts_are_distinct_from_unsent(self):
+        main = self.main
         full = json.loads(gzip.decompress((main/"cell-04.json.gz").read_bytes()))
         for data, after, plan, sent, ack, terminal in [
             (self.failed, 320, 327, 320, 319, 315), (full, 51, 2249, 51, 50, 47)
@@ -200,7 +207,7 @@ class ClientEvidence(unittest.TestCase):
                 path.write_bytes(original)
 
     def test_auto_rejection_then_second_stop(self):
-        main = audit.ROOT/"docs/repair-client"
+        main = self.main
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp)
             for f in main.iterdir():
@@ -239,17 +246,16 @@ class ClientEvidence(unittest.TestCase):
                 audit.verify(target)
 
     def test_historical_module_alias_only_applies_to_old_measurements(self):
-        meta = json.loads((audit.ROOT/"docs/repair-client/series.json").read_bytes())
+        meta = json.loads((self.main/"series.json").read_bytes())
         self.assertIn("calls.py", meta["installed"]["files"])
         audit.inputs(meta)
         meta["protocol"] = audit.CURRENT
         with self.assertRaisesRegex(ValueError, "installed SDK hash mismatch"):
             audit.inputs(meta)
 
-    def test_actual_interrupted_cli_requires_halt_cleanup_and_counters(self):
-        path = audit.ROOT/"docs/repair-paired/cell-10.json.gz"
-        original = json.loads(gzip.decompress(path.read_bytes()))
-        self.assertEqual(audit.loss(original, original["case"], self.history)["repairs"], 179)
+    def test_interrupted_cli_requires_halt_cleanup_and_counters(self):
+        original = samples.interrupted()
+        self.assertEqual(audit.loss(original, original["case"], self.history)["repairs"], 1)
         for field in ("halt", "live_after_join", "git_add", "git_remove"):
             changed = copy.deepcopy(original)
             del changed["audit"][field]
@@ -257,8 +263,7 @@ class ClientEvidence(unittest.TestCase):
                 audit.loss(changed, changed["case"], self.history)
 
     def test_cli_journal_requires_one_complete_success_per_permit(self):
-        folder = audit.ROOT/"docs/repair-diagnosis/exploration"
-        data = json.loads(gzip.decompress((folder/"prefix-sample-1.json.gz").read_bytes()))
+        data = samples.cell(["d", 8, 0, 4])
         audit.check_paired(data, data["case"], self.history, owners=True)
         for bad in (False, None, 1):
             d = copy.deepcopy(data)
@@ -270,12 +275,11 @@ class ClientEvidence(unittest.TestCase):
             audit.check_paired(data, data["case"], self.history, owners=True)
 
     def test_unlocked_failure_and_cancelled_peer_keep_their_denominators(self):
-        path = audit.ROOT/"docs/repair-diagnosis/exploration/prefix-sample-3.json.gz"
-        data = json.loads(gzip.decompress(path.read_bytes()))
+        data = samples.interrupted(overlap=True)
         rows = {i: dict(zip(data["keys"], r)) for i, r in enumerate(data["rows"])}
         loss = audit.loss(data, data["case"], self.history)
         counts = loss["stages"]
-        self.assertEqual((counts["planned"], counts["sent"], counts["verified"]), (327, 291, 283))
+        self.assertEqual((counts["planned"], counts["sent"], counts["verified"]), (32, 4, 2))
         audit.operations(data, rows, guarded=False)
         with self.assertRaisesRegex(ValueError, "registry overlap"):
             audit.operations(data, rows)

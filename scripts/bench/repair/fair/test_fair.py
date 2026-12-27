@@ -7,7 +7,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from verify import (HERE, partial, passed, series, validate_fair, verify_sources)
+import verify
+import synthetic
+from verify import (partial, passed, series, validate_fair, verify_sources)
 from trial import Permits
 
 
@@ -50,8 +52,9 @@ class Handoff(unittest.IsolatedAsyncioTestCase):
 class Audit(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        folder = HERE.parents[3] / "docs/repair-fair"
-        cls.data = json.loads(gzip.decompress((folder / "101-async-base-thread.json.gz").read_bytes()))
+        cls.folder = synthetic.temporary(cls)
+        synthetic.replay(cls.folder, verify)
+        cls.data = json.loads(gzip.decompress((cls.folder / "101-async-base-thread.json.gz").read_bytes()))
         cls.durations = verify_sources()
 
     def validate(self, data):
@@ -112,7 +115,7 @@ class Audit(unittest.TestCase):
             self.assertIn("unavailable", partial(path))
 
     def test_complete_v2_and_legacy_anchors(self):
-        meta, _, _, anchors, runs = series(HERE.parents[3] / "docs/repair-fair")
+        meta, _, _, anchors, runs = series(self.folder)
         self.assertEqual(len(meta["order"]), 28)
         self.assertEqual([len(a["timed"]) for a in anchors.values()], [160]*3)
         self.assertEqual(len(runs), 12)

@@ -1,8 +1,8 @@
 # Four paired blocks for local Git committer visibility
 
 This registration covers one new offline series. Never resume the
-[stopped series](../../../../docs/repair-paired.md) or pool its results
-or the [diagnostics](../../../../docs/repair-diagnosis.md) with this run.
+[stopped series](https://github.com/yorkiemakoto/hocket/blob/a01981a68ea14ec3799307f0fcd70e77024fd3cd/docs/repair-paired.md) or pool its results
+or the [diagnostics](https://github.com/yorkiemakoto/hocket/blob/a01981a68ea14ec3799307f0fcd70e77024fd3cd/docs/repair-diagnosis.md) with this run.
 No capacity or product claim follows from the smoke test. The question
 is whether an identity visible in the disposable source changes the
 default auto backend, costs and latency relative to a matched CLI.
@@ -12,7 +12,7 @@ default auto backend, costs and latency relative to a matched CLI.
 Use the clean #36 driver descended from evidence
 `d1d367f869fe983dc1cf69f1822cf24395a195f4` and CLI guard
 `a2510ddfb7ac430726b29c7a4315ecd0d81d700f`. Use the [separate release
-build](../../../../docs/repair-paired/build.txt) from #37
+build](https://github.com/yorkiemakoto/hocket/blob/a01981a68ea14ec3799307f0fcd70e77024fd3cd/docs/repair-paired/build.txt) from #37
 `951dd219bc64ea2e52caff4ff9a931ccc09cce4b`, SHA-256
 `0846dc308338e841b0f1a82ab775571b63522a5116e7343435319d0737a892af`.
 Require the same 12-CPU Mac, Git 2.54, clean Python 3.12.16 venv with

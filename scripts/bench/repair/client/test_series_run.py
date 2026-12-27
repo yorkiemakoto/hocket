@@ -6,6 +6,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+import samples
 from unittest.mock import patch
 
 import candidate as gates
@@ -53,7 +54,7 @@ def inventory(output, checkout, persistent):
                 shutil.rmtree(path)
 
 
-class SeriesTests(unittest.TestCase):
+class SeriesTests(samples.FixtureInputs, unittest.TestCase):
     def test_unchanged_windows_and_no_approval(self):
         plan = run.initial("full", "")
         self.assertEqual((plan["planned"], plan["repairs"], plan["timed_git"]), (35984, 16384, 2560))
@@ -152,8 +153,8 @@ class SeriesTests(unittest.TestCase):
                     run.probes.functional(dict(r, **{k:v}), i)
 
     def test_read_only_legacy_cell(self):
-        root = gates.ROOT/"docs/repair-identity"
-        data = gates.identity_report.unpack(root/"cell-01.json.gz")
+        root = self.folder
+        data = samples.cell(["g", 1024, 1, 4], "A")
         job = run.plan("full")[0]
         self.assertEqual(run.validate(data, job, root), 2249)
         with self.assertRaises(ValueError):

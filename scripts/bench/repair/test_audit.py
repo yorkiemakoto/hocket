@@ -1,4 +1,4 @@
-"""Offline corruption checks against the published first round."""
+"""Offline corruption checks against a synthetic first round."""
 import gzip
 import json
 import shutil
@@ -10,15 +10,16 @@ from pathlib import Path
 
 import audit
 import protocol
-
-ARCHIVE = Path(__file__).resolve().parents[3] / "docs/repair-replay"
+import synthetic
 
 
 class Verification(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.folder = synthetic.temporary(cls)
+        synthetic.replay(cls.folder)
         cls.durations = audit.source()
-        cls.launcher, _, cls.runs = audit.collect(ARCHIVE)
+        cls.launcher, _, cls.runs = audit.collect(cls.folder)
 
     def test_counts(self):
         for arm in audit.ARMS:
@@ -31,7 +32,7 @@ class Verification(unittest.TestCase):
     def test_damage(self):
         for arm in audit.ARMS:
             launcher = "daemon" if arm == "hocket" else self.launcher
-            raw = gzip.decompress((ARCHIVE / f"1-{arm}-{launcher}.json.gz").read_bytes())
+            raw = gzip.decompress((self.folder / f"1-{arm}-{launcher}.json.gz").read_bytes())
             for case in ("duplicate", "missing", "failure", "delay", "probe", "lease", "export"):
                 with self.subTest(arm=arm, damage=case):
                     data = json.loads(raw)

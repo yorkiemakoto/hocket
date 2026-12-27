@@ -28,7 +28,7 @@ already-started work with a shared two-start window. Each new call gets
 one first turn, even a bulk call. Rotate those turns by producer and use
 FIFO within that producer. This avoids carrying earlier service debt
 into the order of concurrent first turns. The original 16-source
-[experiment](../../../../docs/repair-scale.md#increasing-the-number-of-active-producers)
+[experiment](https://github.com/yorkiemakoto/hocket/blob/a01981a68ea14ec3799307f0fcd70e77024fd3cd/docs/repair-scale.md#increasing-the-number-of-active-producers)
 charged the first-turn group by source too and delayed Git 0.
 
 Rotate all remaining tails and continuations using measured per-producer

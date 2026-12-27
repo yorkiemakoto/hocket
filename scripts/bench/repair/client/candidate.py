@@ -15,7 +15,7 @@ import verify
 
 REGISTRATION = "f1787416ae9561d0cd7a1b8853b9d8b6d630d840"
 LOCK_SHA = "80aeb7adc8adace7713b9a8fe2f3777f6ac3dbfa468c7ce0a43422c5bd7fcca8"
-RULES_SHA = "0a2ebc626fda35e83377ce94a1efe3df283ab28d7e58ee7aaab65cb0499d3052"
+RULES_SHA = "51364facf035110cc37d18897c5118edecba656bbcd2de3c4815644108d44a77"
 BUILD = ROOT/"docs/repair-paired/build.txt"
 CANDIDATE = "c761cda6db3e895c9fd8a486c5cc6f1554f7b5b6"
 PAIR_SHA = "a6dda85a96835f9e8d92bbc8a6b503b5c49e4b8cecbc41679ed629a1af42dd6b"
@@ -27,12 +27,18 @@ def inputs():
     check(digest_file(path) == LOCK_SHA and digest_file(HERE/"CANDIDATE.md") == RULES_SHA,
           "registration changed")
     lock = json.loads(path.read_bytes())
+    return lock, reference(lock)
+
+
+def reference(lock):
     ref = ROOT/"docs/repair-identity/series.json"
+    check(ref.is_file() and BUILD.is_file(),
+          "Historical inputs required. See scripts/bench/repair/README.md for the pinned export.")
     check(digest_file(ref) == lock["reference_sha256"], "reference changed")
     old = json.loads(ref.read_bytes())
     check(old["inputs"] == prior.inputs() and old["installed"]["versions"] == lock["versions"]
           and digest_file(BUILD) == lock["baseline"]["build_sha256"], "shared inputs changed")
-    return lock, old["installed"]
+    return old["installed"]
 
 
 def cell(arm, seed, n):

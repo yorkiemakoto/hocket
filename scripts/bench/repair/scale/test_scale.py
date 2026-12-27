@@ -1,22 +1,54 @@
-"""Verify the published small controls and reject changes to observed evidence."""
+"""Verify synthetic controls and reject changes to observed evidence."""
 import asyncio
 import copy
-import gzip
-import json
 import unittest
 
 import verify as audit
 from summarize import passes, summarize
-from workload import HERE
+import workload  # Set up the same queue import path as the driver.
+from synthetic import stage, pack
 from calls import CallQueue
+
+
+def sample(interrupted=False):
+    rows = []
+    n = 128
+    for i, delay in enumerate(audit.waits(0)[:n]):
+        t = 10 + i*100
+        owner = f"dev{i//32}"
+        if interrupted and i == n-1:
+            rows.append(dict(kind="read", id=i, source=owner, due=0, submit=0))
+            continue
+        rows.append(stage("read", i, 0, t, owner, delay))
+        if interrupted and i == n-3:
+            # In flight after entry, unlike the queued read and queued fix.
+            rows[-1].update(done=None, ok=None, cleanup=None, off=None)
+        elif interrupted and i == n-2:
+            rows.append(dict(kind="fix", id=i, source=owner, due=t+8, submit=t+8))
+        else:
+            rows.append(stage("fix", i, t+8, t+9, owner))
+    for (kind, i), (due, owner) in audit.schedule(n, 0, 4).items():
+        late = 1000000 if interrupted and (kind, i) == ("git", 56) else 0
+        rows.append(stage(kind, i, due, due+late+50, owner))
+    for i, r in enumerate(sorted(rows, key=lambda r: r["submit"]), 1):
+        r["submitted_no"] = i
+    for i, r in enumerate(sorted((r for r in rows if "dispatch" in r), key=lambda r: r["dispatch"]), 1):
+        r["permit_no"] = i
+    return dict(arm="async", n=n, seed=0, policy="batch", width=4, fixture=audit.FIXTURE,
+                launcher="native", keys=audit.FIELDS, protocol=audit.V3, removed=True,
+                outcome="ValueError" if interrupted else "complete", cutoff_us=None,
+                leases_left=None if interrupted else 0, error="host pressure" if interrupted else None,
+                rows=pack(rows, audit.FIELDS), pending=2 if interrupted else 0,
+                correct=n-3 if interrupted else n, sample_keys=audit.METRICS,
+                samples=[[1, 0, 0, 0, 0, 0, 0, 0, 1]],
+                health=[[i, 19, 0, 0, 2**40] for i in range(30 if interrupted else 1)])
 
 
 class Evidence(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.case = ["async", 128, 0, "batch", 4]
-        path = HERE.parents[3]/"docs/repair-scale"/audit.filename(cls.case)
-        cls.original = json.loads(gzip.decompress(path.read_bytes()))
+        cls.original = sample()
 
     def test_controls_are_not_primary(self):
         records = audit.validate(self.original, self.case)
@@ -40,7 +72,7 @@ class Evidence(unittest.TestCase):
 
     def test_early_stop_preserves_submit_failure_and_missing_coverage(self):
         data = copy.deepcopy(self.original)
-        data.update(outcome="ValueError", error="host pressure", rows=data["rows"][:130],
+        data.update(outcome="ValueError", error="host pressure", rows=[r for r in data["rows"] if r[0] != "fix"][:130],
                     correct=0, samples=[], health=[])
         for field, val in (("done", None), ("ok", False)):
             data["rows"][129][data["keys"].index(field)] = val
@@ -53,37 +85,36 @@ class Evidence(unittest.TestCase):
             audit.validate(data, self.case, interrupted=True)
 
     def test_cutoff_and_eight_minute_tail(self):
-        folder = HERE.parents[3]/"docs/repair-extension"
-        for seed, count in ((3, 491), (4, 304)):
-            path = folder / f"10000-{seed}-batch-4-hocket.json.gz"
-            self.assertEqual(audit.long_waits(json.loads(gzip.decompress(path.read_bytes()))),
-                             (count, count))
-        for n, left, last in ((4096, 3602, 143575475), (10000, 8849, 335180695)):
-            path = folder / f"{n}-3-batch-4-fixed.json.gz"
-            text = audit.stopped(json.loads(gzip.decompress(path.read_bytes())))
-            self.assertIn(f"{left} without first entry", text)
-            self.assertIn(f"{left} missing fix rows", text)
-            self.assertIn(f"latest observation {last} us (release)", text)
+        data = dict(keys=["kind", "due", "submit", "start"],
+                    rows=[["read", 0, 1, t] for t in (480000000, 480000001, 480000002)])
+        self.assertEqual(audit.long_waits(data), (2, 1))
+        for n in (4096, 10000):
+            data = dict(keys=["kind", "id", "start", "done", "release", "ok"],
+                        rows=[["read", 0, 10, 20, 42, True], ["fix", 0, 21, 32, 40, True]],
+                        n=n, seed=3, width=4, outcome="censored")
+            text = audit.stopped(data)
+            self.assertIn(f"{n-1} without first entry", text)
+            self.assertIn(f"{n-1} missing fix rows", text)
+            self.assertIn("latest observation 42 us (release)", text)
             self.assertIn("Censored", text)
 
     def test_host_stop_is_a_rejection_with_the_full_denominator(self):
-        case = ["async", 4096, 1, "batch", 4]
-        path = HERE.parents[3]/"docs/repair-scale"/audit.filename(case)
-        data = json.loads(gzip.decompress(path.read_bytes()))
+        case = self.case
+        data = sample(interrupted=True)
         with self.assertRaises(ValueError):
             audit.validate(data, case)
         rows = audit.validate(data, case, interrupted=True)
         report = summarize(data, rows)
         self.assertFalse(passes(report))
         self.assertEqual(report["outcome"], "rejected")
-        self.assertEqual(len(report["busy"]), 536)
-        self.assertEqual(len(report["long"]), 4096)
-        self.assertEqual(report["long"].count(float("inf")), 82)
-        self.assertEqual(report["pending"], 73)
-        self.assertIn("535/537 under 1s", audit.stopped(data))
-        self.assertIn("62 without first entry", audit.stopped(data))
-        self.assertIn("70 missing fix rows", audit.stopped(data))
-        self.assertIn("latest observation 241246236 us (release)", audit.stopped(data))
+        self.assertEqual(len(report["busy"]), 56)
+        self.assertEqual(len(report["long"]), 128)
+        self.assertEqual(report["long"].count(float("inf")), 3)
+        self.assertEqual(report["pending"], 2)
+        self.assertIn("56/57 under 1s", audit.stopped(data))
+        self.assertIn("1 without first entry", audit.stopped(data))
+        self.assertIn("2 missing fix rows", audit.stopped(data))
+        self.assertIn("latest observation 9000058 us (release)", audit.stopped(data))
         data["health"][-1][1] = 18
         with self.assertRaisesRegex(ValueError, "30 consecutive"):
             audit.validate(data, case, interrupted=True)

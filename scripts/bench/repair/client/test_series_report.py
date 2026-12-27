@@ -1,20 +1,26 @@
-"""Cross-check the published ranks directly from the gzip rows."""
+"""Cross-check the report ranks from deterministic stage rows."""
 from collections import defaultdict
 import csv
-import gzip
-import json
+import io
 import math
 import unittest
+import samples
 
 import series_report as report
 
 
-class ArchiveTests(unittest.TestCase):
+class ArchiveTests(samples.FixtureInputs, unittest.TestCase):
     def test_ranks_and_denominators(self):
-        folder = report.ARCHIVE
+        cells = []
+        jobs = report.run.plan("full")
         groups = defaultdict(list)
         for i, arm in enumerate("ABDCCDBABCADDACB", 1):
-            raw = json.loads(gzip.decompress((folder/f"cell-{i:02d}.json.gz").read_bytes()))
+            job = jobs[i-1]
+            raw = samples.cell(job["case"], job["arm"])
+            records = report.stats.receipt_map(raw)
+            report.stats.observe(raw, records)
+            cells.append(dict(job, cell=i, outcome="complete", data=raw, rows=records,
+                              session=dict(cleanup_confirmed=True, delivery="recorded")))
             self.assertEqual(raw["arm"], arm)
             rows = [dict(zip(raw["keys"], row)) for row in raw["rows"]]
             self.assertEqual(len(rows), 2249)
@@ -31,21 +37,21 @@ class ArchiveTests(unittest.TestCase):
                 for name in names:
                     for label in (str(i), arm):
                         groups[label, name].append(row)
+        tables = report.compute(cells, complete=True)
         for table in ("latency", "repairs"):
-            with (folder/(table+".csv")).open() as source:
-                for r in csv.DictReader(source):
-                    key = r["arm"] if r["cell"] == "pool" else r["cell"]
-                    items = groups.pop((key, r.get("window", r.get("kind"))))
-                    self.assertEqual(len(items), int(r["n"]))
-                    self.assertEqual(int(r["verified"]), len(items))
-                    for origin in ("due", "submit"):
-                        for end in ("start", "done"):
-                            values = sorted(t[end]-t[origin] for t in items)
-                            for q in (50, 95, 99):
-                                self.assertEqual(int(r[f"{origin}_{end}_p{q}_us"]),
-                                                 values[math.ceil(q*len(items)/100)-1])
-                            self.assertEqual(int(r[f"{origin}_{end}_lt_1s"]),
-                                             sum(v < 1000000 for v in values))
+            for r in csv.DictReader(io.StringIO(report.stats.to_csv(tables[table]).decode())):
+                key = r["arm"] if r["cell"] == "pool" else str(r["cell"])
+                items = groups.pop((key, r.get("window", r.get("kind"))))
+                self.assertEqual(len(items), int(r["n"]))
+                self.assertEqual(int(r["verified"]), len(items))
+                for origin in ("due", "submit"):
+                    for end in ("start", "done"):
+                        values = sorted(t[end]-t[origin] for t in items)
+                        for q in (50, 95, 99):
+                            self.assertEqual(int(r[f"{origin}_{end}_p{q}_us"]),
+                                             values[math.ceil(q*len(items)/100)-1])
+                        self.assertEqual(int(r[f"{origin}_{end}_lt_1s"]),
+                                         sum(v < 1000000 for v in values))
         self.assertFalse(groups)
 
     def test_configured_arm_uses_the_sdk(self):

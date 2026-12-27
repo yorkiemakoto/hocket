@@ -2,7 +2,7 @@
 
 **Plan only.** No candidate has been supplied. This protocol fixes the
 comparison before the implementation and the two-build manifest. The
-[previous identity experiment](../../../../docs/repair-identity.md), its
+[previous identity experiment](https://github.com/yorkiemakoto/hocket/blob/a01981a68ea14ec3799307f0fcd70e77024fd3cd/docs/repair-identity.md), its
 32-warning baseline smoke and all earlier archives stay read-only.
 There is no continuation, borrowing of measured cells or joint score.
 The next experiment needs its own approved release artifacts and launch.
@@ -81,7 +81,7 @@ after timing. These differences prevent a general ranking.
 
 ## Release and evidence gates
 
-1. Pin the original [build record](../../../../docs/repair-paired/build.txt)
+1. Pin the original [build record](https://github.com/yorkiemakoto/hocket/blob/a01981a68ea14ec3799307f0fcd70e77024fd3cd/docs/repair-paired/build.txt)
    and binary SHA-256 `0846dc308338e841b0f1a82ab775571b63522a5116e7343435319d0737a892af`.
    Before future qualification, commit a separate two-build manifest,
    reviewed candidate build record and link by digest to the item 407

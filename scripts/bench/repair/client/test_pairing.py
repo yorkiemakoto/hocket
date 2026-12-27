@@ -1,10 +1,8 @@
 """No SDK, Git or daemon processes. Exercise paired scheduling and failure evidence."""
 import contextlib
-import gzip
 import io
 import json
 import math
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +15,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import pairing
 import verify
+import samples
+import synthetic
 from readout import combine, table
 
 # Exercise the serial launcher without importing its installed-SDK worker.
@@ -71,10 +71,8 @@ class Pairing(unittest.TestCase):
         self.exercise_stop()
 
     def exercise_stop(self, failure=None):
-        # Adapt one archived control in memory to supply a complete prefix.
-        # The next cell is synthetic, with one ACK and an invalid completion.
-        archive = verify.ROOT/"docs/repair-client"
-        installed = json.loads((verify.ROOT/"docs/repair-client-example/series.json").read_bytes())["installed"]
+        # Synthetic complete prefix followed by one ACK and an invalid completion.
+        installed = samples.installed()
         observed = []
 
         def process(cmd, **kwargs):
@@ -95,16 +93,8 @@ class Pairing(unittest.TestCase):
             if failure is not None:
                 return failure
             if case[0] == "A":
-                with gzip.open(archive/"cell-01.json.gz") as f:
-                    data = json.load(f)
-                data["installed"] = installed
-                data["keys"] = verify.CURRENT_FIELDS
-                for r in data["rows"]:
-                    r.append(None)
-                data["audit"].update(live_after_join=0, registrations_clear=True, owners_clear=True)
-                for f in archive.iterdir():
-                    if f.name.startswith(("0.", "1.")):
-                        shutil.copyfile(f, Path(cmd[5])/f.name)
+                data = samples.cell(case)
+                synthetic.fixtures(Path(cmd[5]))
             else:
                 self.assertEqual(case, ["G", 1024, 1, 4])
                 row = dict(kind="read", id=0, source=1, due=0, receipt=1, submit=1, permit=1,

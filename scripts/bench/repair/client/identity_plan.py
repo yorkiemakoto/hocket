@@ -30,6 +30,8 @@ def digest_file(path):
 
 
 def inputs():
+    check((ROOT/"docs/repair-paired/build.txt").is_file(),
+          "Historical inputs required. See scripts/bench/repair/README.md for the pinned export.")
     files = [HERE/p for p in ("IDENTITY.md", "identity.sh", "identity_run.py", "identity_plan.py",
                               "series.py", "measure.py", "verify.py", "pairing.py", "PAIRED.md")]
     files += [HERE.parent/p for p in ("protocol.py", "run.py", "daemon.py", "audit.py",

@@ -92,60 +92,18 @@ process overhead. Timings apply to this workload only.*
 
 [Measurements and reproduction](docs/benchmarks.md)
 
-[In the original offline 1,024-repair comparison](docs/repair-replay.md)
-the fixed pool, Python 3.9.6 asyncio and Hocket all missed the one-second
-busy Git p95 target. The asyncio warm-up selected between two subprocess launchers.
+[Try the eight-repair SDK example](sdk/python/README.md#repair-a-local-fixture-offline)
+to reproduce a failing check, replay a bounded answer and export a tested
+patch offline. Development and tests need no benchmark archive.
 
-[With the same opt-in client queue on all three paths](docs/repair-fair.md),
-planned-to-completion p95 was **448 ms** for fixed workers, **97 ms** for
-asyncio and **95 ms** for Hocket. The batch and periodic checks came from
-separate simulated producers. Submission 1,025 received the second permit.
-All 60 timed checks in the smaller merged-source control took over a
-second. The daemon's default scheduling is unchanged.
-
-[With four producers each submitting bulk and one-off work](docs/repair-scale.md),
-the shared [Python client queue](sdk/python/README.md#rotate-through-calls-from-the-same-producer)
-rotated between calls. At **10,000 repairs**, busy Git p95 was **447 ms**
-on asyncio and **496 ms** on Hocket. Maximum first waits for repairs
-were **462 s** and **506 s**. Fixed workers measured **3,273 ms** in one
-limited window, with 8,849 repairs still queued. These offline replay
-timings include the client queue. The SDK example uses a different transport.
-
-[Run the installed SDK repair example](sdk/python/README.md#repair-a-local-fixture-offline)
-to check a failing test, replay a bounded answer, apply a fix in a
-private directory and export a tested patch. In the
-[1,024-repair SDK study](docs/repair-client.md), the default Git backend
-missed the target at **1,174 ms** and a later run stopped on a worktree
-failure. With the explicit `plain` backend and optional `CallQueue`,
-busy Git p95 fell from **435 to 101 ms**. Native asyncio measured
-**98 ms** with the same queue. The 10,000-repair numbers above used
-the earlier benchmark driver.
-
-[The paired Git worktree follow-up](docs/repair-paired.md) combined the
-installed SDK with a separately built daemon. In one four-source CallQueue
-round, busy Git p95 was **1,488 ms** on SDK auto and **359 ms** on native
-asyncio with Git CLI worktrees. A later single-source Git CLI control
-stopped with an error in cell 10 of 36. No group completed three rounds.
-[Separate 128-repair diagnostics](docs/repair-diagnosis.md) found that
-the temporary fixture’s Git identity affected auto fallback. They also
-recorded a concurrent Git CLI failure and tested a per-fixture gate.
-
-[Four matched 1,024-repair blocks](docs/repair-identity.md) kept that
-gate on native asyncio and used the installed SDK with the separate
-daemon build. Without a Git committer, scheduled busy Git p95 was
-**2,163 ms** on SDK auto and **495 ms** on asyncio. With a synthetic
-identity local to the fixture it was **96 ms** and **430 ms**. The SDK
-missed the one-second target in every anonymous block. This is a
-fixture configuration effect with different Git lock scopes.
-
-[A fresh four-block runtime comparison](docs/repair-w4.md) held the
-installed SDK and shared four-source CallQueue fixed. Without a fixture
-committer, busy Git p95 from planned arrival to verified completion was
-**2,269 ms** on the original #37 build, **98 ms** on #39 and **469 ms**
-on native asyncio with guarded Git CLI worktrees. Both #39 and asyncio
-finished 640/640 timed requests under one second. On #39 some repairs
-still waited **52 s** to start. These are separate release builds on a
-local replay with different Git lock scopes and transport costs.
+[In four matched rounds of 1,024 repairs](docs/repair-w4.md), four producers
+shared one optional Python `CallQueue`. Without a Git committer, busy Git
+p95 from planned arrival to verified completion was **2,269 ms** on the
+original #37 build, **98 ms** on the separate #39 candidate and
+**469 ms** on guarded asyncio Git CLI. Some repairs still waited **52 s**
+to start on #39. This single-host replay used different transports and
+lock scopes. See the [earlier failures,
+long waits and offline verification instructions](docs/repair-w4.md#historical-evidence).
 
 ### One command across runtimes
 

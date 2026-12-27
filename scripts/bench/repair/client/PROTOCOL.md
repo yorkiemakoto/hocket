@@ -2,7 +2,7 @@
 
 Freeze this plan and the measurement harness before the first observation.
 Preserve all earlier series. Only the public installed SDK may talk to the
-daemon. Use the [prior 128 records](../../../../docs/repair-scale/) for
+daemon. Use the [prior 128 records](https://github.com/yorkiemakoto/hocket/tree/a01981a68ea14ec3799307f0fcd70e77024fd3cd/docs/repair-scale/) for
 historical context only. No alternate transport, provider or live request.
 
 ## Paths and inputs

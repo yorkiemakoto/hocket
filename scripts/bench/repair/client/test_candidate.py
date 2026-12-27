@@ -1,10 +1,10 @@
 """Offline tests. No daemon, credentials, load cells or SDK installation."""
 import copy
-import gzip
 import json
 from pathlib import Path
 import tempfile
 import unittest
+import samples
 from unittest.mock import patch
 
 import candidate as gates
@@ -73,7 +73,33 @@ class BackendEvents(unittest.TestCase):
                 reconcile(MARKER+b"path="+path, {KEY: 1})
 
 
-class LockedInputs(unittest.TestCase):
+class Reference(unittest.TestCase):
+    def test_pinned_inputs_and_missing_or_changed_reference(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            ref = root/"docs/repair-identity/series.json"
+            ref.parent.mkdir(parents=True)
+            build = root/"build.txt"
+            build.write_bytes(b"fixture")
+            lock = json.loads((gates.HERE/"candidate.lock.json").read_bytes())
+            lock["baseline"]["build_sha256"] = gates.digest_file(build)
+            sdk = samples.installed()
+            with patch.object(gates, "ROOT", root), patch.object(gates, "BUILD", build), \
+                    patch.object(gates.prior, "inputs", return_value={"test": "input"}):
+                with self.assertRaisesRegex(ValueError, "pinned export"):
+                    gates.reference(lock)
+                ref.write_text(json.dumps(dict(inputs={"test": "input"}, installed=sdk)))
+                lock["reference_sha256"] = gates.digest_file(ref)
+                self.assertEqual(gates.reference(lock), sdk)
+                build.write_bytes(b"other")
+                with self.assertRaisesRegex(ValueError, "shared inputs changed"):
+                    gates.reference(lock)
+                ref.write_text("{}")
+                with self.assertRaisesRegex(ValueError, "reference changed"):
+                    gates.reference(lock)
+
+
+class LockedInputs(samples.FixtureInputs, unittest.TestCase):
     def test_windows_and_arm_bindings(self):
         p = gates.plan()
         self.assertEqual(p["launched"], 0)
@@ -117,8 +143,8 @@ class LockedInputs(unittest.TestCase):
             gates.check_install(bad, versions.items())
 
     def test_candidate_smoke_can_reduce_fallback_without_weakening_baseline(self):
-        folder = gates.ROOT/"docs/repair-identity/preflight/accepted/smoke"
-        data = json.loads(gzip.decompress((folder/"cell-01.json.gz").read_bytes()))
+        folder = self.folder
+        data = samples.cell(["g", 8, 0, 4], "A")
         self.assertEqual(gates.validate_smoke(data, "A", folder), 32)
         # Synthetic schema tests only. Never write out a relabeled archive.
         data["fallback_permits"]["create"] = []
@@ -140,8 +166,7 @@ class LockedInputs(unittest.TestCase):
 
     def test_release_probe_evidence_cannot_replace_workflow_checks(self):
         import candidate_audit as audit
-        audit.audit(audit.ROOT)
-        records = json.loads((audit.ROOT/"functional/series.json").read_bytes())["records"]
+        records = samples.qualification(self.folder, audit, probe)
         candidate = records[3]
         _, installed = gates.inputs()
         self.assertEqual(candidate["confirmed"], "gix")

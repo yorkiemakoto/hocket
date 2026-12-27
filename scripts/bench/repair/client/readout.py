@@ -98,7 +98,7 @@ def table(meta, records):
         pools = []
     combined = pools+runs
     out = ["# Installed client · "+meta["mode"], "",
-           "[Methods and limits](../repair-client.md) · [Run order](series.json)", "",
+           "[Methods and limits](https://github.com/yorkiemakoto/hocket/blob/a01981a68ea14ec3799307f0fcd70e77024fd3cd/docs/repair-client.md) · [Run order](series.json)", "",
            "Times in milliseconds unless marked s. Triples show p50 / p95 / p99. "
            "Labels give path, policy, seed and producer count. Pool uses all three N=1,024 "
            "rounds. Seed 0 uses N=128 except in the eight-repair example. "

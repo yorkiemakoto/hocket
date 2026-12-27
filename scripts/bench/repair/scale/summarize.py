@@ -133,7 +133,7 @@ def report(meta, trials):
     if meta.get("extension"):
         title = "# Independent capacity follow-up on seeds 3 and 4"
     out = ["# First-turn contention check" if trials[0]["policy"] == "calls" else title,
-           "", "[Methods and interpretation](../repair-scale.md) · [Serial run order](series.json)",
+           "", "[Methods and interpretation](https://github.com/yorkiemakoto/hocket/blob/a01981a68ea14ec3799307f0fcd70e77024fd3cd/docs/repair-scale.md) · [Serial run order](series.json)",
            "", "Cases show N, policy with producer count, arm and seed. Time is in **ms** unless "
            "marked s. Triples show nearest-rank p50 / p95 / p99. A dash means unavailable. "
            "∞ counts uncompleted work in the planned denominator. Complete and censored trials had zero command failures, "

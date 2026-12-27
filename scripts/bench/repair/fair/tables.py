@@ -54,7 +54,7 @@ def line(*items):
 def sections(meta, warm, controls, anchors, runs, old):
     from verify import passed
     out = ["# Client admission at 1,024 repairs", "",
-           "[Report](../repair-fair.md) · [Protocol](../../scripts/bench/repair/fair/PROTOCOL.md) · "
+           "[Report](https://github.com/yorkiemakoto/hocket/blob/a01981a68ea14ec3799307f0fcd70e77024fd3cd/docs/repair-fair.md) · [Protocol](https://github.com/yorkiemakoto/hocket/blob/a01981a68ea14ec3799307f0fcd70e77024fd3cd/scripts/bench/repair/fair/PROTOCOL.md) · "
            "[Raw data](./) · [Run order](series.json)", "",
            "Times are **milliseconds** except where marked. Triples are nearest-rank "
            "p50 / p95 / p99 over individual observations. A dash means unavailable. "

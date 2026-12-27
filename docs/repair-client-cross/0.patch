@@ -1,7 +1,0 @@
---- a/shipping.py
-+++ b/shipping.py
-@@ -1,3 +1,3 @@
- def fee(cents):
-     """Orders of 50 dollars or more ship free."""
--    return 0 if cents > 5000 else 499
-+    return 0 if cents >= 5000 else 499

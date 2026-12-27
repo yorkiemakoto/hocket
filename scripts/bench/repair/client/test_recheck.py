@@ -1,11 +1,11 @@
 """Preflight-only binding, failure boundaries and sanitized offline traces."""
 import copy
-import gzip
 import json
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import samples
 from unittest.mock import patch
 
 import candidate as gates
@@ -15,7 +15,7 @@ import recheck_gate as gate
 from test_candidate import CLI, KEY, MISS, WARN, event
 
 
-class Recheck(unittest.TestCase):
+class Recheck(samples.FixtureInputs, unittest.TestCase):
     def test_trace_replay(self):
         result = {}
         checks.trace(MISS+WARN+CLI, {KEY: 1}, True, result)
@@ -42,22 +42,21 @@ class Recheck(unittest.TestCase):
                     checks.functional(dict(r, **{k: v}), i)
 
     def test_injected_stop(self):
-        path = gates.ROOT/"docs/repair-candidate/fault/cell-01.json.gz"
-        original = json.loads(gzip.decompress(path.read_bytes()))
-        self.assertEqual(checks.fault(original)["sent"], 9)
+        original = samples.interrupted()
+        self.assertEqual(checks.fault(original)["sent"], 4)
         for k, v in (("commit", ""), ("fixture", {}), ("case", ["d", 9, 0, 4])):
             with self.assertRaises(ValueError):
                 checks.fault(dict(original, **{k:v}))
         def change(d, n, **values):
             for key, value in values.items():
                 d["rows"][n-1][d["keys"].index(key)] = value
-        for us in (239869, 239870, 239874):
+        for us in (55, 56, 60):
             d = copy.deepcopy(original)
-            change(d, 10, permit=10, dispatch=us, send=us, ack=us, release=240342)
-            d["audit"]["halt"].update(issued=10, sent=10)
+            change(d, 4, permit=5, dispatch=us, send=us, ack=us, release=70)
+            d["audit"]["halt"].update(issued=5, sent=5)
             with self.assertRaises(ValueError):
                 checks.fault(d)
-        for n, t in ((9,239871), (8,239871), (1,239891)):
+        for n, t in ((2,55), (3,55), (1,75)):
             d = copy.deepcopy(original)
             change(d, n, release=t)
             with self.assertRaises(ValueError):

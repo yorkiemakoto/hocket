@@ -2,7 +2,7 @@
 
 This is a prospective, offline comparison after the worktree fix is
 reviewed. No 1,024 results have been collected under this protocol.
-The [published comparison](../../../../docs/repair-client.md) remains
+The [published comparison](https://github.com/yorkiemakoto/hocket/blob/a01981a68ea14ec3799307f0fcd70e77024fd3cd/docs/repair-client.md) remains
 on its original driver and daemon. Its auto failure, missed latency
 target and faster native asyncio p95 remain in the record.
 
