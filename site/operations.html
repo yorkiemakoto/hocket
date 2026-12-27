@@ -1,0 +1,109 @@
+<div class="wrap subpage">
+  <div class="eyebrow">Operations · One trusted host</div>
+  <h1>Where is my task waiting?</h1>
+  <p class="lead">Start with a task ID. Its state tells you what the worker is doing. Its leases tell you which resources it holds. The daemon’s metrics show who else is waiting.</p>
+  <div class="columns">
+    <aside aria-label="Operations sections">
+      <a href="#lifecycle">Task lifecycle</a>
+      <a href="#metrics">Read the queue</a>
+      <a href="#slots">Size the slot pools</a>
+      <a href="#deadlines">Timeouts and cancellation</a>
+      <a href="#files">Files and logs</a>
+      <a href="#retries">Retries and recovery</a>
+      <a href="#trouble">Common failures</a>
+    </aside>
+    <div class="article">
+      <section id="lifecycle">
+        <h2>Follow one task</h2>
+        <p>One <code>hocketd</code> process owns the scheduler. CLI, HTTP and SDK clients all reach the same queue. A task is one submission with an ordered list of commands. A session can span many tasks and lives in your client.</p>
+        <ol class="stages">
+          <li><h3>Admitted</h3><p>The daemon validates the repository and revision. A queued task holds no slots. Pin a commit if a moving branch would change the result.</p></li>
+          <li><h3>Provisioning</h3><p>The scheduler takes one CPU and one I/O slot. The backend checks the revision again and creates a private working tree. With <code>auto</code>, Hocket tries gix first and can fall back to Git CLI.</p></li>
+          <li><h3>Running</h3><p>Child processes run the commands and write logs. Each command starts with a minimal environment. Files carry over to the next command in this task.</p></li>
+          <li class="pause"><h3>Optional mock wait</h3><p>In <code>suspended_llm</code>, the worker releases both slots. It queues for a provider stream, simulates the wait and writes the reply. A shell command that calls a real model keeps both slots.</p></li>
+          <li><h3>Cleanup and completion</h3><p>After a mock wait the task returns to <code>running</code> and reacquires both slots for cleanup. The terminal record shows <code>completed</code>, <code>failed</code> or <code>cancelled</code>. Read output separately.</p></li>
+        </ol>
+        <a href="{{root}}examples/#handoff">Observe this sequence in two terminals {{icon:arrow}}</a>
+      </section>
+      <section id="metrics">
+        <h2>Read the queue</h2>
+        <p>Run from the <a href="{{root}}docs/#install">built checkout</a> with a local daemon and jq. Choose a task ID from the list to inspect one worker.</p>
+        <div class="codebox">
+          <div class="bar">{{icon:terminal}} Snapshot the scheduler</div>
+          <pre><code>cli=./target/debug/hocket
+"$cli" list --limit 5 | jq '.items[] | {id, state: .status.state}'
+"$cli" metrics | jq '{
+  active_tasks, queued_tasks, suspended_tasks,
+  cpu_slots_used, cpu_slots_total, io_slots_used, io_slots_total,
+  llm_providers, tasks_completed, tasks_failed
+}'</code></pre>
+        </div>
+        <p><code>active_tasks</code> includes queued and suspended tasks. Metrics and task snapshots are sampled separately, so their numbers can change between calls.</p>
+        <dl class="signals">
+          <dt>The queue grows and one pool is full</dt>
+          <dd>Look at command duration, host CPU, memory pressure and disk activity. Check both pools before increasing either one.</dd>
+          <dt>Slots are free but mock waits pile up</dt>
+          <dd>Read <code>llm_providers</code>. A provider at its stream limit with waiters is holding up the mock step. Real model waits in the client need client-side timings.</dd>
+          <dt>The daemon queue is empty but jobs finish late</dt>
+          <dd>Compare planned arrival, actual submission and completion in the client. A client queue or model wait can hide most of the delay from the daemon.</dd>
+        </dl>
+      </section>
+      <section id="slots">
+        <h2>Choose a starting point</h2>
+        <p>The default four CPU and two I/O slots let two tasks run commands together. The smaller pool determines the upper bound. A slot is a scheduling permit. A single compiler can still use multiple cores. Start small on a shared machine.</p>
+        <div class="slot-demo" hidden>
+          <div class="faders">
+            <div><label for="cpu">CPU slots</label><output for="cpu">4</output><input type="range" id="cpu" min="1" max="16" value="4"></div>
+            <div><label for="io">I/O slots</label><output for="io">2</output><input type="range" id="io" min="1" max="16" value="2"></div>
+          </div>
+          <p aria-live="polite" class="capacity"></p>
+          <div class="codebox">
+            <div class="bar">{{icon:terminal}} Start a daemon with these limits</div>
+            <pre><code>umask 077
+./target/debug/hocketd --cpu-slots 4 --io-slots 2</code></pre>
+          </div>
+        </div>
+        <p>Stop the previous daemon before starting another with different flags. Compare equal arrival rates on a quiet host. Count unfinished work every few seconds, including work still in the client. Check progress for each long session alongside short-job latency.</p>
+        <a href="{{root}}benchmarks/#runs">See what changed between two, four and six pairs {{icon:arrow}}</a>
+      </section>
+      <section id="deadlines">
+        <h2>Choose which clock to limit</h2>
+        <dl class="signals">
+          <dt><code>--command-timeout-ms</code> · 120,000 by default</dt>
+          <dd>Applies to each command, including reading stdout and stderr. A background child can hold a pipe open after the shell exits.</dd>
+          <dt><code>--llm-timeout-ms</code> · 300,000 by default</dt>
+          <dd>Covers the client call. The simulated delay happens before the call and falls outside that timer.</dd>
+          <dt><code>--task-timeout-ms</code> · off by default</dt>
+          <dd>Starts at submission and includes queueing and mock waits. Expiry requests cancellation. Cleanup can finish after the deadline.</dd>
+        </dl>
+        <p>For manual cancellation use <code>./target/debug/hocket cancel TASK_ID</code> with your own task ID. A terminal task returns HTTP 409. Read the final status before deciding whether to retry.</p>
+      </section>
+      <section id="files">
+        <h2>Keep the output you need</h2>
+        <p>By default, success and cancellation remove the checkout under <code>.hocket/worktrees/</code>. Save a patch before exit or request <code>--keep-worktree</code> and arrange cleanup yourself. Check failed tasks for leftover directories.</p>
+        <p>Look under <code>.hocket/outputs/&lt;id&gt;/</code> for <code>stdout.log</code>, <code>stderr.log</code>, the task’s <code>home/</code> and, after a successful mock step, <code>llm.txt</code>. Keep these files private. Command strings appear in logs and task records.</p>
+        <p>Only run trusted code on loopback. Anyone with access can submit commands as the daemon user. Worktrees separate edits but provide no sandbox, authentication or hard resource limits.</p>
+      </section>
+      <section id="retries">
+        <h2>Recover a lost response</h2>
+        <p>Send an <code>Idempotency-Key</code> on the first POST. If you lose the response, retry with the same key and identical task fields, including the exact repository path. You get the original ID and current state while the key exists. A changed request with that key returns 409.</p>
+        <p>By default keys live in memory. For persistence, start the daemon with a local SQLite file from the first submission onward.</p>
+        <div class="codebox">
+          <div class="bar">{{icon:terminal}} Start with durable task history</div>
+          <pre><code>umask 077
+mkdir -p .hocket
+./target/debug/hocketd --database .hocket/tasks.db</code></pre>
+        </div>
+        <p>Use the same directory, database, roots and backend on restart. After a crash, only unstarted, unexpired admissions rejoin the queue. Interrupted work can show <code>failed</code> with an unknown outcome. Inspect processes, files and external effects before submitting replacement work. Retrying the original key still returns the failed record.</p>
+        <a href="{{docs}}reference.md#durable-tasks">Read the recovery rules {{icon:out}}</a>
+      </section>
+      <section id="trouble">
+        <h2>Common failures</h2>
+        <details><summary>My command works in a terminal but fails here</summary><p>The executor starts with <code>PATH=/usr/bin:/bin</code>, <code>LANG=C</code> and a task-local <code>HOME</code>. Use an absolute executable path or set the path explicitly for that command.</p></details>
+        <details><summary>Git submissions return 400</summary><p>Pass a repository root readable by the daemon and a revision that resolves to a commit. A subdirectory or a new repository without a first commit can fail validation. Read the response’s <code>detail</code> field.</p></details>
+        <details><summary>The model log returns 404</summary><p>A zero wait skips the mock step. Check the task status and wait setting. After an in-memory restart the daemon can also lose the task ID even when logs remain on disk.</p></details>
+        <details><summary>The CLI stopped waiting</summary><p>The CLI polls for up to five minutes with <code>--wait</code>. Check <code>hocket status TASK_ID</code> or reconnect to the event stream before submitting a new task.</p></details>
+      </section>
+    </div>
+  </div>
+</div>

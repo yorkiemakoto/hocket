@@ -8,6 +8,10 @@ The daemon runs commands as its user. Keep it on loopback with trusted clients a
 
 - [Overview and common questions]({{base}}): architecture, scope and quickstart
 - [Documentation]({{base}}docs/): install on macOS or Linux, submit a task, read logs and use the SDKs
+- [Local repair tutorial]({{base}}examples/): reproduce an off-by-one error in a Git fixture, test the edit and read the diff after cleanup
+- [Watch two tasks share a slot pair]({{base}}examples/#handoff): two terminals, a mock wait and task leases
+- [HTTP example]({{base}}examples/#http): submit with curl and follow server-sent events
+- [Operations guide]({{base}}operations/): lifecycle, queue metrics, CPU and I/O slots, timeouts, retained logs and failure recovery
 - [CLI, HTTP API and MCP]({{docs}}reference.md)
 - [API specification]({{repo}}/blob/main/openapi.json)
 - [Operating limits]({{docs}}limitations.md)
@@ -16,6 +20,7 @@ The daemon runs commands as its user. Keep it on loopback with trusted clients a
 ## Measurement sources
 
 - [64-session benchmark]({{base}}benchmarks/): single-host offline replay with scripted edits and independent tests. Each configuration ran once for a ten-second arrival window. The results do not establish sustained capacity.
+- [Explore all 20 runs]({{base}}benchmarks/#runs): per-run Git latency, progress, failures, machine time and illustrative host cost for 8, 32 or 64 sessions
 - [Methods and exact builds]({{docs}}repair-sessions.md): the candidate used d9b36ed plus the #39 worktree changes. The measured SDK predates #36.
 - [Six-pair candidate timings]({{base}}data/repair-64.csv): 281 jobs, scheduled arrival and completion in microseconds
 - [Run summaries]({{base}}data/repair-sessions.csv): 20 configurations including failures

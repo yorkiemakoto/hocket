@@ -117,3 +117,41 @@ function bindScore(score) {
     if (document.hidden && frame != null) pause();
   });
 }
+
+const slots = document.querySelector('.slot-demo');
+if (slots) {
+  const cpu = slots.querySelector('#cpu');
+  const io = slots.querySelector('#io');
+  function updateSlots() {
+    const limit = Math.min(cpu.value, io.value);
+    for (const control of [cpu, io]) {
+      control.parentElement.querySelector('output').value = control.value;
+    }
+    slots.querySelector('.capacity').textContent =
+      'At most ' + limit + (limit === 1 ? ' task' : ' tasks') +
+      ' can hold both slots at once. ' +
+      (cpu.value === io.value ? 'The pools are balanced.' :
+        (cpu.valueAsNumber < io.valueAsNumber ? 'CPU' : 'I/O') + ' slots set the limit.');
+    slots.querySelector('code').textContent =
+      'umask 077\n./target/debug/hocketd --cpu-slots ' + cpu.value + ' --io-slots ' + io.value;
+  }
+  slots.addEventListener('input', updateSlots);
+  updateSlots();
+  slots.hidden = false;
+}
+
+const estimate = document.querySelector('.estimate');
+if (estimate) {
+  const rate = estimate.querySelector('input');
+  const price = estimate.querySelector('output');
+  rate.value = ((1200 / 36 + 6) / 730).toFixed(6);
+  function updatePrice() {
+    const cost = rate.valueAsNumber * Number(estimate.dataset.seconds) * 10000 / 3600;
+    price.value = rate.validity.valid && Number.isFinite(cost)
+      ? '$' + cost.toFixed(5) + ' per 10,000 verified repairs · six-pair candidate'
+      : 'Enter an hourly rate between $0 and $100,000.';
+  }
+  rate.addEventListener('input', updatePrice);
+  updatePrice();
+  estimate.hidden = false;
+}

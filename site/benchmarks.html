@@ -7,6 +7,8 @@
       <a href="#slots">Slot counts</a>
       <a href="#progress">Session progress</a>
       <a href="#controls">Asyncio comparison</a>
+      <a href="#runs">All 20 runs</a>
+      <a href="#cost">Host cost</a>
       <a href="#method">Method and limits</a>
       <a href="#data">Data and sources</a>
     </aside>
@@ -30,9 +32,19 @@
           </table>
         </div>
         <p>With six pairs, one Git job crossed the five-second boundary. By ten seconds all work had finished. With two pairs, the remaining 115 repairs and four checks took another 5.87 seconds to drain.</p>
+        <figure class="trace">
+          <figcaption>Jobs due but unfinished <span>64 sessions · six pairs</span></figcaption>
+          <div class="scale" aria-hidden="true"><span>64</span><span>32</span><span>0</span></div>
+          <svg viewBox="0 -5 1000 205" role="img" aria-label="Four waves of jobs over ten seconds, peaking at 65 outstanding jobs. Just one job crosses the five-second mark.">
+            <path class="grid" d="M0 3H1000M0 51H1000M0 99H1000M0 147H1000M0 195H1000M250 0V195M500 0V195M750 0V195"/>
+            <path class="wave" d="{{trace}}"/>
+          </svg>
+          <div class="ticks" aria-hidden="true"><span>0</span><span>2.5 s</span><span>5 s</span><span>7.5 s</span><span>10 s</span></div>
+        </figure>
+        <p>Each rise marks a new wave of repairs. Even with six pairs, the number of unfinished jobs peaked at 65. That count includes client waits, model delays and work in progress. The line returns to zero as the jobs finish. The chart uses the <a href="{{root}}data/repair-64.csv">281 job timings</a>.</p>
         <h3>Machine time per verified repair</h3>
         <p>At six pairs the full run, including setup, waits, audit and teardown, took 10.790 seconds. Dividing by 256 verified repairs gives <strong>42.15 machine milliseconds per repair</strong>. Individual repair p95 was 1.484 seconds because jobs overlapped. Moving from two to six pairs raised aggregate CPU time from 29.18 to 35.54 seconds.</p>
-        <a href="{{docs}}repair-sessions.md#what-the-cost-estimate-covers">Check the host cost assumptions {{icon:out}}</a>
+        <a href="#cost">Estimate host cost with your own rate {{icon:arrow}}</a>
       </section>
       <section id="controls">
         <h2>How did asyncio compare?</h2>
@@ -45,10 +57,33 @@
         </div>
         <p>The full-lock control had 61 repair timeouts, one child error and a failed cleanup check. Its latency is excluded. The other three runs eventually passed all checks. At four permits the narrow lock left 108 jobs, fewer than at six. Host load varied between runs, so the table cannot establish a general speedup.</p>
       </section>
+      <section id="runs">
+        <h2>Where did the queue start to grow?</h2>
+        <p>With two pairs and eight sessions, all four configurations met the targets. At 32 sessions only the candidate kept up. At 64 sessions even the candidate left 119 jobs unfinished with two pairs. Open any two groups to compare them.</p>
+        <p class="note"><strong>Git p95</strong> measures steady checks in milliseconds from scheduled arrival. <strong>Left</strong> counts jobs due but unfinished at ten seconds. <strong>Progress</strong> counts sessions with a verified repair in every interval. <strong>ms / fix</strong> divides total wall time by all verified repairs, including those finished after ten seconds.</p>
+        <div class="runs">{{comparisons}}</div>
+        <p>Check the target column before comparing cost. The baseline timed out on 11 repairs with two pairs at 64 sessions. At four pairs it verified only 150 of 256. The six-pair full-lock run failed its cleanup audit, so it has no valid cost or latency.</p>
+        <h3>What changed in the candidate?</h3>
+        <p>The test environment had no Git committer configured. At six pairs the baseline logged 537 worktree fallbacks to Git CLI. The candidate logged none. Warning counts alone cannot identify which backend handled every successful checkout.</p>
+        <a href="{{root}}operations/#slots">Try the slot settings on your own host {{icon:arrow}}</a>
+      </section>
+      <section id="cost">
+        <h2>How much machine time did a fix use?</h2>
+        <p>Compare the same 64 sessions and six permits. The candidate used 42.15 machine milliseconds per verified repair, the baseline used 66.28 and narrow-lock asyncio used 92.88. Only the candidate met the response and progress targets in those runs.</p>
+        <p>To estimate host cost per 10,000 verified repairs, multiply your hourly host rate by the run’s wall seconds and 10,000, then divide by 3,600 and the number of verified repairs.</p>
+        <div class="estimate" data-seconds="{{seconds_per_fix}}" hidden>
+          <label for="rate">Host rate in USD per hour</label>
+          <input id="rate" type="number" inputmode="decimal" min="0" max="100000" step="any">
+          <output for="rate" id="price"></output>
+        </div>
+        <p>The example rate spreads a $1,200 Mac over 36 months, adds $6 per month for power and assumes 730 hours per month. At that rate the six-pair candidate works out to about $0.00631 per 10,000 repairs. The model replay cost $0. Live model fees, idle time between runs and cloud bills are outside this estimate.</p>
+        <a href="{{docs}}repair-sessions.md#what-the-cost-estimate-covers">Check the calculation and assumptions {{icon:out}}</a>
+      </section>
       <section id="method">
         <h2>Method and limits</h2>
         <p>On 27 December 2026, each configuration ran once on a 12-logical-CPU, 32 GiB arm64 Mac. Sessions read a real Python fixture, reproduced an error, applied a scripted edit and ran independent checks. Model replies and waits were replayed offline.</p>
         <p>Both Hocket runs used the Python SDK from <a href="{{repo}}/tree/d9b36ed3cba13399e192acb524c06190207cb011/sdk/python">d9b36ed</a>. The candidate added the <a href="{{repo}}/pull/39">#39 worktree patch</a> to that baseline. The same patch landed in <a href="{{repo}}/pull/40">#40</a>. The replay predates the newer SDK queues.</p>
+        <p>Each session attempted four repairs. The client staggered each wave over 400 ms and allowed up to 16 simulated model waits. Six Git checks arrived from 50 to 300 ms. The remaining 19 arrived every 400 ms starting at 2.55 seconds.</p>
         <p>Timing starts at scheduled arrival. Targets included sub-second p95 for both Git groups, repair p95 under 2.5 seconds, progress in every interval, no net backlog growth, drain within 2.5 seconds and all jobs verified. This short replay does not measure sustainable capacity, real model costs or cloud performance.</p>
       </section>
       <section id="data">

@@ -26,6 +26,16 @@ PAGES = {
         "Build Hocket on Linux or macOS, start hocketd and run a Git task. "
         "Learn how to read logs, use the Python and Web SDKs and tune execution slots.",
     ),
+    "examples/": (
+        "examples", "Repair a Python bug in two Git worktrees | Hocket examples",
+        "Walk through a local code fix with Hocket. Test a boundary condition, inspect the patch, "
+        "observe a mock wait and follow task events over HTTP.",
+    ),
+    "operations/": (
+        "operations", "Task queues, slot limits and recovery | Hocket operations",
+        "Trace a Hocket task, read queue metrics, choose CPU and I/O slots, "
+        "diagnose timeouts and recover task history with SQLite.",
+    ),
     "benchmarks/": (
         "benchmarks", "Git latency and backlog across 64 agent sessions | Hocket",
         "Compare Hocket and asyncio in a 64-session offline replay on one Mac. "
@@ -44,10 +54,74 @@ def render(template, **values):
     return text
 
 
+BACKENDS = {
+    "candidate": "Hocket with #39",
+    "baseline": "Hocket at d9b36ed",
+    "asyncio-narrow": "asyncio, narrow lock",
+    "asyncio-full": "asyncio, full lock",
+}
+
+
+def backlog_trace():
+    """Count scheduled jobs until completion, including time in the client."""
+    with (ROOT / "docs" / DATA[0]).open(encoding="utf-8") as file:
+        jobs = list(csv.DictReader(file))
+    if len(jobs) != 281 or len({r["job"] for r in jobs}) != len(jobs):
+        raise ValueError("Unexpected timing extract")
+    events = []
+    for job in jobs:
+        start, end = int(job["due_us"]), int(job["done_us"])
+        if not 0 <= start < end <= 10_000_000:
+            raise ValueError("Timing outside the six-pair window")
+        events.extend([(start, 1), (end, -1)])
+    # One horizontal unit per 10 ms. Completions sort before simultaneous arrivals.
+    path = ["M0 195"]
+    pending = peak = 0
+    for time, delta in sorted(events):
+        pending += delta
+        peak = max(peak, pending)
+        path.append(f"H{time / 10000:.2f}V{195 - 3 * pending}")
+    if peak != 65 or pending:
+        raise ValueError("Recheck the backlog trace and caption")
+    return "".join(path) + "H1000"
+
+
+def comparisons(rows):
+    """Render all measured configurations, including runs that failed audit."""
+    index = {(int(r["sessions"]), int(r["slot_pairs"]), r["backend"]): r for r in rows}
+    sizes = [(8, 2), (32, 2), (64, 2), (64, 4), (64, 6)]
+    if len(index) != len(rows) or len(index) != len(sizes) * len(BACKENDS):
+        raise ValueError("Check the run matrix for missing or duplicate configurations")
+    tables = []
+    for sessions, slots in sizes:
+        label = f"{sessions} sessions · {slots} pairs"
+        expanded = " open" if (sessions, slots) == (64, 6) else ""
+        tables.append(f'<details{expanded}><summary>{label}</summary>'
+                      f'<div class="scroll" role="region" tabindex="0" aria-label="{label}">'
+                      '<table><thead><tr><th>Run</th><th>Git p95</th><th>Left</th>'
+                      '<th>Progress</th><th>ms / fix</th><th>Targets</th></tr></thead><tbody>')
+        for backend, name in BACKENDS.items():
+            r = index[sessions, slots, backend]
+            approved = int(r["repairs_approved"])
+            valid = approved and r["cleanup_ok"] == r["processes_reaped"] == "true"
+            latency = f'{float(r["steady_git_p95_due_ms"]):,.0f}' if valid else "—"
+            unit = f'{1000 * float(r["wall_s"]) / approved:.2f}' if valid else "—"
+            passed = r["slo_pass"] == "true"
+            if passed and not valid:
+                raise ValueError("A failed audit cannot meet the targets")
+            verdict = "Met" if passed else ("Missed" if valid else "Invalid")
+            tables.append(f'<tr><th scope="row">{name}</th><td>{latency}</td>'
+                          f'<td>{int(r["unfinished_10s"])}</td>'
+                          f'<td>{int(r["sessions_progressing_every_interval"])}/{sessions}</td>'
+                          f'<td>{unit}</td><td>{verdict}</td></tr>')
+        tables.append('</tbody></table></div></details>')
+    return "\n".join(tables)
+
+
 def results():
     with (ROOT / "docs" / DATA[1]).open(encoding="utf-8") as file:
-        rows = [r for r in csv.DictReader(file) if r["sessions"] == "64"]
-    runs = {(r["backend"], r["slot_pairs"]): r for r in rows}
+        rows = list(csv.DictReader(file))
+    runs = {(r["backend"], r["slot_pairs"]): r for r in rows if r["sessions"] == "64"}
     chart, backlog, controls, summary = [], [], [], []
     # Keep the claims in the prose tied to the reviewed measurements.
     for slots, latency, left in [("2", 2579, 119), ("4", 1264, 23), ("6", 123, 0)]:
@@ -61,16 +135,17 @@ def results():
         summary.append(f'<tr{passed}><th scope="row">{slots}</th><td>{latency:,} ms</td><td>{left}</td></tr>')
         backlog.append(f'<tr{passed}><th scope="row">{slots}</th>{cells}'
                        f'<td>{run["sessions_progressing_every_interval"]}/64</td></tr>')
-    for backend, name in [
-        ("candidate", "Hocket with #39"), ("baseline", "Hocket at d9b36ed"),
-        ("asyncio-narrow", "asyncio, narrow lock"), ("asyncio-full", "asyncio, full lock"),
-    ]:
+    for backend, name in BACKENDS.items():
         run = runs[backend, "6"]
         value = run["steady_git_p95_due_ms"]
         latency = f"{float(value):,.0f} ms" if value else "Unavailable"
         controls.append(f'<tr><th scope="row">{name}</th><td>{run["unfinished_10s"]}</td>'
                         f'<td>{latency}</td><td>{run["host_busy_pct"]}%</td></tr>')
-    return dict(summary="\n".join(summary), chart="\n".join(chart), backlog="\n".join(backlog), controls="\n".join(controls))
+    run = runs["candidate", "6"]
+    seconds = float(run["wall_s"]) / int(run["repairs_approved"])
+    return dict(seconds_per_fix=str(seconds), trace=backlog_trace(), comparisons=comparisons(rows),
+                summary="\n".join(summary), chart="\n".join(chart),
+                backlog="\n".join(backlog), controls="\n".join(controls))
 
 
 def schema(page, title, description, url):
@@ -79,7 +154,7 @@ def schema(page, title, description, url):
         data.update({"@type": "SoftwareSourceCode", "name": "Hocket", "codeRepository": REPO,
                      "programmingLanguage": "Rust", "license": "https://www.apache.org/licenses/LICENSE-2.0",
                      "runtimePlatform": ["Linux", "macOS"]})
-    elif page == "docs":
+    elif page in {"docs", "examples", "operations"}:
         data.update({"@type": "TechArticle", "about": {"@type": "SoftwareSourceCode", "url": BASE, "name": "Hocket"}})
     else:
         data.update({"@type": "Dataset", "citation": DOCS + "repair-sessions.md", "distribution": [
@@ -143,14 +218,15 @@ def build():
         digest = hashlib.sha256((OUT / "assets" / filename).read_bytes()).hexdigest()
         versions["assets/" + filename] = "assets/" + filename + "?v=" + digest[:10]
     pages = {}
+    partials = dict(setup=render("setup.html"), diff=render("diff.html"), **results())
     for path, (name, title, description) in PAGES.items():
         root = "../" if path else "./"
         nav = []
-        for dest, label in [("", "Overview"), ("#architecture", "How it works"),
-                            ("benchmarks/", "Benchmarks"), ("docs/", "Docs")]:
+        for dest, label in [("", "Overview"), ("docs/", "Docs"), ("examples/", "Examples"),
+                            ("operations/", "Operations"), ("benchmarks/", "Benchmarks")]:
             active = ' aria-current="page"' if dest == path else ""
             nav.append(f'<a href="{root}{dest}"{active}>{label}</a>')
-        content = render(name + ".html", setup=render("setup.html"), **(results() if name != "docs" else {}))
+        content = render(name + ".html", **partials)
         url = BASE + path
         html = render("layout.html", content=content, nav="\n".join(nav), root=root, url=url,
                       title=title, description=description, schema=schema(name, title, description, url))
