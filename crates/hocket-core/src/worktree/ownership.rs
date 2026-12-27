@@ -89,6 +89,17 @@ impl Reservation {
         Ok(())
     }
 
+    pub fn verify_registration(&self, admin: &Path) -> Result<()> {
+        // Waiting for the repository lock may have given an external Git
+        // operation time to replace the checkout or change either link.
+        if registration(&self.path)? != admin {
+            return Err(HocketError::Worktree(
+                "worktree registration changed".into(),
+            ));
+        }
+        self.verify(admin)
+    }
+
     pub fn verify(&self, admin: &Path) -> Result<()> {
         let token = fs::read(&self.state)?;
         if token.len() != 16 || token != fs::read(admin.join(OWNER))? {

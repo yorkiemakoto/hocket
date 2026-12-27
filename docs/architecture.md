@@ -95,10 +95,13 @@ See [restart behavior](reference.md#durable-tasks).
 Each backend locks `.hocket-owners/<task-id>` under the worktree root while
 creating or removing a task directory. The lock covers rollback even if Git
 deletes the checkout before reporting an error. A failed add only reconciles
-the attempted destination. On Unix, gix backends lock the common Git directory
-while preparing a registration so another task cannot read a partially written
-link. On other platforms this coordination is process-local. The backends
-release this lock before checking out files.
+the attempted destination. On Unix, both Git backends lock the common Git
+directory when registering or removing worktrees. This keeps Hocket tasks
+using the same repository from scanning a sibling's partially written links.
+On other platforms this coordination is process-local. The gix backend releases
+the lock before checking out files. The Git CLI registers and checks out in
+one command, so it holds the lock through that command and any rollback.
+Unrelated repositories and task commands can still run concurrently.
 
 The file retains a random ID after creation. Hocket writes the same ID to
 `.hocket-owner` in the linked worktree's private Git directory, or inside the

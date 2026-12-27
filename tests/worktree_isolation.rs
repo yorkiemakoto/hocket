@@ -86,6 +86,79 @@ fn concurrent_gix_creates_share_a_repository() {
     assert_eq!(registrations(&repo).len(), 8);
 }
 
+#[cfg(unix)]
+#[test]
+fn git_backends_wait_for_sibling_registrations() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    let commit = git(&repo, &["rev-parse", "HEAD"]);
+    fs::write(repo.join("README.md"), "newer").unwrap();
+    git(&repo, &["commit", "-am", "second"]);
+    git(&repo, &["worktree", "add", "--detach", "../linked", "HEAD"]);
+    let refs = git(&repo, &["show-ref", "--head"]);
+    let linked = repo.parent().unwrap().join("linked");
+    let root = dir.path().join("tasks");
+    let cli = GitCliBackend::new(&root).unwrap();
+    let gix = GixBackend::new(&root).unwrap();
+    let sibling = gix.create(&repo, "HEAD", "sibling").unwrap();
+    let admin = repo.join(".git/worktrees/sibling");
+    fs::write(sibling.join("keep"), "keep").unwrap();
+
+    // Freeze the interval between creating commondir and writing its contents.
+    // Git scans sibling registrations even for a detached add or removal.
+    let during_write = |operation: &(dyn Fn() -> hocket_core::Result<()> + Sync)| {
+        std::thread::scope(|scope| {
+            let guard = fs::File::open(repo.join(".git")).unwrap();
+            guard.lock().unwrap();
+            let link = admin.join("commondir");
+            let original = fs::read(&link).unwrap();
+            fs::write(&link, b"").unwrap();
+            let (tx, rx) = mpsc::channel();
+            scope.spawn(move || tx.send(operation()).unwrap());
+            let early = rx.recv_timeout(Duration::from_millis(250));
+            fs::write(link, original).unwrap();
+            drop(guard);
+            assert!(
+                matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+                "operation finished during a sibling write: {early:?}"
+            );
+            rx.recv_timeout(common::WAIT).unwrap().unwrap();
+        });
+    };
+
+    during_write(&|| cli.create_from_root(&linked, "HEAD~1", "first").map(drop));
+    let first = root.join("first").canonicalize().unwrap();
+    assert_eq!(git(&first, &["rev-parse", "HEAD"]), commit);
+    assert!(git(&first, &["branch", "--show-current"]).trim().is_empty());
+    assert_eq!(
+        fs::read_to_string(first.join("README.md")).unwrap(),
+        "hocket\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sibling.join("README.md")).unwrap(),
+        "newer"
+    );
+    during_write(&|| gix.remove(&first));
+    let second = gix.create(&repo, "HEAD", "second").unwrap();
+    during_write(&|| cli.remove(&second));
+    assert!(sibling.join("keep").is_file());
+    assert!(!first.exists() && !second.exists());
+    assert_eq!(registrations(&repo).len(), 2);
+    gix.remove(&sibling).unwrap();
+    assert_eq!(registrations(&repo).len(), 1);
+    assert_eq!(git(&repo, &["show-ref", "--head"]), refs);
+    assert_eq!(
+        fs::read_dir(root.join(".hocket-owners")).unwrap().count(),
+        0
+    );
+}
+
 #[test]
 fn fresh_backends_can_remove_worktrees_under_the_same_root() {
     if !git_available() {

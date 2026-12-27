@@ -103,10 +103,7 @@ fn check_repo_directory(repo: &Path) -> Result<()> {
     } else {
         return Err(invalid_repo(repo));
     };
-    let common = gix::discover::path::from_plain_file_relative_to_file(&git_dir.join("commondir"))
-        .transpose()
-        .map_err(read_error)?
-        .unwrap_or(git_dir);
+    let common = common_git_dir(&git_dir).map_err(read_error)?;
     for name in ["objects", "refs"] {
         fs::read_dir(common.join(name).join(".")).map_err(read_error)?;
     }
@@ -117,6 +114,14 @@ fn check_repo_directory(repo: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn common_git_dir(git_dir: &Path) -> std::io::Result<PathBuf> {
+    Ok(
+        gix::discover::path::from_plain_file_relative_to_file(&git_dir.join("commondir"))
+            .transpose()?
+            .unwrap_or_else(|| git_dir.to_owned()),
+    )
 }
 
 fn invalid_repo(repo: &Path) -> HocketError {
@@ -201,21 +206,38 @@ pub struct GixBackend {
     root: PathBuf,
 }
 
-// During preparation gix reads every other registration's gitdir file.
-// Do not expose another in-progress write to that scan. Lock the common
-// Git directory so independent Hocket instances share the same lock.
+// Both gix and Git scan sibling registrations. In particular Git can fail
+// reading a commondir file being written or removed by another task.
+// Always reserve the task path first, then lock the common Git directory.
 #[cfg(unix)]
-fn lock_registrations(repo: &gix::Repository) -> Result<fs::File> {
-    let dir = fs::File::open(repo.common_dir())?;
+fn lock_registrations(common: &Path) -> Result<fs::File> {
+    let dir = fs::File::open(common)?;
     dir.lock()?;
     Ok(dir)
 }
 
 #[cfg(not(unix))]
-fn lock_registrations(_: &gix::Repository) -> Result<std::sync::MutexGuard<'static, ()>> {
-    // Directory file locks are not portable. Coordinate in-process instead.
-    static REGISTRATIONS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    Ok(crate::lock(&REGISTRATIONS))
+fn lock_registrations(common: &Path) -> Result<impl Drop> {
+    use std::collections::HashSet;
+    use std::sync::{Condvar, LazyLock, Mutex};
+
+    // Directory locks are not portable. Coordinate per repository in process.
+    static ACTIVE: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+    static CHANGED: Condvar = Condvar::new();
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            crate::lock(&ACTIVE).remove(&self.0);
+            CHANGED.notify_all();
+        }
+    }
+
+    let path = common.canonicalize()?;
+    let mut active = CHANGED
+        .wait_while(crate::lock(&ACTIVE), |dirs| dirs.contains(&path))
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    active.insert(path.clone());
+    Ok(Guard(path))
 }
 
 impl GixBackend {
@@ -289,7 +311,7 @@ impl WorktreeBackend for GixBackend {
         let destination = reservation.path.clone();
         let interrupt = AtomicBool::new(false);
         let (checkout, prepared) = {
-            let _guard = lock_registrations(&repository)?;
+            let _guard = lock_registrations(repository.common_dir())?;
             self.prune(&repository, &destination)?;
             let checkout = reservation.create_directory()?;
             let prepared = repository.prepare_add_worktree(&destination, head, &interrupt);
@@ -304,12 +326,16 @@ impl WorktreeBackend for GixBackend {
             // gix rolls back its own files but leaves the caller's directory.
             let cleanup = check_checkout(&destination, &checkout)
                 .and_then(|()| remove_directory(&self.root, &destination))
-                .and_then(|()| self.prune(&repository, &destination));
+                .and_then(|()| {
+                    let _guard = lock_registrations(repository.common_dir())?;
+                    self.prune(&repository, &destination)
+                });
             return Err(rollback_error(error, cleanup));
         }
         if let Err(err) =
             registration(&destination).and_then(|admin| reservation.record(&admin, &checkout))
         {
+            let _guard = lock_registrations(repository.common_dir())?;
             check_checkout(&destination, &checkout)?;
             let cleanup = repository
                 .remove_worktree(
@@ -326,7 +352,8 @@ impl WorktreeBackend for GixBackend {
     fn remove(&self, path: &Path) -> Result<()> {
         let reservation = Reservation::acquire(&self.root, path)?;
         let git_dir = registration(path)?;
-        reservation.verify(&git_dir)?;
+        let _guard = lock_registrations(&common_git_dir(&git_dir)?)?;
+        reservation.verify_registration(&git_dir)?;
         let repository = open_gix(&git_dir).map_err(|err| {
             HocketError::Worktree(format!("gix could not open {}: {err}", path.display()))
         })?;
@@ -458,7 +485,8 @@ impl WorktreeBackend for GitCliBackend {
     fn remove(&self, path: &Path) -> Result<()> {
         let reservation = Reservation::acquire(&self.root, path)?;
         let git_dir = registration(path)?;
-        reservation.verify(&git_dir)?;
+        let _guard = lock_registrations(&common_git_dir(&git_dir)?)?;
+        reservation.verify_registration(&git_dir)?;
         git_remove(&GitSource { cwd: path, git_dir }, path)?;
         reservation.removed();
         Ok(())
@@ -481,6 +509,9 @@ impl GitCliBackend {
         let commit = source.resolve(base_ref).map_err(provisioning_error)?;
         let mut reservation = reserve(&self.root, task_id)?;
         let destination = reservation.path.clone();
+        // Unlike gix, the CLI registers and checks out in one command. Keep
+        // the lock through any rollback, which also lists and removes entries.
+        let _guard = lock_registrations(&common_git_dir(&source.git_dir)?)?;
         let checkout = reservation.create_directory()?;
         // One --force reclaims a missing registration at this exact path
         // while preserving locks and unrelated worktrees.
