@@ -4,6 +4,11 @@
 [SDK example](../sdk/python/README.md#repair-a-local-fixture-offline) ·
 [Earlier four-source result](repair-scale.md)
 
+The [next offline comparison](../scripts/bench/repair/client/PAIRED.md)
+pins a separately supplied runtime and adds a native asyncio Git worktree
+control. Only the plan and eight-repair wiring checks have run. The
+measurements below retain their original runtime, driver and controls.
+
 **The default Git backend missed the target, then a task failed.**
 The closest directory-matched comparison completed on SDK `plain` and
 native Python 3.12.16 asyncio. With the same opt-in `CallQueue`, busy
@@ -164,7 +169,11 @@ an invalid completion. Its task state is known even if the stream closure
 is unconfirmed. A completed task with an unverified export earns no repair
 credit. In a second failure check both failed snapshots were observed,
 but only one stream exit was confirmed. Cancelling observers during teardown
-can interrupt a close. A fresh installed-SDK smoke verified eight repairs and all 32
+can interrupt a close. The verifier checks the order of partial observations,
+allows early permit return on read suspension and rejects noninteger report
+counts or export indices.
+
+The original stop-correction smoke verified eight repairs and all 32
 command stages, 32 stream exits and a clean daemon exit. Its timed Git
 checks were 6/12 under one second with p95 1,661.304 ms. This was a
 functional check only. In a separate local failure test using the
@@ -235,6 +244,7 @@ for folder in docs/repair-client-rejected docs/repair-client-preflight docs/repa
 done
 python3 -B "$dir/test_client.py"
 python3 -I -B "$dir/test_dispatch.py"
+python3 -I -B "$dir/test_pairing.py"
 ```
 
 ## What actually runs
