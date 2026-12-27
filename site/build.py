@@ -1,0 +1,179 @@
+"""Build Hocket's static GitHub Pages site and check its public links."""
+import csv
+import hashlib
+import json
+import re
+import shutil
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import urljoin, urlsplit
+from xml.etree import ElementTree as ET
+
+SITE = Path(__file__).resolve().parent
+ROOT = SITE.parent
+OUT = ROOT / "_site"
+BASE = "https://yorkiemakoto.github.io/hocket/"
+REPO = "https://github.com/yorkiemakoto/hocket"
+DOCS = REPO + "/blob/main/docs/"
+PAGES = {
+    "": (
+        "home", "Hocket — Single-host execution kernel for coding agents",
+        "Run trusted coding agent tasks in separate Git worktrees on one host. "
+        "Share CPU and I/O slots, follow task status and keep command logs with Hocket.",
+    ),
+    "docs/": (
+        "docs", "Run your first coding agent task | Hocket documentation",
+        "Build Hocket on Linux or macOS, start hocketd and run a Git task. "
+        "Learn how to read logs, use the Python and Web SDKs and tune execution slots.",
+    ),
+    "benchmarks/": (
+        "benchmarks", "Git latency and backlog across 64 agent sessions | Hocket",
+        "Compare Hocket and asyncio in a 64-session offline replay on one Mac. "
+        "Explore Git p95 latency, backlog, CPU use, measured builds and downloadable timings.",
+    ),
+}
+DATA = ("repair-64.csv", "repair-sessions.csv")
+
+
+def render(template, **values):
+    text = (SITE / template).read_text(encoding="utf-8")
+    for key, value in values.items():
+        text = text.replace("{{" + key + "}}", value)
+    text = text.replace("{{docs}}", DOCS).replace("{{repo}}", REPO).replace("{{base}}", BASE)
+    text = re.sub(r"{{icon:(\w+)}}", r'<svg class="icon" aria-hidden="true"><use href="#\1"/></svg>', text)
+    return text
+
+
+def results():
+    with (ROOT / "docs" / DATA[1]).open(encoding="utf-8") as file:
+        rows = [r for r in csv.DictReader(file) if r["sessions"] == "64"]
+    runs = {(r["backend"], r["slot_pairs"]): r for r in rows}
+    chart, backlog, controls, summary = [], [], [], []
+    # Keep the claims in the prose tied to the reviewed measurements.
+    for slots, latency, left in [("2", 2579, 119), ("4", 1264, 23), ("6", 123, 0)]:
+        run = runs["candidate", slots]
+        if (round(float(run["steady_git_p95_due_ms"])), int(run["unfinished_10s"])) != (latency, left):
+            raise ValueError("Recheck the benchmark text against the CSV")
+        chart.append(f'<div class="row"><span>{slots} pairs</span>'
+                     f'<b style="--pct:{latency / 2579:.3%}"></b><span>{latency:,} ms</span></div>')
+        cells = "".join(f'<td>{run["unfinished_" + t + "s"]}</td>' for t in ("2_5", "5", "7_5", "10"))
+        passed = ' class="good"' if run["slo_pass"] == "true" else ""
+        summary.append(f'<tr{passed}><th scope="row">{slots}</th><td>{latency:,} ms</td><td>{left}</td></tr>')
+        backlog.append(f'<tr{passed}><th scope="row">{slots}</th>{cells}'
+                       f'<td>{run["sessions_progressing_every_interval"]}/64</td></tr>')
+    for backend, name in [
+        ("candidate", "Hocket with #39"), ("baseline", "Hocket at d9b36ed"),
+        ("asyncio-narrow", "asyncio, narrow lock"), ("asyncio-full", "asyncio, full lock"),
+    ]:
+        run = runs[backend, "6"]
+        value = run["steady_git_p95_due_ms"]
+        latency = f"{float(value):,.0f} ms" if value else "Unavailable"
+        controls.append(f'<tr><th scope="row">{name}</th><td>{run["unfinished_10s"]}</td>'
+                        f'<td>{latency}</td><td>{run["host_busy_pct"]}%</td></tr>')
+    return dict(summary="\n".join(summary), chart="\n".join(chart), backlog="\n".join(backlog), controls="\n".join(controls))
+
+
+def schema(page, title, description, url):
+    data = {"@context": "https://schema.org", "name": title, "description": description, "url": url}
+    if page == "home":
+        data.update({"@type": "SoftwareSourceCode", "name": "Hocket", "codeRepository": REPO,
+                     "programmingLanguage": "Rust", "license": "https://www.apache.org/licenses/LICENSE-2.0",
+                     "runtimePlatform": ["Linux", "macOS"]})
+    elif page == "docs":
+        data.update({"@type": "TechArticle", "about": {"@type": "SoftwareSourceCode", "url": BASE, "name": "Hocket"}})
+    else:
+        data.update({"@type": "Dataset", "citation": DOCS + "repair-sessions.md", "distribution": [
+            {"@type": "DataDownload", "encodingFormat": "text/csv", "contentUrl": BASE + "data/" + name}
+            for name in DATA
+        ]})
+    return json.dumps(data, ensure_ascii=False)
+
+
+class Links(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.ids = set()
+        self.urls = []
+        self.headings = 0
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "meta" and attrs.get("property") == "og:image":
+            self.urls.append(attrs["content"])
+        if "id" in attrs:
+            if attrs["id"] in self.ids:
+                raise ValueError(f'Duplicate id {attrs["id"]}')
+            self.ids.add(attrs["id"])
+        if tag == "h1":
+            self.headings += 1
+        for key in ("href", "src"):
+            if key in attrs:
+                self.urls.append(attrs[key])
+
+
+def check(pages):
+    for path, page in pages.items():
+        for link in page.urls:
+            full = urljoin(BASE + path, link)
+            if full.startswith(REPO + "/blob/main/"):
+                target = ROOT / full.split("/blob/main/")[1].split("#")[0]
+            elif full.startswith(BASE):
+                relative = urlsplit(full[len(BASE):])
+                if relative.fragment and relative.fragment not in pages[relative.path].ids:
+                    raise ValueError(f"Broken anchor {full}")
+                target = OUT / relative.path
+                if target.is_dir():
+                    target = target / "index.html"
+            elif full.startswith(REPO) or full == "https://www.dictionary.com/browse/hocket":
+                continue
+            else:
+                raise ValueError(f"Unexpected URL {full}")
+            if not target.is_file():
+                raise ValueError(f"Missing link target {full}")
+
+
+def build():
+    (OUT / "data").mkdir(parents=True, exist_ok=True)
+    for name in DATA:
+        shutil.copyfile(ROOT / "docs" / name, OUT / "data" / name)
+    shutil.copytree(SITE / "assets", OUT / "assets", dirs_exist_ok=True, ignore=shutil.ignore_patterns(".*"))
+    # Refresh references when assets change, even under a cached project URL.
+    versions = {}
+    for filename in ("mark.svg", "share.jpg", "site.css", "site.js"):
+        digest = hashlib.sha256((OUT / "assets" / filename).read_bytes()).hexdigest()
+        versions["assets/" + filename] = "assets/" + filename + "?v=" + digest[:10]
+    pages = {}
+    for path, (name, title, description) in PAGES.items():
+        root = "../" if path else "./"
+        nav = []
+        for dest, label in [("", "Overview"), ("#architecture", "How it works"),
+                            ("benchmarks/", "Benchmarks"), ("docs/", "Docs")]:
+            active = ' aria-current="page"' if dest == path else ""
+            nav.append(f'<a href="{root}{dest}"{active}>{label}</a>')
+        content = render(name + ".html", setup=render("setup.html"), **(results() if name != "docs" else {}))
+        url = BASE + path
+        html = render("layout.html", content=content, nav="\n".join(nav), root=root, url=url,
+                      title=title, description=description, schema=schema(name, title, description, url))
+        for asset, version in versions.items():
+            html = html.replace(asset, version)
+        page = Links()
+        page.feed(html)
+        page.close()
+        if "{{" in html or page.headings != 1 or f'rel="canonical" href="{url}"' not in html:
+            raise ValueError(f"Check template and metadata for {name}")
+        pages[path] = page
+        (OUT / path).mkdir(exist_ok=True)
+        (OUT / path / "index.html").write_text(html, encoding="utf-8")
+    sitemap = ET.Element("urlset", xmlns="http://www.sitemaps.org/schemas/sitemap/0.9")
+    for path in PAGES:
+        ET.SubElement(ET.SubElement(sitemap, "url"), "loc").text = BASE + path
+    ET.ElementTree(sitemap).write(OUT / "sitemap.xml", encoding="utf-8", xml_declaration=True)
+    (OUT / "llms.txt").write_text(render("llms.txt"), encoding="utf-8")
+    check(pages)
+    for svg in (OUT / "assets").glob("*.svg"):
+        ET.parse(svg)
+    print(f"Built and checked {len(pages)} pages in {OUT}")
+
+
+if __name__ == "__main__":
+    build()

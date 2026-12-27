@@ -1,0 +1,90 @@
+<div class="wrap subpage">
+  <div class="eyebrow">Documentation</div>
+  <h1>Run a coding agent task</h1>
+  <p class="lead">Hocket runs shell commands on the same host as your repository. Your client decides what to do next, and the daemon handles queuing, checkout, execution and cleanup.</p>
+  <div class="columns">
+    <aside aria-label="Guide sections">
+      <a href="#install">Install and run</a>
+      <a href="#logs">Read logs</a>
+      <a href="#clients">Python and Web SDKs</a>
+      <a href="#scheduling">Scheduling</a>
+      <a href="#limits">Operating limits</a>
+      <a href="#reference">Reference</a>
+    </aside>
+    <div class="article">
+      <section id="install">
+        <h2>Install and run</h2>
+        <p>On macOS or Linux, install stable Rust with Cargo, a C compiler for bundled SQLite, and Git. Run these commands on a trusted machine. The daemon listens on <code>127.0.0.1:8787</code> by default and has no authentication.</p>
+        {{setup}}
+      </section>
+      <section id="logs">
+        <h2>Read the command output</h2>
+        <p>With <code>--wait</code>, the CLI prints the submission response followed by the final task record. Both have the same <code>id</code>. Use it to fetch logs after cleanup. Keep the daemon running and replace <code>TASK_ID</code> below with that id.</p>
+        <div class="codebox">
+          <div class="bar">{{icon:terminal}} Terminal 2</div>
+          <pre><code>id=TASK_ID
+./target/debug/hocket status "$id"
+curl -fsS "http://127.0.0.1:8787/v1/tasks/$id/logs/stdout"</code></pre>
+        </div>
+        <p>For the example above, stdout contains the most recent commit’s short hash and subject. Use a commit ID as <code>base_ref</code> when the revision must stay fixed.</p>
+      </section>
+      <section id="clients">
+        <h2>Python and Web SDKs</h2>
+        <h3>Submit a task with Python</h3>
+        <p>Use Python 3.11 or newer in a virtual environment. From the Hocket directory, run <code>python -m pip install ./sdk/python</code>. Leave the daemon running and execute this script from the same directory.</p>
+        <div class="codebox">
+          <div class="bar">Python</div>
+          <pre><code>import asyncio
+import os
+from hocket import AsyncHocketClient
+
+async def main():
+    async with AsyncHocketClient() as client:
+        task = await client.create_task({
+            "repo": os.getcwd(),
+            "base_ref": "HEAD",
+            "commands": ["git log -1 --oneline"],
+            "llm_provider": "mock",
+            "llm_wait_ms": 0,
+            "keep_worktree": False,
+        })
+        print(task["id"])
+
+asyncio.run(main())</code></pre>
+        </div>
+        <p>For a full read, edit and test cycle, try the <a href="{{repo}}/blob/main/sdk/python/README.md#repair-a-local-fixture-offline">eight-repair offline example</a>.</p>
+        <h3>Follow a task in the browser</h3>
+        <p>The Web SDK includes a local JavaScript example. From the repository root with Node.js 22+ and npm installed, start the example and open the loopback URL it prints.</p>
+        <div class="codebox">
+          <div class="bar">{{icon:terminal}} Web SDK</div>
+          <pre><code>cargo build --locked -p hocketd
+cd sdk/web
+npm run example</code></pre>
+        </div>
+        <p>Choose <strong>Run task</strong> to see a mock wait and read stdout. The example starts a local daemon and proxies requests on the same origin. See the <a href="{{repo}}/blob/main/sdk/web/README.md">Web SDK guide</a> for installation and event streaming.</p>
+      </section>
+      <section id="scheduling">
+        <h2>How many tasks can run together?</h2>
+        <p>A running command needs one CPU slot and one I/O slot. With the default four CPU and two I/O slots, at most two tasks run commands concurrently. Queued tasks hold neither slot. Run <code>./target/debug/hocket metrics</code> to see current usage.</p>
+        <h3>When an agent needs a model reply</h3>
+        <p>Save the first task’s output, call your model from the client, then submit a second task with the context it needs. That frees both slots during the wait. A model request made inside a shell command holds both slots. The built-in <code>--llm-wait-ms</code> step simulates a wait after commands finish.</p>
+        <p>Each submission gets a fresh checkout by default. Export patches you need before cleanup. To inspect files in place, set <code>keep_worktree</code> and plan to clean up later.</p>
+        <p><a href="{{root}}benchmarks/">See how slot counts affected backlog {{icon:arrow}}</a></p>
+      </section>
+      <section id="limits">
+        <h2>Operating limits</h2>
+        <p>Use Hocket with trusted clients and repositories on a trusted host. Worktrees separate file changes. Commands still run as the daemon user with access to the host. There is no sandbox, authentication or hard CPU or memory cap.</p>
+        <p>Failed commands can leave checkouts for inspection. Use <code>--database</code> for task history and retry keys across restarts. Inspect interrupted work for side effects before retrying.</p>
+      </section>
+      <section id="reference">
+        <h2>Reference</h2>
+        <ul class="refs">
+          <li><a href="{{docs}}reference.md">CLI flags, HTTP API and MCP {{icon:out}}</a></li>
+          <li><a href="{{repo}}/blob/main/openapi.json">OpenAPI 3.1 contract {{icon:out}}</a></li>
+          <li><a href="{{docs}}architecture.md">Task lifecycle and storage {{icon:out}}</a></li>
+          <li><a href="{{docs}}limitations.md">Known limitations {{icon:out}}</a></li>
+        </ul>
+      </section>
+    </div>
+  </div>
+</div>

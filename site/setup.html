@@ -1,0 +1,14 @@
+<div class="codebox">
+  <div class="bar">{{icon:terminal}} Terminal 1 · Start the daemon</div>
+  <pre><code>git clone https://github.com/yorkiemakoto/hocket.git
+cd hocket
+cargo build --locked -p hocketd -p hocket-cli
+umask 077
+RUST_LOG=info ./target/debug/hocketd</code></pre>
+</div>
+<div class="codebox">
+  <div class="bar">{{icon:terminal}} Terminal 2 · From the hocket directory</div>
+  <pre><code>./target/debug/hocket submit --repo . \
+  --command 'git log -1 --oneline' --wait</code></pre>
+</div>
+<p class="note">Wait for <code>hocketd listening</code> before submitting. Look for <code>completed</code> in the task status. Stop the daemon with Ctrl+C.</p>
