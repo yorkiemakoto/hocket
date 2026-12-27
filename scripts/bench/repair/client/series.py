@@ -16,6 +16,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import pairing
+import verify
 from measure import ENV, EXAMPLES, ROOT, installed, require
 
 
@@ -36,6 +37,32 @@ def cases(mode):
         return [[a, 1024, s, 4] for s, order in enumerate(("APGgpa", "pgaAGP", "GaPpAg"), 1)
                 for a in order]+[[a, 128, 0, 16] for a in "GAag"]
     return [["G", 8, 0, 4]]
+
+
+def run_cell(cmd, case, paired, folder):
+    """Never infer how far a child got from an absent or unreadable reply."""
+    try:
+        raw = subprocess.check_output(cmd, env=ENV)
+    except (OSError, subprocess.CalledProcessError) as error:
+        return dict(case=case, outcome="child-error", missing_report=type(error).__name__,
+                    returncode=getattr(error, "returncode", None))
+    try:
+        data = json.loads(raw)
+        require(data["case"] == case and isinstance(data["outcome"], str)
+                and isinstance(data["rows"], list) and "removed" in data
+                and "installed" in data and "keys" in data and "audit" in data, "invalid report")
+    except (ValueError, KeyError, TypeError) as error:
+        return dict(case=case, outcome="invalid-report", missing_report=type(error).__name__,
+                    sha256=hashlib.sha256(raw).hexdigest())
+    if paired and data["outcome"] == "complete":
+        try:
+            verify.check_paired(data, case, verify.source(), owners=True)
+            verify.exported(folder)
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+            # Keep the original evidence for inspection even if it fails verification.
+            return dict(case=case, outcome="invalid-evidence", missing_report=type(error).__name__,
+                        rejected_report=data)
+    return data
 
 
 def main():
@@ -99,7 +126,9 @@ def main():
 
     def save(state):
         meta["state"] = state
-        manifest.write_text(json.dumps(meta, indent=2)+"\n")
+        staging = manifest.with_suffix(".tmp")
+        staging.write_text(json.dumps(meta, indent=2)+"\n")
+        staging.replace(manifest)
 
     for j, case in enumerate(cases(args.mode)):
         name = f"cell-{j+1:02}.json.gz"
@@ -128,13 +157,16 @@ def main():
             require(hashlib.sha256(binary.read_bytes()).hexdigest() == args.runtime_sha256
                     and output("/usr/bin/git", "rev-parse", "HEAD") == meta["combination"]["driver_commit"]
                     and fingerprint() == meta["protocol"], "paired inputs changed during preflight")
+        meta["active"] = info
         save("running")
         print("Starting", name, *case, flush=True)
-        raw = subprocess.check_output([sys.executable, "-I", "-B", str(HERE/"measure.py"),
-            json.dumps(case), str(folder), str(binary), payload], env=ENV)
+        cmd = [sys.executable, "-I", "-B", str(HERE/"measure.py"),
+               json.dumps(case), str(folder), str(binary), payload]
+        data = run_cell(cmd, case, paired, folder)
         info["end"] = time.time_ns()
+        raw = json.dumps(data, separators=(",", ":")).encode()
         (folder/name).write_bytes(gzip.compress(raw, mtime=0))
-        data = json.loads(raw)
+        del meta["active"]
         info["outcome"] = data["outcome"]
         meta["order"].append(info)
         # A failed real Git task disqualifies auto. Leave the independently

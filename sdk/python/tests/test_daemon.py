@@ -195,16 +195,15 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
         if returncode != 0:
             try:
                 page = await self.client.list_tasks()
-            except Exception as exc:
-                # Preserve the original exit and output if the daemon died.
-                output += f"\nStatus readback failed: {type(exc).__name__}".encode()
-            else:
                 details = {
                     task["id"]: task["status"]
                     for task in page["items"]
                     if task["status"]["state"] != "completed"
                 }
                 output += f"\nDaemon statuses: {details!r}".encode()
+            except Exception as exc:
+                # Missing or malformed responses must preserve the original failure.
+                output += f"\nStatus readback failed: {type(exc).__name__}".encode()
         self.assertEqual(returncode, 0, output)
 
     async def test_submitter_diagnostic_preserves_failure(self) -> None:
@@ -223,6 +222,12 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Accepted", message)
         self.assertIn(error, message)
         self.assertIn("leases", message)
+        with patch.object(self.client, "list_tasks", return_value={"items": [{"id": task_id}]}):
+            with self.assertRaises(AssertionError) as malformed:
+                await self.assert_submitter_exit(23, output)
+        self.assertIn("23 != 0", str(malformed.exception))
+        self.assertIn("Accepted", str(malformed.exception))
+        self.assertIn("KeyError", str(malformed.exception))
         with patch.object(self.client, "list_tasks", side_effect=ConnectionError):
             with self.assertRaises(AssertionError) as unavailable:
                 await self.assert_submitter_exit(1, output)
@@ -249,6 +254,11 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
         label, *accepted = output.splitlines()[0].decode().split()
         self.assertEqual(label, "Accepted")
         self.assertCountEqual(accepted, [task["id"] for task in completed])
+        if script == "fair_submit.py":
+            printed = [line.split()[0] for line in output.decode().splitlines()[1:]]
+            self.assertCountEqual(printed, accepted)
+        self.assertFalse(any((self.repo / ".git/worktrees").glob("*")))
+        self.assertFalse(any((self.repo.parent / "worktrees/.hocket-owners").glob("*")))
         for task in completed:
             self.assertIsNone(task["status"]["error"])
             self.assertEqual(

@@ -16,7 +16,8 @@ from audit import FIXTURE, check, delays, digest, exports, percentile, source
 REJECTED = "1ee6477d88f715d541a0c5fa8543dcb0164fe844d36f21e91a3533c6c76a50fe"
 PILOT = "73f09f2ce812834f07346cffa76ad2bac118280d958e90c146740bafd1a37e18"
 CODE = "9a5235e8d78a136c0464550cf86b80135a985ddb11ed264b2fbe309ba4316e4e"
-CURRENT = "6d7721791f879e76b850bca098977764b1a55b2d3526c4fac94312388a5f15e9"
+CURRENT = "abea81959d2cf0c477014bc4c1ee352c40cb308671645f3f5849eaaa0158ecee"
+WIRED = "6d7721791f879e76b850bca098977764b1a55b2d3526c4fac94312388a5f15e9"
 STOP_REVISION = "f06bd07674da1adc97c2e0c61aba5b1ccb59f67252ab6cc05b14395d63ee5e69"
 DECISION = "1f817e0021dc08dbf5c05f20a69bb74d3e8059de49aee1605b588890ef0e76ca"
 CROSSOVER = "ddcf19934c59a2477722ebd07b83142b9ba462b8f0adaa3a967f9aeedd830571"
@@ -37,10 +38,10 @@ def inputs(meta):
           "measurement source or protocol changed")
     allowed = {"example": (REJECTED, PILOT, CODE), "full": (CODE,), "pilot": (PILOT, CODE)}
     if meta["mode"] in pairing.MODES:
-        check(meta["protocol"] == CURRENT, "wrong paired driver")
+        check(meta["protocol"] in (CURRENT, WIRED), "wrong paired driver")
         pairing.validate_build(meta)
     else:
-        check(meta["protocol"] in (*allowed[meta["mode"]], STOP_REVISION, CURRENT),
+        check(meta["protocol"] in (*allowed[meta["mode"]], STOP_REVISION, WIRED, CURRENT),
               "wrong series revision")
     sdk = {p.name: digest(p.read_bytes()) for p in (ROOT/"sdk/python/src/hocket").glob("*.py")}
     if meta["protocol"] in (PILOT, REJECTED):
@@ -140,7 +141,22 @@ def partial_clocks(row, sdk):
                  ("send", "start"), ("start", "exit"), ("exit", "done")):
         precedes(a, b)
     if not sdk:
-        precedes("ack", "done")
+        for a, b in (("ack", "slot"), ("slot", "start"), ("exit", "cleanup"),
+                     ("cleanup", "done"), ("exit", "suspend"), ("suspend", "on"), ("on", "off")):
+            precedes(a, b)
+        if row["send"] is not None:
+            check(row["dispatch"] == row["send"] == row["ack"], "native dispatch")
+        if row["suspend"] is not None:
+            check(row["kind"] == "read", "native suspension")
+            precedes("suspend", "release")
+            precedes("release", "on")
+            precedes("off", "cleanup")
+        elif row["release"] is not None:
+            for field in ("dispatch", "slot", "start", "exit", "cleanup", "done"):
+                if row[field] is not None:
+                    precedes(field, "release")
+        if row["done"] is not None:
+            check((row["kind"] == "read") == (row["suspend"] is not None), "native wait")
         return
     for a, b in (("ack", "watch"), ("watch", "headers"), ("headers", "first"),
                  ("first", "terminal"), ("headers", "closed"), ("closed", "done"),
@@ -157,7 +173,11 @@ def partial_clocks(row, sdk):
         precedes("exit", "terminal")
     if row["suspend"] is not None:
         check(row["kind"] == "read" and row["release"] == row["suspend"], "invalid suspension")
-        precedes("suspend", "terminal")
+        for field in ("start", "exit"):
+            if row[field] is not None:
+                precedes(field, "suspend")
+        for field in ("terminal", "close_attempt", "closed"):
+            precedes("suspend", field)
     # Unlike headers, a first event or terminal may never arrive. A read
     # that already released its ticket on suspension can keep observing.
     last = "terminal" if row["terminal"] is not None else "first"
@@ -382,6 +402,29 @@ def validate(data, case, history):
     return records
 
 
+def check_paired(data, case, history, *, owners):
+    rows = validate(data, case, history)
+    check(data["audit"]["registrations_clear"] is True, "residual registration")
+    if owners:
+        check(data["audit"]["owners_clear"] is True, "residual ownership")
+    return rows
+
+
+def unknown_loss(data, case):
+    # No reliable child reply. Latencies still have their full denominators,
+    # but absence of evidence cannot establish any delivery or cleanup count.
+    record = loss(dict(outcome=data["outcome"]), case)
+    for scope in ("stages", "short"):
+        for k in record[scope]:
+            if k != "planned":
+                record[scope][k] = None
+    for k in ("repairs", "first_missing", "failed", "cancelled", "invalid_completed",
+              "failures", "missing", "incomplete", "late", "unconfirmed_closes", "after_failure"):
+        record[k] = None
+    record["missing_report"] = data["missing_report"]
+    return record
+
+
 def check_auto_stop(data, record):
     check(data["outcome"] == "ValueError" and record["failures"] and
           record["diagnostics"], "wrong auto stop")
@@ -425,14 +468,25 @@ def verify(folder, prior=None):
         data = json.loads(gzip.decompress((folder/name).read_bytes()))
         check(entry["case"] == sequence[j] and last <= entry["start"] < entry["end"]
               and entry["free"] >= 10*1024**3 and entry["load"] <= 8 and
-              data["installed"] == meta["installed"] and data["outcome"] == entry["outcome"],
+              data["case"] == entry["case"] and data["outcome"] == entry["outcome"],
               "order, resources or environment")
         last = entry["end"]
-        check(data["keys"] == (CURRENT_FIELDS if meta["protocol"] in (CURRENT, STOP_REVISION) else FIELDS),
+        if "missing_report" in data:
+            check(meta["protocol"] == CURRENT and meta["state"] == "arm-stop"
+                  and j == len(meta["order"])-1 and data["outcome"] in
+                  ("child-error", "invalid-report", "invalid-evidence"), "invalid child stop")
+            losses.append(unknown_loss(data, sequence[j]))
+            last_stop = True
+            continue
+        check(data["installed"] == meta["installed"], "wrong SDK")
+        check(data["keys"] == (CURRENT_FIELDS if meta["protocol"] in (CURRENT, WIRED, STOP_REVISION) else FIELDS),
               "wrong fields for driver")
         if data["outcome"] != "complete":
-            check(data["case"] == sequence[j]
-                  and data["commit"] == FIXTURE and data["removed"] is True, rejected(data))
+            setup = (meta["protocol"] == CURRENT and data["outcome"] == "setup-error"
+                     and data.get("setup_error") and not data["rows"] and data["commit"] is None)
+            cleanup = meta["protocol"] == CURRENT and data.get("cleanup_error")
+            check(setup or (data["commit"] == FIXTURE and (data["removed"] is True or cleanup)),
+                  rejected(data))
             record = loss(data, sequence[j], history)
             losses.append(record)
             if name == meta.get("auto_stop"):
@@ -444,9 +498,10 @@ def verify(folder, prior=None):
                 last_stop = True
             continue
         try:
-            records = validate(data, sequence[j], history)
             if meta["mode"] in pairing.MODES:
-                check(data["audit"]["registrations_clear"] is True, "residual registration")
+                records = check_paired(data, sequence[j], history, owners=meta["protocol"] == CURRENT)
+            else:
+                records = validate(data, sequence[j], history)
         except (TypeError, KeyError, ValueError) as exc:
             raise ValueError(f"{name}: {exc}") from exc
         seen.append((data, records))
@@ -517,7 +572,11 @@ def main():
         if not paired:
             print("The frozen Unsent column counts missing outer receipts. Here unsent counts missing sends.")
         for item in meta["losses"]:
-            print(*item["case"], item["outcome"], "permits sent after failure", item["after_failure"])
+            if "missing_report" in item:
+                print(*item["case"], item["outcome"], item["missing_report"],
+                      "delivery, outcomes and cleanup unknown")
+            else:
+                print(*item["case"], item["outcome"], "permits sent after failure", item["after_failure"])
             if item["unconfirmed_closes"] is not None:
                 print(" ", *(f"{k}={item[k]}" for k in
                               ("failed", "cancelled", "invalid_completed", "unconfirmed_closes")))

@@ -123,6 +123,24 @@ class ClientEvidence(unittest.TestCase):
         self.assertEqual(result["failures"], 0)
         self.assertEqual(result["stages"]["unresolved"], 1)
 
+    def test_partial_suspend_and_native_clocks(self):
+        for edits in (dict(start=9, exit=10, suspend=7, release=7),
+                      dict(state=None, terminal=None, clear=None, suspend=15, release=15)):
+            data = self.partial(**edits)
+            with self.assertRaisesRegex(ValueError, "clock order"):
+                audit.loss(data, data["case"])
+        for arm in ("A", "D"):
+            case = [arm, *self.local["case"][1:]]
+            self.assertEqual(audit.loss(self.local, case, self.history)["repairs"], 128)
+            for kind, field, value in (("fix", "slot", None), ("fix", "cleanup", None),
+                                       ("fix", "release", 0), ("read", "release", 0),
+                                       ("read", "suspend", None)):
+                data = copy.deepcopy(self.local)
+                row = next(r for r in data["rows"] if r[0] == kind)
+                row[data["keys"].index(field)] = value
+                with self.subTest(arm=arm, field=field), self.assertRaises(ValueError):
+                    audit.loss(data, case, self.history)
+
     def test_invalid_completed_and_bad_exports_get_no_credit(self):
         for clear in (True, False):
             data = self.partial(state="completed", clear=clear)

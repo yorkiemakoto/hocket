@@ -132,12 +132,20 @@ def table(meta, records):
                 "Git 0 permit / success|Timed planned|Timed actual|<1 s planned / actual|Digest <1 s|Last s")
         for d in meta["losses"]:
             path, n, seed, w = d["case"]
+            if "missing_report" in d:
+                row(f"{title(path)} · {seed} · W{w}", d["outcome"], f"?/{n}",
+                    "?", "?", "? / ?", "?", "? / —", triple(d["timed"]), triple(d["actual"]),
+                    fraction(d["timed"])+" · "+fraction(d["actual"]), fraction(d["digest"]), "—")
+                continue
             row(f"{title(path)} · {seed} · W{w}", d["outcome"], f"{d['repairs']}/{n}",
                 d["first_missing"], d["failures"], f"{d['missing']} / {d['incomplete']}", d["late"],
                 f"{d['permit'] or '—'} / {fmt(d['zero'])}", triple(d["timed"]), triple(d["actual"]),
                 fraction(d["timed"])+" · "+fraction(d["actual"]), fraction(d["digest"]), fmt(d["last"],1e6))
         out.extend(["", "No retry. The cause of a failure is unknown unless a category is recorded."])
         for d in meta["losses"]:
+            if "missing_report" in d:
+                out.extend(["", f"Unusable child report ({d['missing_report']}). "
+                            "Delivery, outcomes and cleanup are unknown (?). No success credit."])
             for receipt, hints in d["diagnostics"].items():
                 out.extend(["", f"Receipt {receipt} matched " + ", ".join(hints)+"."])
         if paired:
@@ -148,6 +156,10 @@ def table(meta, records):
                     "completed|No send / sent without ACK|ACK without terminal / missing close|Repairs/s")
             for d in meta["losses"]:
                 path, n, seed, w = d["case"]
+                if "missing_report" in d:
+                    row(f"{title(path)} · {seed} · W{w}", *(triple(d[key]) for key in
+                        ("entry", "actual_entry", "busy", "busy_actual")), "?", "?", "?", "—")
+                    continue
                 stages = d["stages"]
                 remote = ("—" if stages["unresolved"] is None else
                           f"{stages['unresolved']} / {d['unconfirmed_closes']}")

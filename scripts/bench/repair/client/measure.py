@@ -23,7 +23,7 @@ EXAMPLES = ROOT/"sdk/python/examples"
 sys.path[:0] = [str(EXAMPLES), str(HERE.parent/"fair")]
 from repair_executor import RepairExecutor
 from trial import Trial
-from protocol import replay, require
+from protocol import require
 from run import ENV, clock
 import run
 
@@ -49,6 +49,17 @@ def installed():
     packages = ("hocket-sdk", "httpx", "httpx-sse", "httpcore", "anyio", "h11",
                 "certifi", "idna", "typing-extensions")
     return dict(files=files, versions={name: metadata.version(name) for name in packages})
+
+
+def replay(folder, i, expected):
+    """Validate every input, including tasks outside the two exported examples."""
+    request, answer, _, _ = expected[i%2]
+    raw = (folder/f"{i}.request").read_bytes()
+    require(len(raw) <= 1024, "oversize request")
+    actual = json.loads(raw)
+    require(actual == request and all(type(v) is int for v in actual["failure"]),
+            "request or failing test mismatch")
+    (folder/f"{i}.answer").write_text(answer)
 
 
 def schedule(n):
@@ -199,8 +210,9 @@ class Cell(Trial):
             row["delay_ms"] = self.waits[i]
         elif kind == "fix":
             _, _, patch, report = self.expected[i%2]
-            require((self.files/f"{i}.patch").read_text() == patch and
-                    json.loads((self.files/f"{i}.report").read_bytes()) == report, "export")
+            actual = json.loads((self.files/f"{i}.report").read_bytes())
+            require((self.files/f"{i}.patch").read_text() == patch and actual == report and
+                    all(type(actual[k]) is int for k in ("passed", "failed")), "export")
             row["export"] = i%2
         row.update(ok=True, done=self.us())
         self.retire(None, row)
@@ -331,6 +343,8 @@ class Cell(Trial):
             self.audit["registrations_clear"] = not any(
                 (self.root/"fixture/.git/worktrees").glob("*"))
             require(self.audit["registrations_clear"], "worktree registration left behind")
+            self.audit["owners_clear"] = not any((self.trees/".hocket-owners").glob("*"))
+            require(self.audit["owners_clear"], "ownership record left behind")
             for i in (0, 1):
                 for ext in ("request", "answer", "report", "patch"):
                     name = f"{i}.{ext}"
@@ -391,30 +405,40 @@ class GitCell(Cell):
 
 
 async def child(case, output, binary, payload):
-    with tempfile.TemporaryDirectory(prefix="hocket-sdk-") as tmp:
-        root = Path(tmp).resolve()
-        factory = GitCell if case[0].upper() == "D" else Cell
-        cell = factory(root, case, payload)
-        outcome = "complete"
-        try:
-            await cell.measure(binary, output)
-        except (Exception, asyncio.CancelledError) as error:
-            # Exception text, paths, daemon IDs and log contents are not published.
-            outcome = "host-stop" if str(error) == "host guard" else type(error).__name__
+    root = cell = None
+    result = dict(case=case, commit=None, keys=STAGES, rows=[], installed=installed(),
+                  audit={}, removed=None, outcome="complete")
+    try:
+        with tempfile.TemporaryDirectory(prefix="hocket-sdk-") as tmp:
+            root = Path(tmp).resolve()
+            factory = GitCell if case[0].upper() == "D" else Cell
+            cell = factory(root, case, payload)
+            try:
+                await cell.measure(binary, output)
+            except (Exception, asyncio.CancelledError) as error:
+                result["outcome"] = "host-stop" if str(error) == "host guard" else type(error).__name__
+    except Exception as error:
+        # No task can have been sent until the constructor returns. Keep a
+        # cleanup exception separate from a preceding command failure.
+        phase = "setup" if cell is None else "cleanup"
+        result[phase+"_error"] = type(error).__name__
+        if result["outcome"] == "complete":
+            result["outcome"] = phase+"-error"
+    if root is not None:
+        result["removed"] = not root.exists()
+    if cell is not None:
         if cell.process is not None:
             cell.audit["daemon_exit"] = cell.process.returncode
             cell.audit["unconfirmed_closes"] = sum(
                 "headers" in r and "closed" not in r for r in cell.rows.values())
-        result = dict(case=case, commit=cell.commit, outcome=outcome, keys=STAGES,
-                      rows=[[r.get(k) for k in STAGES] for r in cell.rows.values()],
+        result.update(commit=cell.commit, rows=[[r.get(k) for k in STAGES] for r in cell.rows.values()],
                       samples=cell.samples, sample_keys=SAMPLES, peak_live=cell.peak_live,
-                      audit=cell.audit, installed=installed())
-    result["removed"] = not root.exists()
-    if outcome != "complete":
-        result["diagnostics"] = {str(r["receipt"]): r["reason"] for r in cell.rows.values()
-                                 if "reason" in r}
-    if hasattr(cell, "origin"):
-        result["removed_us"] = cell.us()
+                      audit=cell.audit)
+        if result["outcome"] != "complete":
+            result["diagnostics"] = {str(r["receipt"]): r["reason"] for r in cell.rows.values()
+                                     if "reason" in r}
+        if hasattr(cell, "origin") and result["removed"]:
+            result["removed_us"] = cell.us()
     return result
 
 

@@ -5,6 +5,7 @@ import io
 import json
 import math
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -61,7 +62,15 @@ class Pairing(unittest.TestCase):
             self.assertEqual(pool["v"]["busy"], [w]*300)
             self.assertIn(f"W{w}", pool["label"])
 
+    def test_missing_child_reply_preserves_unknowns_and_suffix(self):
+        for failure in (OSError(), subprocess.CalledProcessError(1, []), b"not json", b"{}"):
+            with self.subTest(failure=failure):
+                self.exercise_stop(failure)
+
     def test_paired_auto_error_aborts_every_backend(self):
+        self.exercise_stop()
+
+    def exercise_stop(self, failure=None):
         # Adapt one archived control in memory to supply a complete prefix.
         # The next cell is synthetic, with one ACK and an invalid completion.
         archive = verify.ROOT/"docs/repair-client"
@@ -79,6 +88,12 @@ class Pairing(unittest.TestCase):
                 return ""
             case = json.loads(cmd[4])
             observed.append(case)
+            active = json.loads((Path(cmd[5])/"series.json").read_bytes())["active"]
+            self.assertEqual(active["case"], case)
+            if isinstance(failure, Exception):
+                raise failure
+            if failure is not None:
+                return failure
             if case[0] == "A":
                 with gzip.open(archive/"cell-01.json.gz") as f:
                     data = json.load(f)
@@ -86,7 +101,7 @@ class Pairing(unittest.TestCase):
                 data["keys"] = verify.CURRENT_FIELDS
                 for r in data["rows"]:
                     r.append(None)
-                data["audit"].update(live_after_join=0, registrations_clear=True)
+                data["audit"].update(live_after_join=0, registrations_clear=True, owners_clear=True)
                 for f in archive.iterdir():
                     if f.name.startswith(("0.", "1.")):
                         shutil.copyfile(f, Path(cmd[5])/f.name)
@@ -117,11 +132,25 @@ class Pairing(unittest.TestCase):
                                  ("shutil.disk_usage", SimpleNamespace(free=20*1024**3))):
                 stack.enter_context(patch("series."+name, return_value=result))
             stack.enter_context(patch("series.subprocess.check_output", side_effect=process))
-            with self.assertRaisesRegex(SystemExit, "cell-02"), contextlib.redirect_stdout(io.StringIO()):
+            name = "cell-02" if failure is None else "cell-01"
+            with self.assertRaisesRegex(SystemExit, name), contextlib.redirect_stdout(io.StringIO()):
                 series.main()
-            self.assertEqual(len(observed), 2)
             meta, complete = verify.verify(target)
             self.assertEqual(meta["state"], "arm-stop")
+            if failure is not None:
+                self.assertEqual(len(observed), 1)
+                self.assertFalse(complete)
+                unknown, *suffix = meta["losses"]
+                self.assertEqual(unknown["stages"]["planned"], 2249)
+                self.assertIsNone(unknown["stages"]["sent"])
+                self.assertIsNone(unknown["stages"]["unsent"])
+                self.assertIsNone(unknown["repairs"])
+                self.assertEqual(unknown["busy"], [math.inf]*160)
+                self.assertEqual(len(suffix), 35)
+                self.assertTrue(all(d["stages"]["unsent"] == 2249 for d in suffix))
+                self.assertIn("cleanup are unknown", table(meta, complete))
+                return
+            self.assertEqual(len(observed), 2)
             self.assertEqual(len(complete), 1)
             failure, *suffix = meta["losses"]
             self.assertEqual(failure["invalid_completed"], 1)

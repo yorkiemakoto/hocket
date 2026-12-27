@@ -1,6 +1,8 @@
 """Deterministic, offline single-loop schedules with the actual SDK queues."""
 import asyncio
 import itertools
+import json
+import tempfile
 import sys
 import types
 import unittest
@@ -77,6 +79,71 @@ class Client:
 
 
 class Dispatch(unittest.IsolatedAsyncioTestCase):
+    def test_unexported_repairs_require_integer_counts(self):
+        cell = Cell.__new__(Cell)
+        cell.expected = [measure.run.artifacts(i) for i in (0, 1)]
+        cell.waits = [100]*3
+        cell.us = lambda: 100
+        cell.stopped = lambda: True
+        request, answer, diff, report = cell.expected[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            cell.files = root = Path(tmp)
+            (root/"2.patch").write_text(diff)
+            for kind, ext, value in [
+                ("read", "request", dict(request, failure=[5000, False, 499])),
+                ("fix", "report", dict(report, passed=3.0)),
+                ("fix", "report", dict(report, failed=False)),
+            ]:
+                (root/f"2.{ext}").write_text(json.dumps(value))
+                row = dict(kind=kind, id=2)
+                with self.assertRaises(ValueError):
+                    cell.terminal(row)
+                self.assertNotIn("done", row)
+                self.assertNotIn("export", row)
+                self.assertFalse((root/"2.answer").exists())
+            for kind, ext, value in [("read", "request", request), ("fix", "report", report)]:
+                (root/f"2.{ext}").write_text(json.dumps(value))
+                row = dict(kind=kind, id=2)
+                cell.terminal(row)
+                self.assertTrue(row["ok"])
+            self.assertEqual((root/"2.answer").read_text(), answer)
+            self.assertEqual(row["export"], 0)
+
+    async def test_fixture_setup_error_retains_cleanup(self):
+        with patch.object(measure, "installed", return_value={}), \
+             patch.object(measure.run, "fixture", side_effect=OSError("private")):
+            result = await measure.child(["A", 8, 0, 4], None, None, None)
+        self.assertEqual(result["outcome"], "setup-error")
+        self.assertEqual(result["setup_error"], "OSError")
+        self.assertEqual(result["rows"], [])
+        self.assertTrue(result["removed"])
+        self.assertNotIn("private", str(result))
+
+    async def test_cleanup_failure_preserves_original_observations(self):
+        class BrokenRoot:
+            def __enter__(self):
+                return "."
+
+            def __exit__(self, *args):
+                raise OSError("cleanup")
+
+        async def fail(cell, binary, output):
+            cell.receipt("read", 0, 0, 0)
+            raise ValueError("failed")
+
+        cell = Cell.__new__(Cell)
+        cell.process, cell.peak_live, cell.commit = None, 0, "fixture"
+        cell.rows, cell.exits, cell.audit, cell.samples = {}, {}, {}, []
+        cell.us = lambda: 10
+        with patch.object(measure, "installed", return_value={}), \
+             patch.object(measure.tempfile, "TemporaryDirectory", return_value=BrokenRoot()), \
+             patch.object(measure, "Cell", return_value=cell), patch.object(Cell, "measure", fail):
+            result = await measure.child(["A", 8, 0, 4], None, None, None)
+        self.assertEqual(result["outcome"], "ValueError")
+        self.assertEqual(result["cleanup_error"], "OSError")
+        self.assertFalse(result["removed"])
+        self.assertEqual(len(result["rows"]), 1)
+
     def make(self, client, keys, queue=CallQueue, window=1):
         cell = Cell.__new__(Cell)
         cell.us = itertools.count().__next__
