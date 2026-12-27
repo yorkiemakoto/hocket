@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from hocket import AsyncHocketClient, HocketError, TaskSpec
 
@@ -188,6 +189,46 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(output.count(b"git log -1 --oneline completed"), 2)
         self.assertEqual(output.count(b"git rev-parse HEAD completed"), 8)
 
+    async def assert_submitter_exit(self, returncode: int | None, output: bytes) -> None:
+        # The examples print states only. Read the private fixture before
+        # teardown so a failed task's error and leases survive in CI.
+        if returncode != 0:
+            try:
+                page = await self.client.list_tasks()
+            except Exception as exc:
+                # Preserve the original exit and output if the daemon died.
+                output += f"\nStatus readback failed: {type(exc).__name__}".encode()
+            else:
+                details = {
+                    task["id"]: task["status"]
+                    for task in page["items"]
+                    if task["status"]["state"] != "completed"
+                }
+                output += f"\nDaemon statuses: {details!r}".encode()
+        self.assertEqual(returncode, 0, output)
+
+    async def test_submitter_diagnostic_preserves_failure(self) -> None:
+        created = await self.client.create_task({**self.spec, "commands": ["exit 7"]})
+        task_id = created["id"]
+        async with self.client.stream_task_events(task_id) as events:
+            failed = [task async for task in events][-1]
+        self.assertEqual(failed["status"]["state"], "failed")
+        error = failed["status"]["error"]
+        self.assertIsNotNone(error)
+        self.assertIn("command error", error)
+        output = f"Accepted {task_id}\n{task_id} failed\n".encode()
+        with self.assertRaises(AssertionError) as failure:
+            await self.assert_submitter_exit(1, output)
+        message = str(failure.exception)
+        self.assertIn("Accepted", message)
+        self.assertIn(error, message)
+        self.assertIn("leases", message)
+        with patch.object(self.client, "list_tasks", side_effect=ConnectionError):
+            with self.assertRaises(AssertionError) as unavailable:
+                await self.assert_submitter_exit(1, output)
+        self.assertIn("Accepted", str(unavailable.exception))
+        self.assertIn("ConnectionError", str(unavailable.exception))
+
     async def check_submitter(self, script: str) -> bytes:
         process = await asyncio.create_subprocess_exec(
             sys.executable,
@@ -201,9 +242,19 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
         )
         self.addAsyncCleanup(stop, process)
         output, _ = await asyncio.wait_for(process.communicate(), timeout=30)
-        self.assertEqual(process.returncode, 0, output)
+        await self.assert_submitter_exit(process.returncode, output)
         self.assertEqual(output.count(b" completed\n"), 10)
-        self.assertEqual(len((await self.client.list_tasks(state="completed"))["items"]), 10)
+        completed = (await self.client.list_tasks(state="completed"))["items"]
+        self.assertEqual(len(completed), 10)
+        label, *accepted = output.splitlines()[0].decode().split()
+        self.assertEqual(label, "Accepted")
+        self.assertCountEqual(accepted, [task["id"] for task in completed])
+        for task in completed:
+            self.assertIsNone(task["status"]["error"])
+            self.assertEqual(
+                task["status"]["leases"], {"cpu": False, "io": False, "llm_streams": []}
+            )
+            self.assertFalse((self.repo.parent / "worktrees" / task["id"]).exists())
         return output
 
     async def test_agent_script(self) -> None:
