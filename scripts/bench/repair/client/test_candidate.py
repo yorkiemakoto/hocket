@@ -137,3 +137,22 @@ class LockedInputs(unittest.TestCase):
         data["audit"]["owners_clear"] = False
         with self.assertRaises(ValueError):
             gates.validate_smoke(data, "C", folder)
+
+    def test_release_probe_evidence_cannot_replace_workflow_checks(self):
+        import candidate_audit as audit
+        audit.audit(audit.ROOT)
+        records = json.loads((audit.ROOT/"functional/series.json").read_bytes())["records"]
+        candidate = records[3]
+        _, installed = gates.inputs()
+        self.assertEqual(candidate["confirmed"], "gix")
+        for change in (dict(artifact=False), dict(cleanup=False), dict(terminal="failed"),
+                       dict(read_back=False), dict(cli_add=[0]), dict(create_events=None)):
+            with self.assertRaises(ValueError):
+                audit.functional(dict(candidate, **change), probe.workload("probe", 3), installed)
+
+    def test_no_full_entry_even_with_local_releases(self):
+        with patch.object(gates.sys, "argv", ["candidate.py", "full"]), \
+             patch.object(gates, "read_output") as command, self.assertRaises(SystemExit) as stop:
+            gates.main()
+        self.assertIn("No launch", str(stop.exception))
+        command.assert_not_called()
