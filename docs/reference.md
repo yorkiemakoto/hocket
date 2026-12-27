@@ -304,11 +304,17 @@ environments stay unchanged. With `user.useConfigOnly=true`, a task still
 needs its own configured identity to commit.
 
 Configured identities keep their usual precedence. A partial or explicitly
-empty identity, an explicit committer date (including `GIT_COMMITTER_DATE`)
-or an invalid `user.useConfigOnly` or `core.logAllRefUpdates` setting prevents
-Hocket from supplying the fallback. In those cases gix can still fail and
-`auto` can still retry via Git. Disabled reflogs stay disabled. `git-cli`
-always uses Git's own identity rules.
+empty identity or an explicit committer date (including `GIT_COMMITTER_DATE`)
+prevents Hocket from supplying the fallback. Disabled reflogs stay disabled.
+`git-cli` always uses Git's own identity rules.
+
+During creation, the gix backend checks every active `user.useConfigOnly`
+entry and the last effective `core.logAllRefUpdates` value in the source
+and linked worktree. A bare `useConfigOnly` means true. For
+`logAllRefUpdates`, supply a boolean or `always`. An explicit empty value
+means false. Numeric booleans must fit a signed 32-bit integer after
+`k`, `m` or `g` scaling. If a check fails, `auto` retries with native Git.
+If both backends fail, the task command never starts.
 
 To inspect `auto` creation attempts, run the daemon with
 `RUST_LOG=info,hocket_core::worktree=debug`. Each returning backend emits a

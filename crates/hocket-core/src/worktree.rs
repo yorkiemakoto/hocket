@@ -174,10 +174,11 @@ fn configure_worktree_reflog(
         return Ok(ControlFlow::Continue(options));
     }
 
-    // Conditional includes and worktree-local config can differ at the new
-    // detached HEAD. Only pay for a separate config read in those cases.
+    // Git reads both the source and the new detached worktree. Conditional
+    // includes and worktree-local config can give them different settings.
     let linked;
     let mut config = related.parent.config_snapshot();
+    let mut log_enabled = check_reflog_settings(config.plumbing())?;
     if config.plumbing().sections_by_name("includeIf").is_some()
         || config.boolean("extensions.worktreeConfig") == Some(true)
     {
@@ -189,15 +190,44 @@ fn configure_worktree_reflog(
                 .open_path_as_is(true),
         )?;
         config = linked.config_snapshot();
+        log_enabled = check_reflog_settings(config.plumbing())?;
     }
 
-    if needs_reflog_identity(config.plumbing()) {
+    if log_enabled && needs_reflog_identity(config.plumbing()) {
         return Ok(ControlFlow::Continue(options.config_overrides([
             "gitoxide.committer.nameFallback=Hocket",
             "gitoxide.committer.emailFallback=worktree@hocket.invalid",
         ])));
     }
     Ok(ControlFlow::Continue(options))
+}
+
+fn check_reflog_settings(config: &gix::config::File) -> gix::Result<bool> {
+    // Git parses every useConfigOnly occurrence, even when overridden. Both
+    // implicit true and explicit empty (false) are valid here.
+    for value in config.strings("user.useConfigOnly").unwrap_or_default() {
+        git_boolean(&value)?;
+    }
+    // The ref store reads just the effective logAllRefUpdates value and
+    // requires an argument. A missing key defaults to logging in a checkout.
+    match config.string_implicit("core.logAllRefUpdates") {
+        None => Ok(true),
+        Some(None) => gix::error::bail!("core.logAllRefUpdates needs a value"),
+        Some(Some(value)) if value.eq_ignore_ascii_case(b"always") => Ok(true),
+        Some(Some(value)) => git_boolean(&value),
+    }
+}
+
+fn git_boolean(value: &[u8]) -> gix::Result<bool> {
+    // gix Boolean accepts i64. Git requires a signed int after scaling
+    // k/m/g suffixes. Leave non-portable binary literals to native Git.
+    match value {
+        [b'0', b'b' | b'B', ..] | [b'+' | b'-', b'0', b'b' | b'B', ..] => {
+            gix::error::bail!("unsupported binary boolean")
+        }
+        [b'+' | b'-' | b'0'..=b'9', ..] => Ok(gix::config::Integer::from_bytes::<i32>(value)? != 0),
+        _ => Ok(gix::config::Boolean::try_from(gix::bstr::BStr::new(value))?.0),
+    }
 }
 
 fn needs_reflog_identity(config: &gix::config::File) -> bool {
@@ -215,21 +245,8 @@ fn needs_reflog_identity(config: &gix::config::File) -> bool {
         // current time for an invalid date that Git would reject.
         "gitoxide.commit.committerDate",
     ];
-    if keys
-        .into_iter()
-        .any(|key| config.string_implicit(key).is_some())
-    {
-        return false;
-    }
-
-    // No user identity is inferred, even with useConfigOnly. Leave invalid
-    // settings and disabled logs to the existing gix / CLI paths.
-    config.boolean("user.useConfigOnly").is_ok()
-        && !matches!(
-            gix::config::tree::Core::LOG_ALL_REF_UPDATES
-                .try_into_ref_updates(config.boolean("core.logAllRefUpdates")),
-            Err(_) | Ok(Some(gix::refs::store::WriteReflog::Disable))
-        )
+    keys.into_iter()
+        .all(|key| config.string_implicit(key).is_none())
 }
 
 // A task owns one immediate child of the canonical root. Check the parent

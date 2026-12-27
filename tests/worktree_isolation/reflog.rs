@@ -3,11 +3,14 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Barrier;
 
-use super::{build_worktree_backend, git, git_available, init_repo, registrations, WorktreeKind};
+use super::{
+    build_worktree_backend, git, git_available, init_repo, registrations, HarnessBuilder,
+    TaskState, WorktreeKind,
+};
 
 // Isolate Git and gix from the developer's identity without mutating the test runner.
-#[test]
-fn linked_head_identity() {
+#[tokio::test]
+async fn linked_head_identity() {
     const CHILD: &str = "HOCKET_REFLOG_TEST";
     if let Some(home) = std::env::var_os(CHILD) {
         let home = Path::new(&home);
@@ -18,6 +21,7 @@ fn linked_head_identity() {
         git(&repo, &["config", "--unset", "user.name"]);
         git(&repo, &["config", "--unset", "user.email"]);
         anonymous(&repo, &root, &trace);
+        boolean_settings(&repo, &trace).await;
         explicit_settings(&repo, &root, &trace);
         return;
     }
@@ -153,6 +157,74 @@ fn anonymous(repo: &Path, root: &Path, trace: &Path) {
     gix.remove(&path).unwrap();
 }
 
+// A non-Git command must not run just because gix can read the checkout.
+async fn boolean_settings(repo: &Path, trace: &Path) {
+    let h = HarnessBuilder::new().without_repo().build();
+    let config = repo.join(".git/config");
+    let original = fs::read_to_string(&config).unwrap();
+    let bad = repo.join(".git/bad.inc");
+    fs::write(&bad, "[user]\nuseConfigOnly = oops\n").unwrap();
+    for (settings, valid) in [
+        ("[user]\nuseConfigOnly = oops\nuseConfigOnly = true", false),
+        ("[user]\nuseConfigOnly = 2147483648", false),
+        ("[core]\nlogAllRefUpdates = 2147483648", false),
+        ("[user]\nuseConfigOnly = -2147483649", false),
+        ("[core]\nlogAllRefUpdates = 2g", false),
+        (
+            "[user]\nuseConfigOnly = oops\n[core]\nlogAllRefUpdates =",
+            false,
+        ),
+        ("[includeIf \"onbranch:main\"]\npath = bad.inc", false),
+        (
+            "[includeIf \"gitdir:**/.git/worktrees/**\"]\npath = bad.inc",
+            false,
+        ),
+        (
+            "[user]\nuseConfigOnly\nuseConfigOnly =\nuseConfigOnly = true",
+            true,
+        ),
+        (
+            "[user]\nuseConfigOnly = -2147483648\nuseConfigOnly = 2147483647",
+            true,
+        ),
+        (
+            "[core]\nlogAllRefUpdates = oops\nlogAllRefUpdates = -2G",
+            true,
+        ),
+    ] {
+        let contents = format!("{original}\n{settings}\n");
+        fs::write(&config, &contents).unwrap();
+        fs::write(trace, "").unwrap();
+        let mut spec = h.spec(&[r#"echo ran > "$HOME/ran""#], 0);
+        spec.repo = repo.to_owned();
+        let id = h.submit_spec(spec);
+        let state = if valid {
+            TaskState::Completed
+        } else {
+            TaskState::Failed
+        };
+        let task = h.wait(&id, state).await;
+        let marker = h.outputs_root.join(&id).join("home/ran");
+        assert_eq!(marker.exists(), valid, "{settings}");
+        if valid {
+            assert!(fs::read(trace).unwrap().is_empty(), "{settings}");
+        } else {
+            assert!(
+                task.error.unwrap().contains("fallback failed"),
+                "{settings}"
+            );
+        }
+        assert!(!h.worktrees_root.join(&id).exists());
+        assert!(!h.worktrees_root.join(".hocket-owners").join(&id).exists());
+        assert!(registrations(repo).is_empty());
+        assert_eq!(fs::read_to_string(&config).unwrap(), contents);
+    }
+    h.shutdown().await;
+    fs::remove_file(bad).unwrap();
+    fs::write(config, original).unwrap();
+    assert!(git(repo, &["status", "--porcelain"]).is_empty());
+}
+
 fn explicit_settings(repo: &Path, root: &Path, trace: &Path) {
     let gix = build_worktree_backend(WorktreeKind::Gix, root).unwrap();
     let config = repo.join(".git/config");
@@ -165,6 +237,8 @@ fn explicit_settings(repo: &Path, root: &Path, trace: &Path) {
         "[gitoxide \"commit\"]\ncommitterDate = invalid",
         "[user]\nuseConfigOnly = invalid",
         "[core]\nlogAllRefUpdates = invalid",
+        "[core]\nlogAllRefUpdates",
+        "[user]\nuseConfigOnly = 0b1",
     ] {
         fs::write(&config, format!("{original}\n{setting}\n")).unwrap();
         fs::write(trace, "").unwrap();
