@@ -2,7 +2,7 @@
 
 from .admission import Admission, FairQueue
 from .batches import BatchQueue
-from .calls import CallQueue
+from .call_queue import CallQueue
 from .client import AsyncHocketClient, EventStreamError, HocketError
 from .models import (
     CreateTaskResponse,
