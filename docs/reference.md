@@ -312,9 +312,24 @@ During creation, the gix backend checks every active `user.useConfigOnly`
 entry and the last effective `core.logAllRefUpdates` value in the source
 and linked worktree. A bare `useConfigOnly` means true. For
 `logAllRefUpdates`, supply a boolean or `always`. An explicit empty value
-means false. Numeric booleans must fit a signed 32-bit integer after
-`k`, `m` or `g` scaling. If a check fails, `auto` retries with native Git.
-If both backends fail, the task command never starts.
+means false. Numeric booleans accept leading whitespace and must fit a
+signed 32-bit integer after `k`, `m` or `g` scaling. This includes quoted
+zero, which disables logging for `logAllRefUpdates`.
+
+Some Git configurations need native Git to resolve them reliably. The
+current gix version can skip differently capitalized include sections or
+reverse multiple paths in one section. Hocket checks both configuration
+snapshots, including nested files. It declines gix creation for include
+directives with spelling other than `include` or `includeIf`, multiple
+paths in one section, empty paths or `hasconfig:` conditions. This can
+also affect inactive conditions. Hocket makes the same choice if the new
+worktree changes whether the source logs HEAD or changes an existing
+source identity while logging is enabled.
+
+If a check fails, explicit `gix` returns an error without running Git.
+`auto` retries with native Git, which applies its own configuration and
+may run checkout hooks. If both backends fail, the task command never
+starts. Ordinary anonymous checkouts need no Git subprocess.
 
 To inspect `auto` creation attempts, run the daemon with
 `RUST_LOG=info,hocket_core::worktree=debug`. Each returning backend emits a

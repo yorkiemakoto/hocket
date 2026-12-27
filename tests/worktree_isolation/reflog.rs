@@ -22,6 +22,7 @@ async fn linked_head_identity() {
         git(&repo, &["config", "--unset", "user.email"]);
         anonymous(&repo, &root, &trace);
         boolean_settings(&repo, &trace).await;
+        included_settings(&repo, &root, &trace);
         explicit_settings(&repo, &root, &trace);
         return;
     }
@@ -164,6 +165,12 @@ async fn boolean_settings(repo: &Path, trace: &Path) {
     let original = fs::read_to_string(&config).unwrap();
     let bad = repo.join(".git/bad.inc");
     fs::write(&bad, "[user]\nuseConfigOnly = oops\n").unwrap();
+    let good_log = repo.join(".git/first.inc");
+    let bad_log = repo.join(".git/second.inc");
+    fs::write(&good_log, "[core]\nlogAllRefUpdates = true\n").unwrap();
+    fs::write(&bad_log, "[core]\nlogAllRefUpdates = 2g\n").unwrap();
+    let nested = repo.join(".git/nested.inc");
+    fs::write(&nested, "[Include]\npath = bad.inc\n").unwrap();
     for (settings, valid) in [
         ("[user]\nuseConfigOnly = oops\nuseConfigOnly = true", false),
         ("[user]\nuseConfigOnly = 2147483648", false),
@@ -175,6 +182,19 @@ async fn boolean_settings(repo: &Path, trace: &Path) {
             false,
         ),
         ("[includeIf \"onbranch:main\"]\npath = bad.inc", false),
+        (
+            "[includeif \"onbranch:main\"]\npath = bad.inc\n[user]\nuseConfigOnly = true",
+            false,
+        ),
+        ("[include]\npath = first.inc\npath = second.inc", false),
+        (
+            "[includeIf \"gitdir:**/.git/worktrees/**\"]\npath = nested.inc",
+            false,
+        ),
+        (
+            "[Include]\npath = bad.inc\n[core]\nlogAllRefUpdates = false",
+            false,
+        ),
         (
             "[includeIf \"gitdir:**/.git/worktrees/**\"]\npath = bad.inc",
             false,
@@ -221,8 +241,66 @@ async fn boolean_settings(repo: &Path, trace: &Path) {
     }
     h.shutdown().await;
     fs::remove_file(bad).unwrap();
+    fs::remove_file(good_log).unwrap();
+    fs::remove_file(bad_log).unwrap();
+    fs::remove_file(nested).unwrap();
     fs::write(config, original).unwrap();
     assert!(git(repo, &["status", "--porcelain"]).is_empty());
+}
+
+fn included_settings(repo: &Path, root: &Path, trace: &Path) {
+    let auto = build_worktree_backend(WorktreeKind::Auto, root).unwrap();
+    let gix = build_worktree_backend(WorktreeKind::Gix, root).unwrap();
+    let cli = build_worktree_backend(WorktreeKind::GitCli, root).unwrap();
+    let config = repo.join(".git/config");
+    let original = fs::read_to_string(&config).unwrap();
+    let head = git(repo, &["rev-parse", "HEAD"]);
+    let log = fs::read(repo.join(".git/logs/HEAD")).unwrap();
+    let first = repo.join(".git/first.inc");
+    let second = repo.join(".git/second.inc");
+    fs::write(
+        &first,
+        "[user]\nname = Local\nemail = local@example.org\n[core]\nlogAllRefUpdates = true\n",
+    )
+    .unwrap();
+    fs::write(&second, "[core]\nlogAllRefUpdates = false\n").unwrap();
+    let logged_identity = |path: &Path| {
+        registrations(repo)[0]
+            .join("logs/HEAD")
+            .exists()
+            .then(|| identity(path))
+    };
+    for settings in [
+        "[Include]\npath = first.inc",
+        "[include]\npath = first.inc\npath = second.inc",
+        "[includeIf \"onbranch:main\"]\npath = first.inc",
+        "[core]\nlogAllRefUpdates = false\n[includeIf \"gitdir:**/.git/worktrees/**\"]\npath = first.inc",
+    ] {
+        let contents = format!("{original}\n{settings}\n");
+        fs::write(&config, &contents).unwrap();
+        // Compare with Git's actual initial HEAD, including when source and
+        // detached worktree conditions select different configurations.
+        let native = cli.create(repo, "HEAD", "retry").unwrap();
+        let expected = logged_identity(&native);
+        cli.remove(&native).unwrap();
+        fs::write(trace, "").unwrap();
+        assert!(gix.create(repo, "HEAD", "retry").is_err());
+        assert!(fs::read(trace).unwrap().is_empty());
+        assert!(registrations(repo).is_empty());
+        let path = auto.create(repo, "HEAD", "retry").unwrap();
+        assert_eq!(cli_adds(trace), 1);
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]), head);
+        assert_eq!(logged_identity(&path), expected, "{settings}");
+        auto.remove(&path).unwrap();
+        assert!(!path.exists());
+        assert!(!root.join(".hocket-owners/retry").exists());
+        assert!(registrations(repo).is_empty());
+        assert_eq!(fs::read_to_string(&config).unwrap(), contents);
+        assert_eq!(fs::read(repo.join(".git/logs/HEAD")).unwrap(), log);
+    }
+    fs::write(config, original).unwrap();
+    fs::remove_file(first).unwrap();
+    fs::remove_file(second).unwrap();
 }
 
 fn explicit_settings(repo: &Path, root: &Path, trace: &Path) {
@@ -239,6 +317,10 @@ fn explicit_settings(repo: &Path, root: &Path, trace: &Path) {
         "[core]\nlogAllRefUpdates = invalid",
         "[core]\nlogAllRefUpdates",
         "[user]\nuseConfigOnly = 0b1",
+        "[user]\nuseConfigOnly = \" true\"",
+        "[core]\nlogAllRefUpdates = \" 1 \"",
+        "[include]\npath =",
+        "[includeIf \"hasconfig:remote.*.url:**\"]\npath = remote.inc",
     ] {
         fs::write(&config, format!("{original}\n{setting}\n")).unwrap();
         fs::write(trace, "").unwrap();
@@ -247,6 +329,22 @@ fn explicit_settings(repo: &Path, root: &Path, trace: &Path) {
         assert!(!root.join("retry").exists());
         assert!(!root.join(".hocket-owners/retry").exists());
         assert!(registrations(repo).is_empty());
+    }
+
+    for (number, enabled) in [(" -2147483648", true), (" 0", false)] {
+        let settings = format!(
+            "{original}\n[user]\nname = Local\nemail = local@example.org\n\
+             useConfigOnly = \" +1\"\n[core]\nlogAllRefUpdates = \"{number}\"\n"
+        );
+        fs::write(&config, settings).unwrap();
+        fs::write(trace, "").unwrap();
+        let path = gix.create(repo, "HEAD", "retry").unwrap();
+        assert!(fs::read(trace).unwrap().is_empty());
+        assert_eq!(registrations(repo)[0].join("logs/HEAD").exists(), enabled);
+        if enabled {
+            assert_eq!(identity(&path), "Local <local@example.org>");
+        }
+        gix.remove(&path).unwrap();
     }
 
     fs::write(&config, &original).unwrap();

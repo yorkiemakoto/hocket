@@ -178,7 +178,7 @@ fn configure_worktree_reflog(
     // includes and worktree-local config can give them different settings.
     let linked;
     let mut config = related.parent.config_snapshot();
-    let mut log_enabled = check_reflog_settings(config.plumbing())?;
+    let log_enabled = check_reflog_settings(config.plumbing())?;
     if config.plumbing().sections_by_name("includeIf").is_some()
         || config.boolean("extensions.worktreeConfig") == Some(true)
     {
@@ -189,10 +189,30 @@ fn configure_worktree_reflog(
                 .with_trust(related.initial_trust)
                 .open_path_as_is(true),
         )?;
-        config = linked.config_snapshot();
-        log_enabled = check_reflog_settings(config.plumbing())?;
+        let target = linked.config_snapshot();
+        // Native Git initializes HEAD from the source. Don't let a detached
+        // checkout change its logging policy or replace a source identity.
+        if log_enabled != check_reflog_settings(target.plumbing())? {
+            gix::error::bail!("worktree and source reflog settings differ");
+        }
+        if log_enabled && !needs_reflog_identity(config.plumbing()) {
+            for &key in IDENTITY_KEYS {
+                if config.plumbing().string_implicit(key) != target.plumbing().string_implicit(key)
+                {
+                    gix::error::bail!("worktree and source committer settings differ");
+                }
+            }
+        }
+        config = target;
     }
 
+    // A quoted zero with leading whitespace is false in Git. gix would
+    // otherwise discard the value and default to logging in a checkout.
+    if !log_enabled && config.boolean("core.logAllRefUpdates") != Some(false) {
+        return Ok(ControlFlow::Continue(
+            options.config_overrides(["core.logAllRefUpdates=false"]),
+        ));
+    }
     if log_enabled && needs_reflog_identity(config.plumbing()) {
         return Ok(ControlFlow::Continue(options.config_overrides([
             "gitoxide.committer.nameFallback=Hocket",
@@ -202,7 +222,34 @@ fn configure_worktree_reflog(
     Ok(ControlFlow::Continue(options))
 }
 
+fn check_includes(config: &gix::config::File) -> gix::Result<()> {
+    // gix-config 0.63 indexes section names case-insensitively, but expands
+    // only the exact spellings below and reverses multiple paths in a section.
+    // It also doesn't enforce Git's remote URL restrictions on hasconfig.
+    // Check nested sections too, before trusting any identity or log setting.
+    for name in ["include", "includeIf"] {
+        for section in config.sections_by_name(name).into_iter().flatten() {
+            let paths = section.values("path");
+            if paths.is_empty() {
+                continue;
+            }
+            let header = section.header();
+            if header.name() != name
+                || paths.len() != 1
+                || paths[0].is_empty()
+                || header
+                    .subsection_name()
+                    .is_some_and(|s| s.starts_with(b"hasconfig:"))
+            {
+                gix::error::bail!("cannot reliably resolve this Git include");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_reflog_settings(config: &gix::config::File) -> gix::Result<bool> {
+    check_includes(config)?;
     // Git parses every useConfigOnly occurrence, even when overridden. Both
     // implicit true and explicit empty (false) are valid here.
     for value in config.strings("user.useConfigOnly").unwrap_or_default() {
@@ -221,32 +268,38 @@ fn check_reflog_settings(config: &gix::config::File) -> gix::Result<bool> {
 fn git_boolean(value: &[u8]) -> gix::Result<bool> {
     // gix Boolean accepts i64. Git requires a signed int after scaling
     // k/m/g suffixes. Leave non-portable binary literals to native Git.
-    match value {
+    // Git accepts leading whitespace for numbers only.
+    let number = value.trim_ascii_start();
+    match number {
         [b'0', b'b' | b'B', ..] | [b'+' | b'-', b'0', b'b' | b'B', ..] => {
             gix::error::bail!("unsupported binary boolean")
         }
-        [b'+' | b'-' | b'0'..=b'9', ..] => Ok(gix::config::Integer::from_bytes::<i32>(value)? != 0),
+        [b'+' | b'-' | b'0'..=b'9', ..] => {
+            Ok(gix::config::Integer::from_bytes::<i32>(number)? != 0)
+        }
         _ => Ok(gix::config::Boolean::try_from(gix::bstr::BStr::new(value))?.0),
     }
 }
 
+const IDENTITY_KEYS: &[&str] = &[
+    "user.name",
+    "user.email",
+    "committer.name",
+    "committer.email",
+    "gitoxide.user.emailFallback",
+    "gitoxide.committer.nameFallback",
+    "gitoxide.committer.emailFallback",
+    // Includes GIT_COMMITTER_DATE. gix can silently substitute the
+    // current time for an invalid date that Git would reject.
+    "gitoxide.commit.committerDate",
+];
+
 fn needs_reflog_identity(config: &gix::config::File) -> bool {
     // gix resolves each field independently, including environment overrides.
     // Never combine a partial or explicitly empty identity with a service field.
-    let keys = [
-        "user.name",
-        "user.email",
-        "committer.name",
-        "committer.email",
-        "gitoxide.user.emailFallback",
-        "gitoxide.committer.nameFallback",
-        "gitoxide.committer.emailFallback",
-        // Includes GIT_COMMITTER_DATE. gix can silently substitute the
-        // current time for an invalid date that Git would reject.
-        "gitoxide.commit.committerDate",
-    ];
-    keys.into_iter()
-        .all(|key| config.string_implicit(key).is_none())
+    IDENTITY_KEYS
+        .iter()
+        .all(|&key| config.string_implicit(key).is_none())
 }
 
 // A task owns one immediate child of the canonical root. Check the parent
