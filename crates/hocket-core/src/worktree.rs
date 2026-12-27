@@ -66,7 +66,10 @@ pub fn build_worktree_backend(kind: WorktreeKind, root: &Path) -> Result<Arc<dyn
         WorktreeKind::GitCli => Arc::new(GitCliBackend::new(root)?),
         WorktreeKind::Plain => Arc::new(PlainWorktreeBackend::new(root)?),
         WorktreeKind::Auto => Arc::new(FallbackWorktreeBackend::new(
-            Arc::new(GixBackend::new(root)?),
+            Arc::new(GixBackend {
+                native_fallback: true,
+                ..GixBackend::new(root)?
+            }),
             Arc::new(GitCliBackend::new(root)?),
         )),
     })
@@ -169,18 +172,21 @@ fn gix_options() -> gix::open::Options {
 fn configure_worktree_reflog(
     related: gix::open::RelatedRepository<'_>,
     options: gix::open::Options,
+    native_fallback: bool,
 ) -> gix::Result<ControlFlow<(), gix::open::Options>> {
     if related.kind != gix::open::RelatedRepositoryKind::LinkedWorktree {
         return Ok(ControlFlow::Continue(options));
     }
 
-    // Git reads both the source and the new detached worktree. Conditional
-    // includes and worktree-local config can give them different settings.
+    // Only explicit gix accepts conditional or missing includes. Registration
+    // can change which files exist as well as which conditions match.
     let linked;
     let mut config = related.parent.config_snapshot();
-    let log_enabled = check_reflog_settings(config.plumbing())?;
-    if config.plumbing().sections_by_name("includeIf").is_some()
-        || config.boolean("extensions.worktreeConfig") == Some(true)
+    let log_enabled = reflog_enabled(config.plumbing())?;
+    if !native_fallback
+        && ["include", "includeIf"]
+            .iter()
+            .any(|name| config.plumbing().sections_by_name(name).is_some())
     {
         linked = gix::open_opts(
             related.git_dir,
@@ -192,7 +198,7 @@ fn configure_worktree_reflog(
         let target = linked.config_snapshot();
         // Native Git initializes HEAD from the source. Don't let a detached
         // checkout change its logging policy or replace a source identity.
-        if log_enabled != check_reflog_settings(target.plumbing())? {
+        if log_enabled != check_creation_config(&linked, false)? {
             gix::error::bail!("worktree and source reflog settings differ");
         }
         if log_enabled && !needs_reflog_identity(config.plumbing()) {
@@ -222,7 +228,47 @@ fn configure_worktree_reflog(
     Ok(ControlFlow::Continue(options))
 }
 
-fn check_includes(config: &gix::config::File) -> gix::Result<()> {
+// gix can silently skip non-files and some I/O errors. Only a missing
+// optional file is equivalent to having no settings.
+fn config_file_present(path: &Path) -> gix::Result<bool> {
+    use gix::error::ResultExt;
+    match fs::metadata(path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => gix::error::bail!("expected a regular Git configuration file"),
+        Err(err) => gix::error::bail!("cannot inspect Git configuration: {err}"),
+    }
+    fs::File::open(path).or_error()?;
+    Ok(true)
+}
+
+// gix decides whether to read config.worktree from the common config before
+// resolving includes, then uses the merged value to copy it. Require one
+// direct switch that both parsers understand, including implicit true.
+fn check_worktree_config(config: &gix::config::File, git_dir: &Path) -> gix::Result<()> {
+    const SWITCH: &str = "extensions.worktreeConfig";
+    let Some(values) = config.strings(SWITCH) else {
+        return Ok(());
+    };
+    let Some(value) = config.string_implicit_filter(SWITCH, |meta| {
+        meta.source == gix::config::Source::Local && meta.level == 0
+    }) else {
+        gix::error::bail!("extensions.worktreeConfig must come from the common config");
+    };
+    let enabled = match value {
+        Some(value) => git_boolean(&value)?,
+        None => true,
+    };
+    if values.len() != 1 || !matches!(config.boolean(SWITCH), Ok(Some(v)) if v == enabled) {
+        gix::error::bail!("cannot reliably resolve extensions.worktreeConfig");
+    }
+    if enabled {
+        config_file_present(&git_dir.join("config.worktree"))?;
+    }
+    Ok(())
+}
+
+fn check_includes(config: &gix::config::File, native_fallback: bool) -> gix::Result<()> {
     // gix-config 0.63 indexes section names case-insensitively, but expands
     // only the exact spellings below and reverses multiple paths in a section.
     // It also doesn't enforce Git's remote URL restrictions on hasconfig.
@@ -233,28 +279,60 @@ fn check_includes(config: &gix::config::File) -> gix::Result<()> {
             if paths.is_empty() {
                 continue;
             }
+            // The new Git directory isn't known until gix registers it.
+            // Let native Git handle conditional selection up front in auto.
+            // Paths in copied config.worktree files can also change base.
+            if (native_fallback && name == "includeIf")
+                || section.meta().source == gix::config::Source::Worktree
+            {
+                gix::error::bail!("Git include depends on the new worktree");
+            }
             let header = section.header();
+            let [raw] = paths.as_slice() else {
+                gix::error::bail!("multiple paths in a Git include section");
+            };
+            let path = gix::config::Path::from(gix::bstr::BStr::new(raw));
             if header.name() != name
-                || paths.len() != 1
-                || paths[0].is_empty()
+                || path.is_optional
                 || header
                     .subsection_name()
                     .is_some_and(|s| s.starts_with(b"hasconfig:"))
             {
                 gix::error::bail!("cannot reliably resolve this Git include");
             }
+            let Some(base) = section.meta().path.as_deref().and_then(Path::parent) else {
+                gix::error::bail!("missing Git include origin");
+            };
+            // Resolve relative to the declaring file, even inside a nested
+            // include. Hocket's installation prefix is not Git's prefix.
+            let home = gix::path::env::home_dir();
+            let path = path.interpolate(gix::config::path::interpolate::Context {
+                home_dir: home.as_deref(),
+                git_install_dir: None,
+                home_for_user: None,
+            })?;
+            if !config_file_present(&base.join(path))? && native_fallback {
+                gix::error::bail!("Git include may appear during worktree registration");
+            }
         }
     }
     Ok(())
 }
 
-fn check_reflog_settings(config: &gix::config::File) -> gix::Result<bool> {
-    check_includes(config)?;
+fn check_creation_config(repo: &gix::Repository, native_fallback: bool) -> gix::Result<bool> {
+    let snapshot = repo.config_snapshot();
+    let config = snapshot.plumbing();
+    check_worktree_config(config, repo.git_dir())?;
+    check_includes(config, native_fallback)?;
     // Git parses every useConfigOnly occurrence, even when overridden. Both
     // implicit true and explicit empty (false) are valid here.
     for value in config.strings("user.useConfigOnly").unwrap_or_default() {
         git_boolean(&value)?;
     }
+    reflog_enabled(config)
+}
+
+fn reflog_enabled(config: &gix::config::File) -> gix::Result<bool> {
     // The ref store reads just the effective logAllRefUpdates value and
     // requires an argument. A missing key defaults to logging in a checkout.
     match config.string_implicit("core.logAllRefUpdates") {
@@ -345,6 +423,7 @@ fn remove_directory(root: &Path, path: &Path) -> Result<()> {
 /// gix based linked worktrees: the preferred backend.
 pub struct GixBackend {
     root: PathBuf,
+    native_fallback: bool,
 }
 
 // Both gix and Git scan sibling registrations. In particular Git can fail
@@ -386,6 +465,7 @@ impl GixBackend {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
         Ok(Self {
             root: prepare_root(&root.into())?,
+            native_fallback: false,
         })
     }
 
@@ -445,13 +525,19 @@ impl WorktreeBackend for GixBackend {
     }
 
     fn create(&self, repo: &Path, base_ref: &str, task_id: &str) -> Result<PathBuf> {
-        let options = gix_options().configure_related_repository(configure_worktree_reflog);
+        let native_fallback = self.native_fallback;
+        let options = gix_options().configure_related_repository(move |related, options| {
+            configure_worktree_reflog(related, options, native_fallback)
+        });
         let (repository, id) = Self::resolve(repo, base_ref, options).map_err(|err| match err {
             HocketError::InvalidSpec(detail) => {
                 HocketError::Worktree(format!("gix could not open source: {detail}"))
             }
             other => other,
         })?;
+        // Decline unsupported inputs before reserving, pruning or registering.
+        check_creation_config(&repository, self.native_fallback)
+            .map_err(|err| HocketError::Worktree(format!("gix worktree configuration: {err}")))?;
         let head = gix::worktree::add::Head::Detached(id);
         let mut reservation = reserve(&self.root, task_id)?;
         let destination = reservation.path.clone();

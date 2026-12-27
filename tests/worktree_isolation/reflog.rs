@@ -24,6 +24,7 @@ async fn linked_head_identity() {
         boolean_settings(&repo, &trace).await;
         included_settings(&repo, &root, &trace);
         explicit_settings(&repo, &root, &trace);
+        appearing_include(home, &trace);
         return;
     }
     if !git_available() {
@@ -88,6 +89,25 @@ fn identity(path: &Path) -> String {
     git(path, &["reflog", "-1", "--format=%gn <%ge>", "HEAD"])
         .trim()
         .to_owned()
+}
+
+fn appearing_include(home: &Path, trace: &Path) {
+    // Git creates this directory during registration. It isn't safe to
+    // treat a missing include as permanently absent.
+    for kind in [WorktreeKind::Auto, WorktreeKind::Gix] {
+        let dir = tempfile::tempdir_in(home).unwrap();
+        let repo = init_repo(dir.path());
+        let root = dir.path().join("tasks");
+        let backend = build_worktree_backend(kind, &root).unwrap();
+        git(&repo, &["config", "include.path", "worktrees"]);
+        assert!(!repo.join(".git/worktrees").exists());
+        fs::write(trace, "").unwrap();
+        assert!(backend.create(&repo, "HEAD", "probe").is_err());
+        assert_eq!(cli_adds(trace), usize::from(kind == WorktreeKind::Auto));
+        assert!(!root.join("probe").exists());
+        assert!(!root.join(".hocket-owners/probe").exists());
+        assert!(registrations(&repo).is_empty());
+    }
 }
 
 fn anonymous(repo: &Path, root: &Path, trace: &Path) {
@@ -171,7 +191,28 @@ async fn boolean_settings(repo: &Path, trace: &Path) {
     fs::write(&bad_log, "[core]\nlogAllRefUpdates = 2g\n").unwrap();
     let nested = repo.join(".git/nested.inc");
     fs::write(&nested, "[Include]\npath = bad.inc\n").unwrap();
+    let local = repo.join(".git/config.worktree");
+    git(repo, &["config", "extensions.worktreeConfig", " 1"]);
+    git(
+        repo,
+        &["config", "--worktree", "user.useConfigOnly", "oops"],
+    );
+    let spaced = fs::read_to_string(&config).unwrap();
+    let local_bytes = fs::read(&local).unwrap();
+    let owners = h.worktrees_root.join(".hocket-owners");
     for (settings, valid) in [
+        (spaced.strip_prefix(&original).unwrap(), false),
+        ("[include]\npath = refs", false),
+        (
+            "[include]\npath = refs\n[core]\nlogAllRefUpdates = false",
+            false,
+        ),
+        ("[extensions]\nworktreeConfig = true", false),
+        ("[extensions]\nworktreeConfig = false", true),
+        (
+            "[includeIf \"gitdir:**/.git/worktrees/**\"]\npath = refs",
+            false,
+        ),
         ("[user]\nuseConfigOnly = oops\nuseConfigOnly = true", false),
         ("[user]\nuseConfigOnly = 2147483648", false),
         ("[core]\nlogAllRefUpdates = 2147483648", false),
@@ -215,6 +256,7 @@ async fn boolean_settings(repo: &Path, trace: &Path) {
         let contents = format!("{original}\n{settings}\n");
         fs::write(&config, &contents).unwrap();
         fs::write(trace, "").unwrap();
+        let fresh = !owners.exists();
         let mut spec = h.spec(&[r#"echo ran > "$HOME/ran""#], 0);
         spec.repo = repo.to_owned();
         let id = h.submit_spec(spec);
@@ -233,13 +275,20 @@ async fn boolean_settings(repo: &Path, trace: &Path) {
                 task.error.unwrap().contains("fallback failed"),
                 "{settings}"
             );
+            // A failed source check should never even reserve a checkout.
+            // The ownership directory survives a reservation and rollback.
+            if fresh && cli_adds(trace) == 0 {
+                assert!(!owners.exists(), "{settings}");
+            }
         }
         assert!(!h.worktrees_root.join(&id).exists());
-        assert!(!h.worktrees_root.join(".hocket-owners").join(&id).exists());
+        assert!(!owners.join(&id).exists());
         assert!(registrations(repo).is_empty());
         assert_eq!(fs::read_to_string(&config).unwrap(), contents);
+        assert_eq!(fs::read(&local).unwrap(), local_bytes);
     }
     h.shutdown().await;
+    fs::remove_file(local).unwrap();
     fs::remove_file(bad).unwrap();
     fs::remove_file(good_log).unwrap();
     fs::remove_file(bad_log).unwrap();
@@ -264,18 +313,30 @@ fn included_settings(repo: &Path, root: &Path, trace: &Path) {
     )
     .unwrap();
     fs::write(&second, "[core]\nlogAllRefUpdates = false\n").unwrap();
+    let local = repo.join(".git/config.worktree");
     let logged_identity = |path: &Path| {
         registrations(repo)[0]
             .join("logs/HEAD")
             .exists()
             .then(|| identity(path))
     };
-    for settings in [
-        "[Include]\npath = first.inc",
-        "[include]\npath = first.inc\npath = second.inc",
-        "[includeIf \"onbranch:main\"]\npath = first.inc",
-        "[core]\nlogAllRefUpdates = false\n[includeIf \"gitdir:**/.git/worktrees/**\"]\npath = first.inc",
+    let spaced = "[extensions]\nworktreeConfig = \" 1\"";
+    let direct = "[extensions]\nworktreeConfig = true";
+    let missing = "[include]\npath = missing.inc";
+    let user = "[user]\nname = Local\nemail = local@example.org";
+    let disabled = "[core]\nlogAllRefUpdates = false";
+    for (settings, worktree) in [
+        (spaced, user),
+        (spaced, disabled),
+        (direct, user),
+        (direct, disabled),
+        (missing, ""),
+        ("[Include]\npath = first.inc", ""),
+        ("[include]\npath = first.inc\npath = second.inc", ""),
+        ("[includeIf \"onbranch:main\"]\npath = first.inc", ""),
+        ("[core]\nlogAllRefUpdates = false\n[includeIf \"gitdir:**/.git/worktrees/**\"]\npath = first.inc", ""),
     ] {
+        fs::write(&local, worktree).unwrap();
         let contents = format!("{original}\n{settings}\n");
         fs::write(&config, &contents).unwrap();
         // Compare with Git's actual initial HEAD, including when source and
@@ -284,11 +345,23 @@ fn included_settings(repo: &Path, root: &Path, trace: &Path) {
         let expected = logged_identity(&native);
         cli.remove(&native).unwrap();
         fs::write(trace, "").unwrap();
-        assert!(gix.create(repo, "HEAD", "retry").is_err());
+        let result = gix.create(repo, "HEAD", "retry");
         assert!(fs::read(trace).unwrap().is_empty());
+        if settings == direct || settings == missing {
+            let path = result.unwrap();
+            if settings == missing {
+                assert_eq!(identity(&path), "Hocket <worktree@hocket.invalid>");
+            } else {
+                assert_eq!(logged_identity(&path), expected);
+            }
+            gix.remove(&path).unwrap();
+        } else {
+            assert!(result.is_err());
+        }
         assert!(registrations(repo).is_empty());
+        fs::write(trace, "").unwrap();
         let path = auto.create(repo, "HEAD", "retry").unwrap();
-        assert_eq!(cli_adds(trace), 1);
+        assert_eq!(cli_adds(trace), usize::from(settings != direct));
         assert_eq!(git(&path, &["rev-parse", "HEAD"]), head);
         assert_eq!(logged_identity(&path), expected, "{settings}");
         auto.remove(&path).unwrap();
@@ -296,9 +369,11 @@ fn included_settings(repo: &Path, root: &Path, trace: &Path) {
         assert!(!root.join(".hocket-owners/retry").exists());
         assert!(registrations(repo).is_empty());
         assert_eq!(fs::read_to_string(&config).unwrap(), contents);
+        assert_eq!(fs::read_to_string(&local).unwrap(), worktree);
         assert_eq!(fs::read(repo.join(".git/logs/HEAD")).unwrap(), log);
     }
     fs::write(config, original).unwrap();
+    fs::remove_file(local).unwrap();
     fs::remove_file(first).unwrap();
     fs::remove_file(second).unwrap();
 }
