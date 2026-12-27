@@ -295,6 +295,62 @@ state to see whether the fallback worked. Use `git-cli` or `gix` explicitly
 to select one backend. The `plain` test backend skips Git checkout and
 creates a directory containing only the `.hocket-owner` marker.
 
+On a host with no committer name, email or date set, a gix checkout
+uses `Hocket <worktree@hocket.invalid>` for the new worktree's initial
+detached HEAD reflog entry. This lets a clean host create worktrees without
+invoking Git for every checkout. Hocket passes the fallback to gix in
+memory. Only the reflog records it. Git configuration, commits and task
+environments stay unchanged. With `user.useConfigOnly=true`, a task still
+needs its own configured identity to commit.
+
+Configured identities keep their usual precedence. A partial or explicitly
+empty identity or an explicit committer date (including `GIT_COMMITTER_DATE`)
+prevents Hocket from supplying the fallback. Disabled reflogs stay disabled.
+`git-cli` always uses Git's own identity rules.
+
+Before reserving a checkout or changing registrations, Hocket checks
+whether gix can reliably read the relevant configuration. It checks every
+active `user.useConfigOnly` entry and the last effective
+`core.logAllRefUpdates` value. A bare `useConfigOnly` means true. For
+`logAllRefUpdates`, supply a boolean or `always`. An explicit empty value
+means false. Numeric booleans accept leading whitespace and must fit a
+signed 32-bit integer after `k`, `m` or `g` scaling. This includes quoted
+zero, which disables logging for `logAllRefUpdates`.
+
+The following rules determine when gix can use the source configuration.
+
+- If present, `extensions.worktreeConfig` must be a single setting in the
+  common repository config that both Git and gix interpret the same way.
+  For example, Git enables `config.worktree` for `" 1"` but gix skips it.
+  A regular `true` reads the file. A regular `false` ignores it.
+- Relative includes resolve from the declaring file, including in nested
+  files. Directories and read errors fail the check. Use one path per
+  `include` section. The current gix
+  version can skip other capitalizations or reverse multiple paths.
+  Includes inside `config.worktree`, empty paths, `:(optional)`,
+  `%(prefix)` and named-user paths also require native Git.
+- `auto` delegates conditional includes and missing include targets to
+  native Git before registration. A missing optional file is normally
+  allowed, but registration can create the named directory or change
+  which files apply to the detached HEAD.
+- Explicit `gix` can still use a single standard conditional path and
+  missing optional files. It checks includes again in the linked worktree
+  before writing the initial reflog. It rejects `hasconfig:`, changes to
+  logging or an existing source identity, and unsupported paths even in
+  inactive conditions.
+
+Explicit `gix` reports errors without invoking Git. On a failed check,
+`auto` retries with native Git, which applies its own configuration and
+may run checkout hooks. If both backends fail, the task command never
+starts. Ordinary anonymous checkouts need no Git subprocess.
+
+To inspect `auto` creation attempts, run the daemon with
+`RUST_LOG=info,hocket_core::worktree=debug`. Each returning backend emits a
+`worktree create` event with `task`, `backend` (`primary` for gix, `fallback`
+for Git CLI) and `success`. A successful retry has two events for one task.
+These diagnostics cover creation only. Check the task's terminal state
+separately. Use `git-cli` explicitly if you require Git's `post-checkout` hook.
+
 Use [different directories](#task-files) for `--worktrees-root` and `--outputs-root`.
 Hocket appends the same task ID to both paths, so sharing a directory
 would let worktree cleanup delete the logs and the task's home directory.
