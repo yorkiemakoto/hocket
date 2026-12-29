@@ -105,6 +105,22 @@ with an unknown outcome. It preserves terminal records. Inspect surviving
 processes, checkouts and external effects before starting replacement work.
 See [restart behavior](reference.md#durable-tasks).
 
+## Persistent workspaces
+
+A [workspace task](workspaces.md) shares the FIFO queue, leases and event
+stream with ordinary submissions. Its input is an immutable revision.
+Admission pins that revision and, for a save, reserves the sole writer in
+the task transaction. A detached checkout uses the private object store,
+with the index at the imported commit. Commands run in the foreground.
+
+After successful execution a writer stages the final files under a private
+Git ref and syncs the objects. The terminal SQLite transaction links the
+revision to its parent, advances the head and releases the pin and writer.
+A provisional ref alone never makes a revision visible. Recovery discards
+unpublished work and never promotes a leftover checkout. It retries
+ownership-checked removal for completed tasks. A diff reads retained
+objects directly while preventing retirement. Review time holds no leases.
+
 ## Worktree cleanup
 
 Each backend locks `.hocket-owners/<task-id>` under the worktree root while

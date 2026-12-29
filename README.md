@@ -81,6 +81,9 @@ uses the daemon's built-in mock step to show the same slot handoff.
 - **Commands** start with a [minimal environment](docs/reference.md#command-environment)
   and a task-local `HOME`. Keep [worktrees and outputs](docs/reference.md#task-files)
   in separate directories.
+- **Review across tasks.** [Persistent workspaces](docs/workspaces.md)
+  can save a fix, show its diff and test the reviewed revision after a
+  restart. The workspace holds no execution slots between tasks.
 - **Restarts** discard in-memory history and retry keys by default.
   [`--database`](docs/reference.md#durable-tasks) retains them in SQLite.
   After a crash, Hocket requeues only unstarted tasks whose deadlines have
