@@ -1,11 +1,66 @@
 # Comparison
 
-[Concurrent repairs](#concurrent-repairs) · [Single-command startup](#measured-on-this-host) · [Waiting for a model](benchmarks.md#waiting-for-a-model)
+[Saved revisions](#saving-fixes-across-tasks) · [Concurrent repairs](#concurrent-repairs) · [Single-command startup](#measured-on-this-host) · [Waiting for a model](benchmarks.md#waiting-for-a-model)
 
 Choose the trust boundary first. Hocket executes host commands with
 the daemon user's privileges. A separate checkout protects
 against accidental edits to another checkout, but a command can still
 access files and the network as that user.
+
+## Saving fixes across tasks
+
+Should the client carry a patch into the next task, or should the daemon
+keep a revision? Both paths below use Hocket. The client path writes the
+edited file, calls `fsync` and sends its contents to the next checkout.
+The workspace path saves a revision and retrieves its diff. A separate
+task verifies each fix in a fresh checkout.
+
+Two sessions shared one CPU slot and one I/O slot. They edited a small
+Python file in a full Go 1.23.4 tree. The driver interleaved both builds
+and both paths. Each path ran 40 verified fixes per build. Times include
+startup, preparation and cleanup through daemon exit. The percentage
+compares a workspace to the client **on the same build**.
+
+| Runner | Build | Client ms/fix | Workspace ms/fix | Relative time |
+| --- | --- | ---: | ---: | ---: |
+| [ext4](https://github.com/yorkiemakoto/hocket/actions/runs/52589050792) | Previous main · `fafbebd` | 518.8 | 532.0 | +2.53% |
+| ext4 | PR #47 · `5809d60` | 509.7 | 367.6 | −27.87% |
+| [OverlayFS](https://github.com/yorkiemakoto/hocket/actions/runs/52589060008) | Before checkout update · `e232d35` | 1,098.4 | 1,059.8 | −3.51% |
+| OverlayFS | PR #47 · `5809d60` | 1,098.4 | 1,023.2 | −6.85% |
+
+The ext4 job measures the whole [Workspace Fork PR](https://github.com/yorkiemakoto/hocket/pull/47).
+The OverlayFS job isolates its last change on a different runner. Each
+host met the +5% target in [both blocks](workspaces.md#go-source-tree)
+on `5809d60`. The runs exclude model calls and Go compilation. Use the
+[separate fork timings](workspaces.md#fork-cost-on-linux) to estimate the
+cost of branching from a reviewed version.
+
+### Where the time went on OverlayFS
+
+The next comparison holds the workspace path fixed and changes the
+daemon build. Writers split the checkout into smaller batches using
+cached file sizes. They also account for a cleanup helper finishing its
+current subtree. Time per verified fix fell **3.46%**.
+
+![OverlayFS p95 in ms, e232d35 to 5809d60. Writes 494.5 to 373.9, checkout 514.0 to 399.9, first read 1,108.0 to 1,035.0, exit to diff 300.0 to 266.6, removal 1,395.8 to 940.9, save 194.4 to 241.5, sync 119.9 to 176.4.](images/workspace-latency.svg)
+
+*First read includes queueing. Diff ready spans command exit through
+retrieval. Sync is part of saving. Directory removal can overlap later
+tasks. Each row has its own p95, so the rows cannot be added.*
+
+- **Checkout improved at the tail.** Write p95 fell in both blocks, while
+  the median barely changed (307.2 to 305.9 ms). Median time to first
+  read rose from 680.3 to 694.0 ms. Both builds peaked at two pending
+  removals and drained at shutdown.
+- **The slowest saves are still a risk.** Sync p95 rose from 126.2 to
+  178.9 ms in the first block and fell from 38.9 to 32.8 ms in the second.
+  The three longest syncs on the new build all occurred in leg 3. The
+  number of edits waiting over 1 ms for a maintenance permit fell from
+  three to zero. The data gives no direct measure of device contention.
+
+[Check the numbers offline](workspaces.md#check-the-linux-results-offline)
+· [Timing data](workspace-linux.jsonl)
+· [Repeat the OverlayFS run](workspaces.md#run-on-overlayfs)
 
 ## Concurrent repairs
 

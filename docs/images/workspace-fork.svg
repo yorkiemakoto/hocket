@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="248" viewBox="0 0 720 248"
+     role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, sans-serif"
+     font-size="21" fill="#172f48">
+  <title id="title">Fork the revision that passed review</title>
+  <desc id="desc">Parent revisions r0, r1 and r2 share a read-only Git base with
+    child revisions f0 and f1. Forking r1 gives f0 the same files and a new ID.
+    Saving f1 leaves the parent at r2.</desc>
+  <rect x="1" y="1" width="718" height="246" rx="18" fill="#f5f8fc" stroke="#c2cfdd" stroke-width="2"/>
+  <g font-weight="bold">
+    <text x="23" y="39" font-size="25">One base, two histories</text>
+    <text x="24" y="116">Parent</text>
+    <text x="24" y="207" fill="#006e61">Fork</text>
+  </g>
+  <text x="696" y="38" text-anchor="end" fill="#395570" font-size="19">Shared read-only Git base</text>
+  <path d="M24 56H696" stroke="#c2cfdd" stroke-width="2"/>
+  <path d="M165 109H626" stroke="#395570" stroke-width="3"/>
+  <path d="M279 102l13 7-13 7m214-14 13 7-13 7" fill="#395570"/>
+  <path d="M358 110V175Q358 200 383 200H626" fill="none" stroke="#006e61" stroke-width="3"/>
+  <path d="M408 193l13 7-13 7m140-14 13 7-13 7" fill="#006e61"/>
+  <g fill="#fff" stroke-width="3">
+    <circle cx="165" cy="109" r="24" stroke="#395570"/>
+    <circle cx="358" cy="109" r="24" stroke="#006e61" fill="#ddf3ef"/>
+    <circle cx="473" cy="200" r="24" stroke="#006e61" fill="#ddf3ef"/>
+  </g>
+  <g text-anchor="middle" font-weight="bold" font-size="22">
+    <text x="165" y="117">r0</text>
+    <text x="358" y="117" fill="#005b50">r1</text>
+    <text x="473" y="208" fill="#005b50">f0</text>
+    <rect x="565" y="85" width="126" height="48" rx="24" fill="#172f48"/>
+    <rect x="565" y="176" width="126" height="48" rx="24" fill="#006e61"/>
+    <text x="628" y="117" fill="#fff">r2 · head</text>
+    <text x="628" y="208" fill="#fff">f1 · head</text>
+  </g>
+  <g font-size="19">
+    <text x="165" y="158" text-anchor="middle" fill="#395570">Import</text>
+    <text x="320" y="157" text-anchor="end" fill="#006e61">Reviewed</text>
+    <text x="387" y="157" fill="#006e61">Same files, new ID</text>
+  </g>
+</svg>

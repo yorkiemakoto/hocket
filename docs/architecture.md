@@ -116,9 +116,18 @@ workspace writes only its own objects and revision refs. A task gets a
 detached checkout with another private object directory and an index at
 the base commit. Commands run in the foreground.
 
-One disposable copy per base accelerates checkouts on APFS and Linux
-filesystems with reflinks. Restores apply the requested revision's changes
-and build a clean index. Unsupported filesystems materialize Git blobs directly.
+To [fork a reviewed revision](workspaces.md#fork-a-retained-revision),
+the daemon reads the selected tree, copies its changes into a new private
+object store and checks the resulting Git tree ID. The child gets a new
+head and writer. Both workspaces share the immutable base. Neither needs
+the other's private history, so either can expire first. A fork needs
+no execution slot. The first task in the child still pays for checkout.
+
+On APFS and eligible Linux filesystems a disposable copy of the base
+accelerates checkouts through file cloning. Large Linux trees with many
+small files can use [direct checkout](workspaces.md#checkout-and-save-costs)
+even when reflinks are available. Writers share a verified blob cache and
+adjust parallelism between batches as maintenance work starts or finishes.
 The base and private Git objects remain authoritative across restarts.
 
 After the foreground group exits successfully, a writer compares the scan
