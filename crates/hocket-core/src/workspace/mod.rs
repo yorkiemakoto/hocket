@@ -3,6 +3,8 @@
 pub(crate) mod catalog;
 mod cow;
 mod objects;
+#[cfg(target_os = "linux")]
+mod retire;
 pub(crate) use objects::Baseline;
 
 use std::collections::BTreeMap;
@@ -417,11 +419,21 @@ impl Store {
         objects::snapshot(&dir, &tree, path, &input.include_new, quota, baseline)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn take_idle_cache(&self) -> Option<impl Send + 'static> {
+        self.cache.take_idle()
+    }
+
     pub(crate) fn cleanup(&self, checkout: &Path) -> Result<()> {
-        self.tasks.retire(
-            checkout
-                .parent()
-                .ok_or_else(|| invalid("invalid checkout"))?,
-        )
+        let root = checkout
+            .parent()
+            .ok_or_else(|| invalid("invalid checkout"))?;
+        #[cfg(target_os = "linux")]
+        if let Some(active) = &self.overlay_checkouts {
+            return self
+                .tasks
+                .retire_with(root, |dir| retire::prune(dir, active));
+        }
+        self.tasks.retire(root)
     }
 }

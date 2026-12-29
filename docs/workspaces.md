@@ -268,6 +268,19 @@ directories. Other hosts can save on the original slots if both permits
 are busy. Wait for the terminal event and check `workspace.saved` before
 using the new revision.
 
+On Linux, shutdown releases an idle decoded base cache alongside the final
+removals. The scheduler joins both before reporting that it stopped.
+An active reader keeps its cache. The durable Git objects stay on disk.
+
+On an OverlayFS task root with at least four CPUs, a cleanup slot may use
+one helper to remove independent subdirectories of a retired checkout.
+This requires procfs and at least 16 eligible subdirectories. The helper
+stops claiming work when it sees a large direct checkout in progress.
+Hocket pins the parent directories, checks ownership again after pruning
+and runs the normal recursive removal before acknowledging cleanup in
+SQLite. A missing helper or an incomplete pass leaves the remaining work
+to the normal removal path. Retained workspace stores use the normal path.
+
 Before publishing, Hocket syncs new Git objects, the private ref and their
 directories. On macOS it orders the recovery marker before new writes, syncs
 the changed files and directories on one device and requests one final
@@ -479,6 +492,16 @@ parallelism. The raw `overlay_batches` arrays hold counts for one through
 four writers in that order, one array per large direct checkout. Older
 recordings can still report time spent waiting before checkout. The
 separate fork test verifies revision isolation and recovery.
+
+For a comparison against the previous adaptive checkout, set
+`workspace_base` to `82fa649d018ef4967ab3c778d84f7a65effd1019`.
+The driver keeps timing through observed process exit (`shutdown_s`).
+`drain_us` measures the scheduler wait after HTTP connections drain.
+Each saved-workspace task records directory removal (`cleanup_us`) and
+its database acknowledgement (`ack_us`). These intervals can overlap
+other work. Do not add them to the elapsed time. After exit, the driver
+also verifies that no durable cleanup entries remain. Older binaries
+can omit the internal timings.
 
 #### One-file control before copy-on-write
 

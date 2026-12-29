@@ -8,9 +8,11 @@ import os
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 
 from hocket import AsyncHocketClient
@@ -177,7 +179,14 @@ def leg(arm, sessions=2, upstream=None, *, daemon_path=DAEMON):
         elapsed = end - start
         assert code == 0 and len(rows) == TURNS * sessions * 2
         assert not any(p.is_dir() and not p.name.startswith(".") for p in (root / "trees").iterdir())
+        # Check the durable acknowledgements independently, after the same
+        # termination-to-exit clock on both builds. Never trigger recovery.
+        with closing(sqlite3.connect((root / "tasks.db").as_uri() + "?mode=ro", uri=True)) as db:
+            pending = db.execute("SELECT count(*) FROM workspace_cleanup").fetchone()[0]
+            assert pending == 0, "workspace cleanup was deferred to restart"
         log = (root / "trace").read_text()
+        drain = re.findall(r"scheduler drained drain_us=(\d+)", log)
+        assert len(drain) <= 1
         for row in rows:
             tid = row["id"]
             for key in ("exit_ns", "queue_us"):
@@ -187,6 +196,9 @@ def leg(arm, sessions=2, upstream=None, *, daemon_path=DAEMON):
             if waits:
                 (wait,) = waits
                 row["overlay_wait_us"] = int(wait)
+            if drain and arm == SAVED:
+                ((remove, ack),) = re.findall(rf'task="?{tid}"? cleanup_us=(\d+) ack_us=(\d+)', log)
+                row.update(cleanup_us=int(remove), ack_us=int(ack))
             assert row["submitted_ns"] <= row["first_ns"] <= row["exit_ns"] <= row["terminal_ns"]
             assert row["terminal_ns"] <= row["before_persist_ns"] <= row["readable_ns"]
         retained = root / ("carry" if arm == CLIENT else "spaces")
@@ -194,6 +206,8 @@ def leg(arm, sessions=2, upstream=None, *, daemon_path=DAEMON):
         assert git("rev-parse", "HEAD") == base and not git("status", "--porcelain")
         return dict(arm=arm, seconds=elapsed, retained_bytes=size, tasks=rows,
                     fixture=base, imports_ns=imports, shutdown_s=end - shutdown,
+                    pending_cleanup=pending, drain_us=int(drain[0]) if drain else None,
+                    parallel_cleanups=log.count("workspace parallel cleanup"),
                     packed_blobs=list(map(int, re.findall(r"workspace packed blobs=(\d+)", log))),
                     packed_trees=list(map(int, re.findall(r"workspace packed blobs=\d+ trees=(\d+)", log))),
                     copied_entries=list(map(int, re.findall(r"workspace packed blobs=\d+ trees=\d+ copied=(\d+)", log))),

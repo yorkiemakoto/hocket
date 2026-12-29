@@ -821,6 +821,17 @@ impl TaskScheduler {
                 }
             }
         }
+        // Admission is closed. Release an idle decoded base (up to 128 MiB)
+        // alongside the last removals and join it before signalling stopped.
+        #[cfg(target_os = "linux")]
+        if let Some(cache) = self
+            .inner
+            .workspaces
+            .as_ref()
+            .and_then(|s| s.take_idle_cache())
+        {
+            workers.spawn_blocking(move || drop(cache));
+        }
         while let Some(result) = workers.join_next().await {
             if let Err(err) = result {
                 tracing::error!(error = %err, "task worker failed");
@@ -1002,8 +1013,15 @@ impl TaskScheduler {
             let id = id.clone();
             let result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
+                let start = std::time::Instant::now();
                 store.cleanup(&path)?;
-                db.cleaned(&id)
+                let removed = start.elapsed();
+                db.cleaned(&id)?;
+                tracing::debug!(target: "hocket::timing", task = %id,
+                    cleanup_us = ?removed.as_micros(),
+                    ack_us = ?start.elapsed().saturating_sub(removed).as_micros(),
+                    "workspace retired");
+                Ok(())
             })
             .await
             .map_err(storage)

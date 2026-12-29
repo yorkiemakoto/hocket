@@ -137,7 +137,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             shutdown.begin_shutdown();
         })
         .await;
+    let drain = std::time::Instant::now();
     scheduler.shutdown().await;
+    tracing::debug!(target: "hocket::timing", drain_us = ?drain.elapsed().as_micros(), "scheduler drained");
     scheduler.check_storage()?;
     served?;
     Ok(())

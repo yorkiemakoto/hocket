@@ -904,6 +904,16 @@ impl PlainWorktreeBackend {
     // On restart a partially erased directory can have lost its marker.
     // Preserve that residue rather than guessing, or blocking the daemon.
     pub(crate) fn retire(&self, path: &Path) -> Result<()> {
+        self.retire_with(path, |_| false)
+    }
+
+    // A checkout may prune subtrees while we still hold the reservation.
+    // Give it the verified directory handle, never a live task path.
+    pub(crate) fn retire_with(
+        &self,
+        path: &Path,
+        prune: impl FnOnce(&fs::File) -> bool,
+    ) -> Result<()> {
         let reservation = Reservation::acquire(&self.root, path)?;
         let trash = path.with_extension("retiring");
         validate_path(&self.root, &trash)?;
@@ -921,6 +931,11 @@ impl PlainWorktreeBackend {
         if trash.try_exists()? {
             let checkout = same_file::Handle::from_path(&trash)?;
             reservation.verify(&trash, &checkout)?;
+            if prune(checkout.as_file()) {
+                // The sweep can be long. Confirm the name still identifies
+                // the reserved directory before the final recursive pass.
+                reservation.verify(&trash, &same_file::Handle::from_path(&trash)?)?;
+            }
             remove_directory(&self.root, &trash)?;
         }
         reservation.removed();
@@ -1207,6 +1222,33 @@ mod tests {
         let repo = init_repo(dir.path());
         let backend = GixBackend::new(dir.path().join("worktrees")).expect("backend");
         assert!(backend.create(&repo, "no-such-ref", "task-a").is_err());
+    }
+
+    #[test]
+    fn retirement_rechecks_ownership_after_pruning_and_retries_partial_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = PlainWorktreeBackend::new(dir.path()).unwrap();
+        let task = backend.create(dir.path(), "", "task").unwrap();
+        let retiring = task.with_extension("retiring");
+        let original = dir.path().join("original");
+        fs::create_dir(task.join("repo")).unwrap();
+        let result = backend.retire_with(&task, |_| {
+            fs::remove_dir(retiring.join("repo")).unwrap();
+            fs::rename(&retiring, &original).unwrap();
+            fs::create_dir(&retiring).unwrap();
+            fs::copy(
+                original.join(".hocket-owner"),
+                retiring.join(".hocket-owner"),
+            )
+            .unwrap();
+            true
+        });
+        assert!(matches!(result, Err(HocketError::WorktreeOwnership(_))));
+        assert!(retiring.is_dir());
+        fs::remove_dir_all(&retiring).unwrap();
+        fs::rename(original, &retiring).unwrap();
+        backend.retire(&task).unwrap();
+        assert!(!retiring.exists());
     }
 
     #[test]

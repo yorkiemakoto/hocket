@@ -12,7 +12,7 @@ const MAX_BYTES: usize = 128 << 20;
 #[derive(Default)]
 pub(in crate::workspace) struct Cache(Mutex<Option<Arc<Base>>>);
 
-pub(super) struct Base {
+pub(in crate::workspace) struct Base {
     dir: PathBuf,
     pack: [Stamp; 2],
     tree: ObjectId,
@@ -86,6 +86,14 @@ impl Cache {
         });
         *slot = Some(base.clone());
         Some(base)
+    }
+
+    pub(in crate::workspace) fn take_idle(&self) -> Option<Arc<Base>> {
+        let mut slot = self.0.try_lock().ok()?;
+        if Arc::strong_count(slot.as_ref()?) != 1 {
+            return None;
+        }
+        slot.take()
     }
 
     pub(in crate::workspace) fn retire(&self, dir: &Path) {
@@ -167,6 +175,22 @@ mod tests {
         )
         .unwrap();
         (blob, tree)
+    }
+
+    #[test]
+    fn drain_detaches_only_an_idle_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (blob, tree) = packed(tmp.path());
+        let cache = Cache::default();
+        assert!(cache.take_idle().is_none());
+        let reader = cache.get(tmp.path(), tree).unwrap();
+        reader.remember(blob, b"reviewed").unwrap();
+        assert!(cache.take_idle().is_none());
+        drop(reader);
+        let detached = cache.take_idle().unwrap();
+        assert_eq!(detached.read(blob), Some(&b"reviewed"[..]));
+        assert!(cache.take_idle().is_none());
+        assert!(cache.get(tmp.path(), tree).unwrap().read(blob).is_none());
     }
 
     #[test]

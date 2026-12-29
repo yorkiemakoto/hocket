@@ -59,6 +59,11 @@ def load(results, require_overlayfs=False):
             assert row.get("filesystem") == "overlayfs"
         if "shutdown_s" in row:
             assert 0 <= row["shutdown_s"] <= row["seconds"]
+        if "pending_cleanup" in row:
+            assert row["pending_cleanup"] == 0
+        if row.get("drain_us") is not None:
+            assert 0 <= row["drain_us"] <= row["shutdown_s"] * 1e6
+            assert 0 <= row["parallel_cleanups"] <= (len(row["tasks"]) if arm == SAVED else 0)
         assert len(row["imports_ns"]) == (SESSIONS if arm == SAVED else 0)
         tasks = row["tasks"]
         assert len(tasks) == len(expected)
@@ -67,6 +72,8 @@ def load(results, require_overlayfs=False):
             assert t["id"] not in ids
             ids.add(t["id"])
             assert t["queue_us"] >= 0 and t["backlog"] >= 0
+            if row.get("drain_us") is not None and arm == SAVED:
+                assert t["cleanup_us"] >= 0 and t["ack_us"] >= 0
             if "overlay_wait_us" in t:
                 assert arm == SAVED and t["overlay_wait_us"] >= 0
             assert t["submitted_ns"] <= t["first_ns"] <= t["exit_ns"] <= t["terminal_ns"] <= t["readable_ns"]
@@ -147,6 +154,19 @@ def report(rows):
     lines += ["", "Edit handoff spans command exit through diff retrieval. Pending cleanup counts completed "
               "checkout directories sampled at handoff. Shutdown includes draining outstanding removals."]
     head = [r for r in candidate if r["arm"] == SAVED]
+    if all(r.get("drain_us") is not None for r in head):
+        tasks = [t for r in head for t in r["tasks"]]
+        lines += [
+            "",
+            f"Head median scheduler drain after HTTP close was "
+            f"{statistics.median(r['drain_us'] for r in head) / 1e3:.1f} ms. "
+            f"Directory removal p95 was {p95(t['cleanup_us'] for t in tasks) / 1e3:.1f} ms "
+            f"and database acknowledgement p95 was {p95(t['ack_us'] for t in tasks) / 1e3:.1f} ms. "
+            f"{sum(r['parallel_cleanups'] for r in head)}/{len(tasks)} tasks attempted parallel cleanup. "
+            "Removal overlaps task execution and shutdown. These intervals are already included in wall time.",
+        ]
+        if all(r.get("pending_cleanup") == 0 for r in rows):
+            lines += ["", "Every leg exited with an empty durable cleanup queue."]
     if overlay:
         waits = [t["overlay_wait_us"] / 1e3 for r in head for t in r["tasks"] if "overlay_wait_us" in t]
         widths = [counts for r in head for counts in r.get("overlay_batches", [])]
