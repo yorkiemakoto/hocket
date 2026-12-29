@@ -151,7 +151,7 @@ test("parallel trials enforce consent and common input before dispatching model 
     { trials: pair.trials.slice(1) }, { trials: [pair.trials[0], pair.trials[0]] },
     { trials: [pair.trials[0], { trial: "unknown", approach: "other" }] },
     { files: [{ path: "../secret", excerpt: "x" }] }, { files: [...pair.files, ...pair.files] },
-    { concurrency: 3 }, { test: " " }, { model: "another" },
+    { concurrency: 3 }, { strategy: "other" }, { test: " " }, { model: "another" },
   ]) await assert.rejects(host.parallel({ ...pair, ...input }));
   host.mode = "read-only";
   await assert.rejects(host.parallel(pair), /read-only/);
@@ -252,6 +252,146 @@ test("both generation streams receive cancellation and hold the trials until set
   controller.abort();
   await assert.rejects(pending, { name: "AbortError" });
   assert.equal(active, 0);
+  assert.equal(host.questions.length, 1);
+  assert.equal((await host.command("drop all")).kind, "success");
+});
+
+const adaptive = { ...pair, strategy: "adaptive" };
+const multiple = { ...adaptive, files: [...pair.files, { path: "new file", excerpt: "tracked addition\n" }] };
+const change = { path: "answer", old: "unstaged", new: "fixed" };
+
+test("adaptive stops after a pass, filters validated no-ops and respects the concurrency cap", async t => {
+  const { host, read } = await setup(t);
+  for (const args of [adaptive, { ...multiple, concurrency: 1 }]) {
+    await host.command("start left right");
+    host.questions.length = 0;
+    let calls = 0;
+    host.stream = () => {
+      calls++;
+      return proposal([{ ...change, new: change.old }, change]);
+    };
+    const [a, b] = await host.parallel(args);
+    assert.equal(calls, 1);
+    assert.equal(a.stage, "passed");
+    assert.equal(a.schedule, "first");
+    assert.equal(a.test.stdout, "fixed\n");
+    assert.equal(b.stage, "skipped");
+    assert.equal(b.skipReason, "first-passed");
+    assert.equal(b.tokens, undefined);
+    assert.equal(host.questions.length, 3);
+    assert.match(host.questions[0].reason, /up to two.*failure category/);
+    assert.equal(await host.diff("right"), "");
+    assert.equal(read("answer"), "unstaged\n");
+    await host.command("drop all");
+  }
+});
+
+test("fallback uses the original files and the failed proposal without transmitting test logs", async t => {
+  const { host, read } = await setup(t);
+  await host.command("start left right");
+  const sent = [];
+  host.stream = ({ messages }) => {
+    sent.push(messages[0].content[0].text);
+    return proposal([{ ...change, new: sent.length === 1 ? "first guess" : "fixed" }]);
+  };
+  const [a, b] = await host.parallel({ ...adaptive, test: "echo private-value >&2; grep -qx fixed answer" });
+  assert.equal(a.test.state, "failed");
+  assert.match(a.test.stderr, /private-value/);
+  assert.equal(b.schedule, "fallback");
+  assert.equal(b.stage, "passed");
+  assert.equal(sent.length, 2);
+  assert.match(sent[0], /minimal repair/);
+  assert.match(sent[1], /distinct mechanism/);
+  assert.match(sent[1], /failed the test.*first guess/);
+  assert.doesNotMatch(sent[1], /private-value|grep -qx/);
+  assert.equal(host.questions.length, 5);
+  assert.match(await host.diff("left"), /\+first guess/);
+  assert.match(await host.diff("right"), /\+fixed/);
+  assert.equal(read("answer"), "unstaged\n");
+});
+
+test("adaptive tries one alternate for a bad proposal or ambiguous edit, never on refusal or provider error", async t => {
+  const { host, write } = await setup(t);
+  write("answer", "unstaged\nsecond");
+  for (const bad of [[], [{ ...change, new: "unstaged" }], [{ ...change, old: "s" }],
+    [{ ...change, path: "private", new: "unstaged" }, change]]) {
+    await host.command("start left right");
+    let calls = 0;
+    host.stream = () => proposal(++calls === 1 ? bad : [change]);
+    const [a, b] = await host.parallel(adaptive);
+    assert.equal(a.stage, bad[0]?.old === "s" ? "edit" : "generate");
+    assert.equal(b.stage, "passed");
+    assert.equal(calls, 2);
+    assert.equal(await host.diff("left"), "");
+    await host.command("drop all");
+  }
+  await host.command("start left right");
+  for (const failure of ["provider", "edit", "test"]) {
+    let calls = 0;
+    host.stream = () => {
+      calls++;
+      if (failure === "provider") throw Error("private");
+      return proposal([change]);
+    };
+    host.decision = q => q.toolName === "hocket_run" &&
+      (failure === "edit" || q.reason.endsWith(pair.test)) ? "rejected" : "allowed-once";
+    const [a, b] = await host.parallel(adaptive);
+    assert.match(a.error, /Model request failed|not approved/);
+    assert.equal(b.skipReason, "first-stopped");
+    assert.equal(calls, 1);
+  }
+});
+
+test("multi-file adaptive requests overlap and identical saved trees with different anchors run one test", async t => {
+  const { host } = await setup(t);
+  await host.command("start left right");
+  const both = Promise.withResolvers();
+  let active = 0;
+  host.stream = async function* ({ messages }) {
+    if (++active === 2) both.resolve();
+    await both.promise;
+    const first = messages[0].content[0].text.includes("minimal repair");
+    yield* proposal([first ? change : { ...change, old: "unstaged\n", new: "fixed\n" }]);
+  };
+  const results = await host.parallel(multiple);
+  assert.deepEqual(results.map(r => r.trial), ["left", "right"]);
+  assert.ok(results.every(r => r.schedule === "parallel" && r.edit.state === "completed"));
+  const duplicate = results.find(r => r.stage === "duplicate");
+  assert.equal(duplicate.duplicateOf, results.find(r => r.stage === "passed").trial);
+  assert.equal(duplicate.test, undefined);
+  assert.equal(host.questions.length, 4);
+  assert.equal(await host.diff("left"), await host.diff("right"));
+});
+
+test("a repeated failed repair keeps both revisions without a second check or a third request", async t => {
+  const { host } = await setup(t);
+  await host.command("start left right");
+  let calls = 0;
+  host.stream = () => { calls++; return proposal([change]); };
+  const [a, b] = await host.parallel({ ...adaptive, test: "exit 1" });
+  assert.equal(a.test.state, "failed");
+  assert.equal(b.stage, "duplicate");
+  assert.equal(b.schedule, "fallback");
+  assert.equal(b.duplicateOf, "left");
+  assert.equal(b.tokens, 15);
+  assert.equal(b.test, undefined);
+  assert.equal(calls, 2);
+  assert.equal(host.questions.length, 4);
+  assert.equal(await host.diff("left"), await host.diff("right"));
+});
+
+test("cancellation before a potential fallback stops the group and releases both trials", async t => {
+  const { host } = await setup(t);
+  await host.command("start left right");
+  const controller = new AbortController();
+  let calls = 0;
+  host.stream = async function* () {
+    calls++;
+    controller.abort();
+    yield* proposal([]);
+  };
+  await assert.rejects(host.parallel(adaptive, { signal: controller.signal }), { name: "AbortError" });
+  assert.equal(calls, 1);
   assert.equal(host.questions.length, 1);
   assert.equal((await host.command("drop all")).kind, "success");
 });

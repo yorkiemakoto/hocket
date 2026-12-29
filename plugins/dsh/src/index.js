@@ -24,7 +24,7 @@ const help = [
   "/hocket diff quick            Review a saved change and get its apply command",
   "/hocket apply quick REVISION  Apply the reviewed change without staging",
   "/hocket drop quick|all        Delete saved trials",
-  "Ask for hocket_parallel to generate and test two repairs using your selected model.",
+  "Ask for hocket_parallel with strategy=adaptive for one passing fix, or both to compare two.",
   "Ask the agent to use hocket_run. Each command needs approval and runs outside the DSH sandbox.",
 ].join("\n");
 

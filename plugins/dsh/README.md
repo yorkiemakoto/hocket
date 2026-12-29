@@ -68,7 +68,7 @@ with a failing boundary test, try this prompt.
 > Test both with python3 -m unittest. Show me both results and diffs.
 > Leave the original checkout alone.
 
-Review the excerpts, approaches and test command before approving **two
+Review the excerpts, approaches and test command before approving **up to two
 extra requests to your current DSH model**. These can incur charges. Each
 proposal needs its own approval to save, then another to run the test.
 Check the proposed code too. Tests can execute it outside the DSH sandbox.
@@ -76,7 +76,7 @@ Use independent tests that can share a host without competing for a fixed
 port or database. DSH's standard shell and file tools still target the
 original checkout.
 
-The two trials run independently. A failed test leaves the proposed fix
+By default both trials run independently. A failed test leaves the proposed fix
 available for review. A refusal or malformed proposal on one side leaves
 the other side running. Wait for both results, then inspect the patches.
 
@@ -92,6 +92,54 @@ Check `git diff` and `git status`, then remove the trials when done.
 ```text
 /hocket drop all
 ```
+
+## Stop when one fix passes
+
+Use `strategy: "adaptive"` when you want one working patch. Start two trials
+as above and ask DSH for the following.
+
+> Call hocket_parallel with strategy "adaptive" on queue_limit.py. Try a
+> local boundary fix in minimal first. If it fails, trace how callers
+> compute the queue size in refactor. Use python3 -m unittest as the check.
+> Show the tested revision and leave my working tree alone.
+
+| Inputs | What adaptive does |
+| --- | --- |
+| One file, or `concurrency: 1` with any file count | Start with the first trial. A passing check leaves the other trial untouched. |
+| Two or more files and concurrency 2 | Start both immediately. One focuses on the first incorrect operation, the other on the cause across call sites and state changes. |
+
+The file count comes from the supplied excerpts. It is a simple estimate of
+scope. Set `concurrency: 1` to always wait for the first result in adaptive
+mode. Use `strategy: "both"` (the default) to get two independent attempts
+even if the first passes.
+
+In the first row, a malformed or empty proposal, a missing, ambiguous or
+overlapping match, or a failed check can trigger one more request. The
+second trial starts from the original files. Its model sees a failure
+category and up to 1,536 characters of the prior validated proposal, when
+available. The plugin sends no command output in that request. A refused
+command or provider error stops this path. There is no third request.
+
+Adaptive mode drops unchanged replacements after validating all paths and
+excerpts. Different approaches can still produce the same files. If two
+saves yield the same Git tree, only the first to reach testing requests a
+check. The other reports `duplicateOf`. Both saves remain reviewable.
+This saves a check. Both model requests still count. Use deterministic checks.
+
+### Trade-offs in a 20-issue trial
+
+On the same 20 public Flask, pytest and xarray issues, DeepSeek Flash
+used 31 requests in adaptive mode and 40 in fixed parallel mode. Adaptive
+used 11.7% fewer tokens overall, but median time including workspace
+creation rose from 3.11 to 3.31 seconds. Fixed parallel solved 14 issues
+under the selected tests and adaptive solved 13. We supplied file excerpts,
+scripted approvals and ran each mode once per issue. Cache hits differed
+substantially, so fewer requests did not translate into lower fees here.
+
+Review the patch even after a pass. For [xarray #3676](https://github.com/pydata/xarray/issues/3676),
+the adaptive fallback handled a `DataArray` but assumed every other
+non-dataset argument also provided `to_dataset()`. A separate compatibility
+check caught a regression on `Dataset.merge({"right": 2})`.
 
 ## Worked example with Requests
 
@@ -157,14 +205,19 @@ run. Parallelism reduced waiting time here without reducing token use.
 - `hocket_parallel({ task, files, trials, test })` accepts a shared task,
   one to eight `{ path, excerpt }` entries, two `{ trial, approach }`
   entries with distinct trial names and identical starting files, and a
-  common foreground test command. Set `concurrency: 1` to run sequentially.
+  common foreground test command. Optional `strategy` selects `both` or
+  `adaptive`. Set `concurrency: 1` to run sequentially.
   Each request gets its own approach, the task and the supplied excerpts,
   with up to 2,048 output tokens. Keep secrets out of all inputs.
   The plugin accepts only unique, non-overlapping literal replacements
   in existing UTF-8 files. It saves each successful edit, runs the test
   on that revision and discards test writes. Results follow input order.
   Check `stage` (`generate`, `edit`, `test` or `passed`), `error` and the
-  per-command results in `edit` and `test`. The tool never applies a patch.
+  per-command results in `edit` and `test`. Adaptive results also identify
+  the `schedule` (`first`, `fallback` or `parallel`) for attempted repairs.
+  A `skipped` trial has a `skipReason` of `first-passed` or `first-stopped`.
+  A `duplicate` trial points to the other result. Neither counts as a pass.
+  The tool never applies a patch.
 - `hocket_run({ trial: "a", command: "python3 -m unittest" })` runs a
   foreground command in a fresh checkout of the recorded revision. Check
   `state`, `stdout`, `stderr` and `error`. The result also includes the task

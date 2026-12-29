@@ -82,6 +82,21 @@ async function probe(ctx) {
   assert.match(await command("diff small"), /\+one/);
   assert.match(await command("diff broad"), /\+two/);
   await command("drop all");
+
+  await command("start local alternate");
+  agent.session.append("turn/start", { turn: 3 });
+  const adaptive = await call("hocket_parallel", {
+    task: "Replace selected", strategy: "adaptive", files: [{ path: "answer", excerpt: "selected\n" }],
+    trials: [{ trial: "local", approach: "first fix" }, { trial: "alternate", approach: "second fix" }],
+    test: "grep -qx one answer",
+  });
+  agent.session.append("turn/end", { turn: 3, reason: { kind: "completed" } });
+  assert.deepEqual(adaptive.map(r => r.stage), ["passed", "skipped"]);
+  assert.equal(adaptive[1].skipReason, "first-passed");
+  assert.equal(streams, 3);
+  assert.deepEqual(approvals.slice(5), ["hocket_parallel", "hocket_run", "hocket_run"]);
+  assert.equal(await call("hocket_diff", { trial: "alternate" }), "");
+  await command("drop all");
 }
 
 export function apply(ctx) {
