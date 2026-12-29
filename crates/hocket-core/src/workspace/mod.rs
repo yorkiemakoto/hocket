@@ -145,6 +145,8 @@ pub(crate) struct Store {
     clone_checkouts: bool,
     #[cfg(target_os = "linux")]
     cache: objects::cache::Cache,
+    #[cfg(target_os = "linux")]
+    pub(crate) overlayfs: bool,
     // Short catalog operations use SQLite. Only diff/creation/removal need
     // this extra fence across filesystem operations. Admitted tasks have SQL pins.
     lifecycle: RwLock<()>,
@@ -209,6 +211,12 @@ impl Store {
             verifying: std::sync::Mutex::new(()),
             #[cfg(target_os = "linux")]
             cache: Default::default(),
+            #[cfg(target_os = "linux")]
+            overlayfs: {
+                use nix::sys::statfs::{statfs, OVERLAYFS_SUPER_MAGIC};
+                statfs(&scheduler.worktrees_root)
+                    .is_ok_and(|fs| fs.filesystem_type() == OVERLAYFS_SUPER_MAGIC)
+            },
             clone_checkouts: cow::supported(&root, &scheduler.worktrees_root)?,
             roots: PlainWorktreeBackend::new(root)?,
             tasks: PlainWorktreeBackend::new(&scheduler.worktrees_root)?,
