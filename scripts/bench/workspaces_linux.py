@@ -74,9 +74,15 @@ def load(results, require_overlayfs=False):
             assert t["queue_us"] >= 0 and t["backlog"] >= 0
             if row.get("drain_us") is not None and arm == SAVED:
                 assert t["cleanup_us"] >= 0 and t["ack_us"] >= 0
+            if "save_us" in t or "maintenance_wait_us" in t:
+                assert arm == SAVED and t["edit"]
+                for k in ("save_us", "maintenance_wait_us"):
+                    assert type(t.get(k)) is int and t[k] >= 0
             if "overlay_wait_us" in t:
                 assert arm == SAVED and t["overlay_wait_us"] >= 0
             assert t["submitted_ns"] <= t["first_ns"] <= t["exit_ns"] <= t["terminal_ns"] <= t["readable_ns"]
+            if "before_persist_ns" in t:
+                assert t["terminal_ns"] <= t["before_persist_ns"] <= t["readable_ns"]
         if row.get("overlay_batches"):
             assert arm == SAVED and len(row["overlay_batches"]) == len(tasks)
             for counts in row["overlay_batches"]:
@@ -88,6 +94,11 @@ def load(results, require_overlayfs=False):
                 assert packed >= 1024
             assert len(row["reused_blobs"]) == SESSIONS * TURNS
         rows.append(row)
+    for build in BUILDS:
+        edits = [t for r in rows if r["build"] == build and r["arm"] == SAVED
+                 for t in r["tasks"] if t["edit"]]
+        if any("save_us" in t for t in edits):
+            assert all("save_us" in t for t in edits), "incomplete workspace save timings"
     return rows
 
 
@@ -153,6 +164,23 @@ def report(rows):
                      f"{max(t['backlog'] for t in tasks)} |")
     lines += ["", "Edit handoff spans command exit through diff retrieval. Pending cleanup counts completed "
               "checkout directories sampled at handoff. Shutdown includes draining outstanding removals."]
+    lines += ["", "| Edits | Count | Exit to terminal p95 ms | Terminal to readable p95 ms | "
+              "Diff request p95 ms | Save p95 ms | Permit wait p95 ms |",
+              "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for build in BUILDS:
+        edits = [t for r in rows if r["build"] == build and r["arm"] == SAVED
+                 for t in r["tasks"] if t["edit"]]
+        terminal = p95((t["terminal_ns"] - t["exit_ns"]) / 1e6 for t in edits)
+        readable = p95((t["readable_ns"] - t["terminal_ns"]) / 1e6 for t in edits)
+        diff = save = wait = "n/a"
+        if all("before_persist_ns" in t for t in edits):
+            diff = f"{p95(t['readable_ns'] - t['before_persist_ns'] for t in edits) / 1e6:.1f}"
+        if all("save_us" in t for t in edits):
+            save = f"{p95(t['save_us'] for t in edits) / 1e3:.1f}"
+            wait = f"{p95(t['maintenance_wait_us'] for t in edits) / 1e3:.1f}"
+        lines.append(f"| {build} | {len(edits)} | {terminal:.1f} | {readable:.1f} | {diff} | {save} | {wait} |")
+    lines += ["", "Terminal is observed by the client. The next interval includes the log read and diff request. "
+              "Save and permit wait can overlap. Each p95 is ranked separately."]
     head = [r for r in candidate if r["arm"] == SAVED]
     if all(r.get("drain_us") is not None for r in head):
         tasks = [t for r in head for t in r["tasks"]]

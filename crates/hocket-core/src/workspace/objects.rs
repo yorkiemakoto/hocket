@@ -5,7 +5,7 @@ use crate::durability::SyncBatch;
 use crate::worktree::{gix_options, GixBackend};
 use gix::objs::{tree::EntryKind, Write as _};
 use gix::{ObjectId, Repository};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::process::{Command, Stdio};
@@ -825,9 +825,15 @@ impl Stamp {
     }
 }
 
+struct Original {
+    entry: (EntryKind, ObjectId),
+    stamp: Option<Stamp>,
+}
+
 pub(crate) struct Baseline {
-    files: Files,
-    stamps: BTreeMap<String, Stamp>,
+    // One lookup per tracked path in the post-command walk. Removing the
+    // entry also leaves us the exact set of deletions, including unstamped files.
+    files: HashMap<String, Original>,
 }
 
 impl Baseline {
@@ -837,24 +843,29 @@ impl Baseline {
         fence: &fs::Metadata,
         captured: Option<Vec<Stamp>>,
     ) -> Result<Self> {
-        let mut stamps = BTreeMap::new();
+        let mut originals = HashMap::with_capacity(files.len());
         let boundary = (fence.ctime(), fence.ctime_nsec());
         if captured.as_ref().is_some_and(|v| v.len() != files.len()) {
             return Err(git_error("incomplete workspace baseline"));
         }
         let mut captured = captured.into_iter().flatten();
-        for name in files.keys() {
+        for (name, entry) in files {
             let stamp = match captured.next() {
                 Some(stamp) => stamp,
-                None => Stamp::private(&root.join(name).symlink_metadata()?)?,
+                None => Stamp::private(&root.join(&name).symlink_metadata()?)?,
             };
             // Files in the same timestamp tick as the end of checkout may
             // have indistinguishable writes. Re-read those and coarse clocks.
-            if stamp.dev == fence.dev() && stamp.ctime.1 != 0 && stamp.ctime < boundary {
-                stamps.insert(name.clone(), stamp);
-            }
+            let reusable = stamp.dev == fence.dev() && stamp.ctime.1 != 0 && stamp.ctime < boundary;
+            originals.insert(
+                name,
+                Original {
+                    entry,
+                    stamp: reusable.then_some(stamp),
+                },
+            );
         }
-        Ok(Self { files, stamps })
+        Ok(Self { files: originals })
     }
 }
 
@@ -990,10 +1001,7 @@ pub(super) fn snapshot(
     baseline: Baseline,
 ) -> Result<Staged> {
     let repo = open_store(&dir.join("store.git"))?;
-    let Baseline {
-        files: mut previous,
-        stamps,
-    } = baseline;
+    let mut previous = baseline.files;
     let original_count = previous.len();
     let mut requested: BTreeSet<_> = include.iter().cloned().collect();
     if !path.symlink_metadata()?.is_dir() {
@@ -1010,28 +1018,37 @@ pub(super) fn snapshot(
     let mut reused = 0;
     let mut bytes = 0;
     let mut omitted = 0;
-    let mut dirs = vec![path.to_owned()];
+    // Reuse one relative path buffer for siblings. Most files only need
+    // dir-relative metadata and never need an absolute path for open().
+    let mut dirs = vec![String::new()];
     let mut scanned = 0;
-    while let Some(folder) = dirs.pop() {
-        for entry in fs::read_dir(folder)? {
+    while let Some(mut folder) = dirs.pop() {
+        let entries = fs::read_dir(path.join(&folder))?;
+        if !folder.is_empty() {
+            folder.push('/');
+        }
+        let prefix = folder.len();
+        for entry in entries {
             let entry = entry?;
             scanned += 1;
             if scanned > MAX_FILES {
                 return Err(Error::WorkspaceLimit("too many checkout entries".into()));
             }
-            let full = entry.path();
-            let name = full
-                .strip_prefix(path)
-                .unwrap()
-                .to_str()
-                .ok_or_else(|| invalid("workspace paths must be UTF-8"))?;
+            folder.truncate(prefix);
+            folder.push_str(
+                entry
+                    .file_name()
+                    .to_str()
+                    .ok_or_else(|| invalid("workspace paths must be UTF-8"))?,
+            );
+            let name = folder.as_str();
             if name == ".git" {
                 continue;
             }
             check_path(name)?;
             let ty = entry.file_type()?;
             if ty.is_dir() {
-                dirs.push(full);
+                dirs.push(name.to_owned());
                 continue;
             }
             if !ty.is_file() {
@@ -1064,14 +1081,14 @@ pub(super) fn snapshot(
             // Also bound a single materialized tree, even with duplicate paths.
             charge(&mut bytes, meta.len(), quota.limit)?;
             let stamp = Stamp::new(&meta);
-            if original.is_some() && stamps.get(name) == Some(&stamp) {
+            if original.as_ref().and_then(|old| old.stamp.as_ref()) == Some(&stamp) {
                 reused += 1;
                 continue;
             }
             let mut file = OpenOptions::new()
                 .read(true)
                 .custom_flags(nix::libc::O_NOFOLLOW)
-                .open(&full)?;
+                .open(entry.path())?;
             if Stamp::new(&file.metadata()?) != stamp {
                 return Err(Error::UncertainCheckout("file replaced during save".into()));
             }
@@ -1089,7 +1106,7 @@ pub(super) fn snapshot(
             };
             let id = gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, &data)
                 .map_err(git_error)?;
-            if original != Some((kind, id)) {
+            if original.map(|old| old.entry) != Some((kind, id)) {
                 quota.account(id, meta.len())?;
                 if !repo.has_object(id) {
                     repo.write_blob(&data).map_err(git_error)?;
@@ -1111,7 +1128,9 @@ pub(super) fn snapshot(
         build_tree(&repo, Files::new())?
     } else {
         let mut edit = repo.edit_tree(old).map_err(git_error)?;
-        for name in previous.keys() {
+        let mut deleted: Vec<_> = previous.into_keys().collect();
+        deleted.sort_unstable();
+        for name in deleted {
             edit.remove(name.as_str()).map_err(git_error)?;
         }
         for (name, (kind, id)) in changes {
@@ -1355,6 +1374,34 @@ pub(super) fn diff(dir: &Path, base: &str, tree: &str) -> Result<String> {
         return Err(git_error(status));
     }
     String::from_utf8(bytes).map_err(|_| git_error("diff is not UTF-8"))
+}
+
+#[test]
+fn baseline_pairs_sorted_paths_and_keeps_entries_with_ambiguous_stamps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fence = fs::metadata(tmp.path()).unwrap();
+    let mut earlier = Stamp::new(&fence);
+    earlier.ctime = (fence.ctime() - 1, 1);
+    let same_tick = Stamp::new(&fence);
+    let mut coarse = Stamp::new(&fence);
+    coarse.ctime = (fence.ctime() - 1, 0);
+    let id = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, b"ok").unwrap();
+    let files = Files::from([
+        ("z".into(), (EntryKind::Blob, id)),
+        ("a".into(), (EntryKind::BlobExecutable, id)),
+        ("b".into(), (EntryKind::Blob, id)),
+    ]);
+    let base = Baseline::capture(
+        tmp.path(),
+        files,
+        &fence,
+        Some(vec![earlier, same_tick, coarse]),
+    )
+    .unwrap();
+    assert_eq!(base.files["a"].entry.0, EntryKind::BlobExecutable);
+    assert!(base.files["a"].stamp.is_some());
+    assert!(base.files["b"].stamp.is_none());
+    assert!(base.files["z"].stamp.is_none());
 }
 
 #[cfg(all(test, target_os = "linux"))]

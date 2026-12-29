@@ -942,48 +942,69 @@ impl TaskScheduler {
         let checkout = self.task(id).and_then(|t| t.worktree_path);
         let mut saved = None;
         let store = self.inner.workspaces.clone().unwrap();
-        // Fast Linux checkouts can outpace both removers. Transfer the
-        // leases to a bounded maintenance slot before releasing the next
-        // task. Cancellation and deadlines still take priority over waiting.
         let mut cleanup = None;
-        if cfg!(target_os = "linux") && checkout.is_some() && failure.is_none() && !*cancel.borrow()
-        {
-            tokio::select! {
-                biased;
-                _ = cancel.changed() => (),
-                _ = wait_for_deadline(queued.deadline) => (),
-                permit = store.maintenance.clone().acquire_owned() => {
-                    cleanup = Some(permit.expect("cleanup gate"));
+        if failure.is_none() && !*cancel.borrow() && !queued.expired() {
+            let reserve = cfg!(target_os = "linux") && checkout.is_some();
+            let save = input.save;
+            let staging_cancel = cancel.clone();
+            let start = Instant::now();
+            let handoff = async {
+                let permit = if reserve {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.changed() => None,
+                        _ = wait_for_deadline(queued.deadline) => None,
+                        permit = store.maintenance.clone().acquire_owned() => Some(permit.expect("cleanup gate")),
+                    }
+                } else if save {
+                    store.maintenance.clone().try_acquire_owned().ok()
+                } else {
+                    None
+                };
+                if save && permit.is_some() {
+                    leases.release_all();
+                    self.record_leases(id, &leases);
                 }
-            }
-        }
-        if input.save && failure.is_none() && !*cancel.borrow() && !queued.expired() {
-            let scheduler = self.clone();
-            let path = checkout.clone();
-            // Without a reserved cleanup slot, keep the original handoff:
-            // try a permit for the save alone, or save on the current leases.
-            let permit = if cleanup.is_none() {
-                store.maintenance.clone().try_acquire_owned().ok()
-            } else {
-                None
+                (permit, start.elapsed())
             };
-            if cleanup.is_some() || permit.is_some() {
-                leases.release_all();
-                self.record_leases(id, &leases);
+            let stage = async {
+                if !save || *staging_cancel.borrow() || queued.expired() {
+                    return None;
+                }
+                let scheduler = self.clone();
+                let path = checkout.clone();
+                let began = Instant::now();
+                let result = tokio::task::spawn_blocking(move || {
+                    let (store, db) = scheduler.workspace_store()?;
+                    let path = path.ok_or_else(|| storage("missing workspace checkout"))?;
+                    let baseline = baseline.ok_or_else(|| storage("missing workspace baseline"))?;
+                    store.stage(db, &input, &path, baseline)
+                })
+                .await
+                .map_err(|e| HocketError::UncertainCheckout(e.to_string()))
+                .and_then(|v| v);
+                Some((result, began.elapsed()))
+            };
+
+            // Poll the FIFO gate first. Under OverlayFS removal pressure the
+            // save can run on the command's leases until a permit takes over.
+            // Join even on cancellation: staging may still be writing a pin.
+            let ((permit, wait), staged) = if reserve && save && store.overlay_task_root() {
+                tokio::join!(biased; handoff, stage)
+            } else {
+                (handoff.await, stage.await)
+            };
+            if reserve {
+                cleanup = permit;
             }
-            let result = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                let (store, db) = scheduler.workspace_store()?;
-                let path = path.ok_or_else(|| storage("missing workspace checkout"))?;
-                let baseline = baseline.ok_or_else(|| storage("missing workspace baseline"))?;
-                store.stage(db, &input, &path, baseline)
-            })
-            .await
-            .map_err(|e| HocketError::UncertainCheckout(e.to_string()))
-            .and_then(|v| v);
-            match result {
-                Ok(version) => saved = Some(version),
-                Err(err) => failure = Some(err),
+            if let Some((result, elapsed)) = staged {
+                tracing::debug!(target: "hocket::timing", task = %id,
+                    save_us = ?elapsed.as_micros(), maintenance_wait_us = ?wait.as_micros(),
+                    "workspace staged");
+                match result {
+                    Ok(version) => saved = Some(version),
+                    Err(err) => failure = Some(err),
+                }
             }
         }
         leases.release_all();

@@ -424,6 +424,13 @@ impl Store {
         self.cache.take_idle()
     }
 
+    pub(crate) fn overlay_task_root(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.overlay_checkouts.is_some();
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
     pub(crate) fn cleanup(&self, checkout: &Path) -> Result<()> {
         let root = checkout
             .parent()

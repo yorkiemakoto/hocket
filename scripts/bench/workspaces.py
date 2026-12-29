@@ -199,6 +199,11 @@ def leg(arm, sessions=2, upstream=None, *, daemon_path=DAEMON):
             if drain and arm == SAVED:
                 ((remove, ack),) = re.findall(rf'task="?{tid}"? cleanup_us=(\d+) ack_us=(\d+)', log)
                 row.update(cleanup_us=int(remove), ack_us=int(ack))
+                saves = re.findall(rf'task="?{tid}"? save_us=(\d+) maintenance_wait_us=(\d+)', log)
+                if saves:
+                    ((save_us, wait_us),) = saves
+                    assert row["edit"]
+                    row.update(save_us=int(save_us), maintenance_wait_us=int(wait_us))
             assert row["submitted_ns"] <= row["first_ns"] <= row["exit_ns"] <= row["terminal_ns"]
             assert row["terminal_ns"] <= row["before_persist_ns"] <= row["readable_ns"]
         retained = root / ("carry" if arm == CLIENT else "spaces")

@@ -195,17 +195,17 @@ CPU capacity among checkouts, keeping at least one writer per checkout.
 The same writers continue while pressure is steady. When the budget
 changes, they finish their batches and resize the group. The checkout
 restores file order before pairing paths with their metadata.
-This adjustment changes only file creation. The two-slot limit on saves
-and cleanup still applies at handoff. Other filesystems keep the same
-writer count throughout each checkout.
+The two-slot limit on background maintenance still applies at handoff.
+Other filesystems keep the same writer count throughout each checkout.
 
 A writer records file identity, size, mode, mtime and ctime before commands
 start. The parallel Linux path takes these readings from the open file
-descriptors before closing them. It scans the checkout again on save.
+descriptors before closing them. On save, the scan looks up the original
+blob and its metadata together. Paths left in the table are deletions.
 A match can reuse the prior blob only when its ctime is strictly earlier
-than the final index write
-on the same device. Ambiguous timestamps, replacements and metadata changes force a
-reread. The scan still checks file types, link counts, new paths, deletions
+than the final index write on the same device. Ambiguous timestamps,
+replacements and metadata changes force a reread. The scan still checks
+file types, link counts, new paths, deletions
 and the size of the complete revision. Only changed tree paths need editing.
 Treat the daemon's private files as off limits to commands and other writers.
 
@@ -261,12 +261,19 @@ object needed for migration aborts the upgrade. Older daemons cannot open
 the upgraded database. To roll back, restore the matching backup.
 
 A task can stay in `running` with no command slots while it saves. Saves and
-cleanup share two background permits. On Linux a successful command waits
-for one of them before handing off its slots. The same permit covers save
-and removal so faster checkouts cannot leave an unbounded queue of completed
-directories. Other hosts can save on the original slots if both permits
-are busy. Wait for the terminal event and check `workspace.saved` before
-using the new revision.
+cleanup share two background permits. On Linux a successful command needs
+a permit before it can release its slots and publish a revision. It keeps
+that permit through removal and the database acknowledgement.
+
+On OverlayFS, if both permits are busy, the writer starts the snapshot
+on its existing CPU and I/O slots while it waits in the same FIFO queue.
+If the permit arrives first, it releases those slots and finishes saving
+in the background. If the snapshot finishes first, it stays private until
+handoff. Cancellation and deadlines still wait for an in-flight save to
+return and leave the head unchanged. Other Linux filesystems wait for a
+permit before starting the save. Other hosts can save on the original slots
+if both permits are busy. Wait for the terminal event and check
+`workspace.saved` before using the new revision.
 
 On Linux, shutdown releases an idle decoded base cache alongside the final
 removals. The scheduler joins both before reporting that it stopped.
@@ -493,8 +500,16 @@ four writers in that order, one array per large direct checkout. Older
 recordings can still report time spent waiting before checkout. The
 separate fork test verifies revision isolation and recovery.
 
-For a comparison against the previous adaptive checkout, set
-`workspace_base` to `82fa649d018ef4967ab3c778d84f7a65effd1019`.
+For a comparison against the cleanup optimization before overlapping saves,
+set `workspace_base` to `e80f8b1153190e85a96701654e031e00f66dcbc5`.
+Edit handoff runs from command exit through retrieval of the saved diff.
+The report splits it at the terminal event observed by the client. The
+second interval includes reading the log. The diff request is also shown
+separately. Each p95 uses the nearest rank across 40 edits per build.
+The daemon records staging time (`save_us`) and the wait for a background
+permit (`maintenance_wait_us`). They can overlap, and their percentiles
+refer to independently ranked observations.
+
 The driver keeps timing through observed process exit (`shutdown_s`).
 `drain_us` measures the scheduler wait after HTTP connections drain.
 Each saved-workspace task records directory removal (`cleanup_us`) and
