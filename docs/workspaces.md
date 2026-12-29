@@ -298,6 +298,20 @@ their share between batches, with at least one writer per checkout.
 The share returns when staging finishes, including on error. The main
 cleanup thread keeps removing files throughout.
 
+During large direct Linux checkouts each writer keeps one parent directory
+open while creating adjacent siblings. It uses `openat` with exclusive
+creation for each file and takes metadata from the descriptor it wrote.
+This saves repeated path traversal before the command's first read.
+
+When saving at least 1,024 tracked files on Linux with four or more CPUs
+and multiple top-level directories, the caller can share the scan with
+one helper. On OverlayFS the helper yields between directories if another
+large checkout or save starts. The caller joins the helper and drains
+any remaining directories before checking deletions. Both workers share
+one entry limit and their combined byte count must fit the tree quota.
+Tracked paths already validated in the original tree still get fresh file
+type and metadata checks. New names go through the full path policy.
+
 The writer reserves a private revision ID in the same SQLite transaction
 that admits the task (`synchronous=FULL`). Linux uses that durable record
 for recovery, saving a separate marker file and directory sync. The walk
@@ -488,13 +502,13 @@ artifact directory to `python scripts/bench/workspaces_linux.py`.
 Open [Actions → Benchmark](https://github.com/yorkiemakoto/hocket/actions/workflows/benchmark.yml),
 choose **Run workflow**, select the revision to test and set **mode** to
 `overlayfs`. The default `workspace_base` is `f78e5dd`, just before the
-OverlayFS change. To isolate the change to snapshot flushing, compare
-with `6a44661` and set `ref` to the branch under test.
+OverlayFS change. To isolate the checkout and scan changes, compare
+with `ad45dcf` and set `ref` to the branch under test.
 
 ```bash
 ref=main
 gh workflow run benchmark.yml --repo yorkiemakoto/hocket --ref "$ref" \
-  -f mode=overlayfs -f workspace_base=6a446613795d23ef60c5181aef66457af6a229c7
+  -f mode=overlayfs -f workspace_base=ad45dcfdba60c74ed8c143b6d9b9c291271ea378
 ```
 
 Both release binaries run in the same offline Ubuntu container (4 CPUs,
@@ -523,6 +537,15 @@ parallelism. The raw `overlay_batches` arrays hold counts for one through
 four writers in that order, one array per large direct checkout. Older
 recordings can still report time spent waiting before checkout. The
 separate fork test verifies revision isolation and recovery.
+
+First read spans submission through the command's first read across 80
+workspace tasks per build. The report also subtracts each task's queue
+time before ranking. That interval still includes command startup. Checkout
+covers revision lookup, tree listing, writing files and Git setup, including
+baseline capture for writers. The report shows the actual task at the
+first-read p95 alongside independently ranked stage times. Do not add the
+percentiles. Save scans cover only the 40 edits. `scan_files` includes
+omitted regular files and `helper_files` counts the subset the helper saw.
 
 To compare save-aware scheduling with the earlier checkout policy, set
 `workspace_base` to `ef6710d7336a841eda1760e9499e4e3de5992fd3`.

@@ -7,7 +7,7 @@ import statistics
 import subprocess
 from pathlib import Path
 
-from workspaces import CLIENT, COMMIT_PHASES, SAVED, SAVE_PHASES, TURNS, leg
+from workspaces import CHECKOUT_PHASES, CLIENT, COMMIT_PHASES, SAVED, SAVE_PHASES, TURNS, leg
 
 # For each binary the original order remains CWWC, WCCW. Swap which
 # binary goes first in each arm and again at the start of block two.
@@ -72,6 +72,18 @@ def load(results, require_overlayfs=False):
             assert t["id"] not in ids
             ids.add(t["id"])
             assert t["queue_us"] >= 0 and t["backlog"] >= 0
+            if any(k in t for k in CHECKOUT_PHASES + ("scan_files", "helper_files")):
+                assert arm == SAVED
+                for k in CHECKOUT_PHASES:
+                    assert type(t.get(k)) is int and t[k] >= 0
+                assert t["entries_us"] + t["materialize_us"] + t["setup_us"] <= t["checkout_us"]
+                assert 1000 * (t["queue_us"] + t["checkout_us"]) <= t["first_ns"] - t["submitted_ns"]
+                if t["edit"]:
+                    assert "scan_us" in t
+                    assert type(t.get("scan_files")) is int and type(t.get("helper_files")) is int
+                    assert 0 <= t["helper_files"] <= t["scan_files"]
+                else:
+                    assert "scan_files" not in t and "helper_files" not in t
             if row.get("drain_us") is not None and arm == SAVED:
                 assert t["cleanup_us"] >= 0 and t["ack_us"] >= 0
             if "save_us" in t or "maintenance_wait_us" in t:
@@ -113,6 +125,8 @@ def load(results, require_overlayfs=False):
         tasks = [t for r in rows if r["build"] == build and r["arm"] == SAVED for t in r["tasks"]]
         if any("db_commit_us" in t for t in tasks):
             assert all("db_commit_us" in t for t in tasks), "incomplete commit timings"
+        if any("checkout_us" in t for t in tasks):
+            assert all("checkout_us" in t for t in tasks), "incomplete checkout timings"
         edits = [t for t in tasks if t["edit"]]
         if any("save_us" in t for t in edits):
             assert all("save_us" in t for t in edits), "incomplete workspace save timings"
@@ -153,6 +167,7 @@ def report(rows):
                      f"| {overhead(group[:4]):+.2%} | {overhead(group[4:]):+.2%} | {imports:.4f} "
                      f"| {read:.1f} | {clones}/{len(tasks)} |")
     candidate = [r for r in rows if r["build"] == "head"]
+    head = [r for r in candidate if r["arm"] == SAVED]
     blocks = [overhead(candidate[:4]), overhead(candidate[4:])]
     passing = sum(v <= 1.05 - 1 for v in blocks)
     lines += [
@@ -183,6 +198,29 @@ def report(rows):
                      f"{max(t['backlog'] for t in tasks)} |")
     lines += ["", "Edit handoff spans command exit through diff retrieval. Pending cleanup counts completed "
               "checkout directories sampled at handoff. Shutdown includes draining outstanding removals."]
+    if any("checkout_us" in t for r in rows for t in r["tasks"]):
+        lines += ["", "| Workspace | First read less queue | Checkout | List tree | Write files | Git setup | "
+                  "Save scan | Scans with helper work |",
+                  "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        for build in BUILDS:
+            tasks = [t for r in rows if r["build"] == build and r["arm"] == SAVED for t in r["tasks"]]
+            edits = [t for t in tasks if t["edit"]]
+            first = p95((t["first_ns"] - t["submitted_ns"]) / 1e6 - t["queue_us"] / 1e3 for t in tasks)
+            row = [build, f"{first:.1f}"]
+            for key in (*CHECKOUT_PHASES, "scan_us"):
+                group = edits if key == "scan_us" else tasks
+                row.append(f"{p95(t[key] for t in group) / 1e3:.1f}" if key in group[0] else "n/a")
+            helpers = sum(t.get("helper_files", 0) > 0 for t in edits)
+            row.append(f"{helpers}/{len(edits)}" if "helper_files" in edits[0] else "n/a")
+            lines.append("| " + " | ".join(row) + " |")
+        lines += ["", "Times are independent p95s in ms. Queue time is removed per task before ranking. "
+                  "The save scan covers edits only. A helper counts when it processed at least one file."]
+        head_reads = sorted((t for r in head for t in r["tasks"]), key=lambda t: t["first_ns"] - t["submitted_ns"])
+        tail = head_reads[math.ceil(.95 * len(head_reads)) - 1]
+        if "checkout_us" in tail:
+            lines += ["", f"At the head first-read p95 (`{tail['id']}`), queueing took {tail['queue_us']/1e3:.1f} ms "
+                      f"and checkout took {tail['checkout_us']/1e3:.1f} ms, including "
+                      f"{tail['materialize_us']/1e3:.1f} ms to write files."]
     lines += ["", "| Edits | Count | Exit to terminal p95 ms | Terminal to readable p95 ms | "
               "Diff request p95 ms | Save p95 ms | Permit wait p95 ms |",
               "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
@@ -217,7 +255,6 @@ def report(rows):
         lines += ["", "Marker covers the separate on-disk marker only. The Linux catalog reservation "
                   "is part of admission. Files hinted counts successful writeback requests. "
                   "Sync includes waiting for the files, directories and private ref."]
-    head = [r for r in candidate if r["arm"] == SAVED]
     edits = [t for r in head for t in r["tasks"] if t["edit"]]
     if all("db_commit_us" in t for t in edits):
         phases = SAVE_PHASES + COMMIT_PHASES

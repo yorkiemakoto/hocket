@@ -1010,6 +1010,7 @@ impl TaskScheduler {
                             preparation_us = ?t.preparation.as_micros(),
                             quota_us = ?t.quota.as_micros(), tree_us = ?t.tree.as_micros(),
                             sync_us = ?t.sync.as_micros(), writeback_files = t.writeback_files,
+                            scan_files = t.scan_files, helper_files = t.helper_files,
                             "workspace snapshot stages");
                         saved = Some(version);
                     }

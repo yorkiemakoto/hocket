@@ -24,6 +24,7 @@ TURNS = 5
 CLIENT, SAVED = "client", "workspace"
 SAVE_PHASES = ("marker_us", "scan_us", "preparation_us", "quota_us", "tree_us", "sync_us")
 COMMIT_PHASES = ("db_wait_us", "db_write_us", "db_commit_us")
+CHECKOUT_PHASES = ("checkout_us", "entries_us", "materialize_us", "setup_us")
 SOURCE = "".join(
     f"def gate{i}(used, limit): return used <= limit\n" for i in range(TURNS)
 )
@@ -200,6 +201,10 @@ def leg(arm, sessions=2, upstream=None, *, daemon_path=DAEMON):
                 (wait,) = waits
                 row["overlay_wait_us"] = int(wait)
             if drain and arm == SAVED:
+                if "workspace checkout stages" in log:
+                    pattern = " ".join(rf"{key}=(\d+)" for key in CHECKOUT_PHASES)
+                    (values,) = re.findall(rf'task="?{tid}"? {pattern}', log)
+                    row.update(zip(CHECKOUT_PHASES, map(int, values), strict=True))
                 ((remove, ack),) = re.findall(rf'task="?{tid}"? cleanup_us=(\d+) ack_us=(\d+)', log)
                 row.update(cleanup_us=int(remove), ack_us=int(ack))
                 saves = re.findall(rf'task="?{tid}"? save_us=(\d+) maintenance_wait_us=(\d+)', log)
@@ -218,6 +223,10 @@ def leg(arm, sessions=2, upstream=None, *, daemon_path=DAEMON):
                         (submitted,) = hints
                         assert row["edit"]
                         row["writeback_files"] = int(submitted)
+                    if "workspace checkout stages" in log and row["edit"]:
+                        ((seen, helper),) = re.findall(
+                            rf'task="?{tid}"? marker_us=\d+ .*?scan_files=(\d+) helper_files=(\d+)', log)
+                        row.update(scan_files=int(seen), helper_files=int(helper))
             assert row["submitted_ns"] <= row["first_ns"] <= row["exit_ns"] <= row["terminal_ns"]
             assert row["terminal_ns"] <= row["before_persist_ns"] <= row["readable_ns"]
         retained = root / ("carry" if arm == CLIENT else "spaces")

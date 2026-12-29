@@ -100,6 +100,8 @@ pub(crate) struct SaveTiming {
     pub tree: Duration,
     pub sync: Duration,
     pub writeback_files: usize,
+    pub scan_files: usize,
+    pub helper_files: usize,
 }
 
 impl WorkspaceTask {
@@ -421,12 +423,19 @@ impl Store {
         task: &str,
         input: &Binding,
     ) -> Result<(PathBuf, Option<Baseline>)> {
+        let start = std::time::Instant::now();
         let (ws, tree) = db.revision(&input.id, &input.revision, true)?;
         let (dir, base) = self.paths(db, &ws)?;
         let checkout = self.tasks.create(&dir, &ws.base, task)?;
         let repo = checkout.join("repo");
         match objects::checkout(&dir, &ws, &tree, &repo, self, base.as_deref(), input.save) {
-            Ok(baseline) => Ok((repo, baseline)),
+            Ok(ready) => {
+                tracing::debug!(target:"hocket::timing", task = %task,
+                    checkout_us = ?start.elapsed().as_micros(), entries_us = ?ready.entries.as_micros(),
+                    materialize_us = ?ready.materialize.as_micros(), setup_us = ?ready.setup.as_micros(),
+                    "workspace checkout stages");
+                Ok((repo, ready.baseline))
+            }
             Err(e) => {
                 self.tasks.retire(&checkout)?;
                 Err(e)
@@ -454,13 +463,13 @@ impl Store {
         let (dir, base) = self.paths(db, &ws)?;
         let (revision, abandoned) = db.reserved_save(task, input)?;
         self.reconcile_save(db, &ws.id, &dir, abandoned.then_some(revision.as_str()))?;
-        let quota = objects::Quota::new(db, &ws, self.config.max_bytes, base.as_deref())?;
+        let context = objects::SaveContext::new(db, &ws, self, base.as_deref())?;
         objects::snapshot(
             &dir,
             &tree,
             path,
             &input.include_new,
-            quota,
+            context,
             baseline,
             revision,
         )

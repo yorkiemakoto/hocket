@@ -9,6 +9,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::process::{Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Mutex,
+};
 use std::time::Instant;
 
 const PARALLEL_FILES: usize = 1024;
@@ -511,11 +515,10 @@ pub(super) fn history(dir: &Path, trees: &[String]) -> Result<Charges> {
 fn write_file(root: &Path, name: &str, kind: EntryKind, data: &[u8]) -> Result<()> {
     let target = root.join(name);
     fs::create_dir_all(target.parent().unwrap())?;
-    write_contents(&target, kind, data).map(drop)
+    write_contents(File::create_new(target)?, kind, data).map(drop)
 }
 
-fn write_contents(target: &Path, kind: EntryKind, data: &[u8]) -> Result<File> {
-    let mut file = File::create_new(target)?;
+fn write_contents(mut file: File, kind: EntryKind, data: &[u8]) -> Result<File> {
     file.write_all(data)?;
     if kind == EntryKind::BlobExecutable {
         file.set_permissions(fs::Permissions::from_mode(0o755))?;
@@ -623,6 +626,18 @@ fn overlay_chunks<T: Sync, U: Send>(
     ))
 }
 
+// Resolve a shared parent just once for adjacent siblings. Only the final
+// component of a validated tree path is passed to openat. Keep create_new's
+// exclusive create and umask semantics, including for duplicate paths.
+#[cfg(target_os = "linux")]
+fn create_sibling(parent: &File, name: &str) -> std::io::Result<File> {
+    use nix::fcntl::{openat, OFlag};
+    use nix::sys::stat::Mode;
+    let flags =
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
+    Ok(openat(parent, name, flags, Mode::from_bits_truncate(0o666))?.into())
+}
+
 // Keep siblings together, and sample writable baselines on the same file
 // descriptors that populated them. Workers join before creating the fence.
 #[cfg(target_os = "linux")]
@@ -637,16 +652,25 @@ fn parallel_checkout(
     let entries: Vec<_> = files.iter().collect();
     let store = src.clone();
     let chunks = checkout_chunks(&entries, workspace, move |chunk| {
-        let mut last = PathBuf::new();
+        let mut last = None;
         let mut hits = 0;
         let mut stamps = Vec::with_capacity(if save { chunk.len() } else { 0 });
         for &(name, &(kind, id)) in chunk {
-            let target = root.join(name);
-            let parent = target.parent().unwrap();
-            if parent != last {
-                fs::create_dir_all(parent)?;
-                last = parent.to_owned();
-            }
+            let (folder, leaf) = name.rsplit_once('/').unwrap_or(("", name));
+            let parent = match &last {
+                Some((prev, dir)) if *prev == folder => dir,
+                _ => {
+                    let parent = root.join(folder);
+                    fs::create_dir_all(&parent)?;
+                    let dir = File::options()
+                        .read(true)
+                        .custom_flags(
+                            nix::libc::O_PATH | nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW,
+                        )
+                        .open(parent)?;
+                    &last.insert((folder, dir)).1
+                }
+            };
             let blob;
             let bytes = if let Some(hit) = cache.and_then(|base| base.read(id)) {
                 hits += 1;
@@ -658,7 +682,8 @@ fn parallel_checkout(
                 }
                 &blob.data
             };
-            let file = write_contents(&target, kind, bytes)?;
+            let file = create_sibling(parent, leaf)?;
+            let file = write_contents(file, kind, bytes)?;
             if save {
                 stamps.push(Stamp::private(&file.metadata()?)?);
             }
@@ -820,13 +845,13 @@ impl Stamp {
 }
 
 struct Original {
+    present: AtomicBool,
     entry: (EntryKind, ObjectId),
     stamp: Option<Stamp>,
 }
 
 pub(crate) struct Baseline {
-    // One lookup per tracked path in the post-command walk. Removing the
-    // entry also leaves us the exact set of deletions, including unstamped files.
+    // One lookup per tracked path in the post-command walk.
     files: HashMap<String, Original>,
 }
 
@@ -859,6 +884,7 @@ impl Baseline {
             originals.insert(
                 name,
                 Original {
+                    present: AtomicBool::new(false),
                     entry,
                     stamp: reusable.then_some(stamp),
                 },
@@ -866,6 +892,13 @@ impl Baseline {
         }
         Ok(Self { files: originals })
     }
+}
+
+pub(super) struct Checkout {
+    pub baseline: Option<Baseline>,
+    pub entries: Duration,
+    pub materialize: Duration,
+    pub setup: Duration,
 }
 
 pub(super) fn checkout(
@@ -876,7 +909,8 @@ pub(super) fn checkout(
     store: &Store,
     shared: Option<&Path>,
     save: bool,
-) -> Result<Option<Baseline>> {
+) -> Result<Checkout> {
+    let start = Instant::now();
     let base = &ws.base;
     let bare = dir.join("store.git");
     let mut src = open_store(&bare)?;
@@ -888,6 +922,7 @@ pub(super) fn checkout(
         .tree_id()
         .map_err(git_error)?;
     let files = entries(&src, oid(tree)?)?;
+    let listed = Instant::now();
     let seed = store.clone_checkouts.then(|| shared.unwrap_or(dir));
     #[cfg(target_os = "linux")]
     let seed = seed.filter(|_| !prefer_direct_reads(files.len(), ws.retained_bytes));
@@ -920,6 +955,7 @@ pub(super) fn checkout(
             None
         }
     };
+    let written = Instant::now();
     let admin = path.join(".git");
     init_git(&admin, src.object_hash(), store.checkout_fs, false)?;
     fs::write(admin.join("HEAD"), format!("{base}\n"))?;
@@ -945,26 +981,33 @@ pub(super) fn checkout(
             .map_err(git_error)?;
         file.flush()?;
     }
-    save.then(|| Baseline::capture(path, files, &index_file.metadata()?, captured))
-        .transpose()
+    let baseline = save
+        .then(|| Baseline::capture(path, files, &index_file.metadata()?, captured))
+        .transpose()?;
+    Ok(Checkout {
+        baseline,
+        entries: listed - start,
+        materialize: written - listed,
+        setup: written.elapsed(),
+    })
 }
 
 // The immutable base's object set and the SQL ledger of published deltas
 // determine membership. Loose files alone can include failed saves.
-pub(super) struct Quota<'a> {
+pub(super) struct SaveContext<'a> {
     db: &'a Database,
     workspace: &'a str,
     shared: Option<Repository>,
-    limit: u64,
+    store: &'a Store,
     retained: u64,
     added: Charges,
 }
 
-impl<'a> Quota<'a> {
+impl<'a> SaveContext<'a> {
     pub(super) fn new(
         db: &'a Database,
         ws: &'a Workspace,
-        limit: u64,
+        store: &'a Store,
         shared: Option<&Path>,
     ) -> Result<Self> {
         Ok(Self {
@@ -973,7 +1016,7 @@ impl<'a> Quota<'a> {
             shared: shared
                 .map(|p| open_store(&p.join("store.git")))
                 .transpose()?,
-            limit,
+            store,
             retained: ws.retained_bytes,
             added: Charges::new(),
         })
@@ -984,7 +1027,7 @@ impl<'a> Quota<'a> {
             && !self.shared.as_ref().is_some_and(|base| base.has_object(id))
             && !self.db.charged(self.workspace, id)?
         {
-            charge(&mut self.retained, size, self.limit)?;
+            charge(&mut self.retained, size, self.store.config.max_bytes)?;
             self.added.insert(id, size);
         }
         Ok(())
@@ -1017,40 +1060,36 @@ impl Candidate {
     }
 }
 
+#[derive(Default)]
 struct Scan {
     candidates: Vec<Candidate>,
     reused: usize,
     bytes: u64,
     omitted: usize,
+    helper_files: usize,
 }
 
-// Read only the checkout. Keep metadata for possible changes, never
-// file contents or open descriptors. The remaining originals are deletions.
-fn scan_checkout(
-    path: &Path,
-    include: &[String],
+// Each directory has a single owner. Workers share the immutable baseline
+// and record only presence, never file contents or open descriptors.
+struct Walk<'a> {
+    path: &'a Path,
+    previous: &'a HashMap<String, Original>,
     limit: u64,
-    previous: &mut HashMap<String, Original>,
-) -> Result<Scan> {
-    let mut requested: BTreeSet<_> = include.iter().cloned().collect();
-    let mut candidates = Vec::new();
-    let mut reused = 0;
-    let mut bytes = 0;
-    let mut omitted = 0;
-    // Reuse one relative path buffer for siblings. Most files only need
-    // dir-relative metadata and never need an absolute path for open().
-    let mut dirs = vec![String::new()];
-    let mut scanned = 0;
-    while let Some(mut folder) = dirs.pop() {
-        let entries = fs::read_dir(path.join(&folder))?;
+    requested: BTreeMap<&'a str, AtomicBool>,
+    dirs: Mutex<Vec<String>>,
+    scanned: AtomicUsize,
+}
+
+impl Walk<'_> {
+    fn directory(&self, mut folder: String, scan: &mut Scan) -> Result<()> {
+        let entries = fs::read_dir(self.path.join(&folder))?;
         if !folder.is_empty() {
             folder.push('/');
         }
         let prefix = folder.len();
         for entry in entries {
             let entry = entry?;
-            scanned += 1;
-            if scanned > MAX_FILES {
+            if self.scanned.fetch_add(1, Ordering::Relaxed) >= MAX_FILES {
                 return Err(Error::WorkspaceLimit("too many checkout entries".into()));
             }
             folder.truncate(prefix);
@@ -1064,23 +1103,31 @@ fn scan_checkout(
             if name == ".git" {
                 continue;
             }
-            check_path(name)?;
+            // A byte-for-byte match was already validated when reading the
+            // original Git tree. New names, including directories, must pass
+            // the same path policy even if omitted from the snapshot.
+            let original = self.previous.get(name);
+            if original.is_none() {
+                check_path(name)?;
+            }
             let ty = entry.file_type()?;
             if ty.is_dir() {
-                dirs.push(name.to_owned());
+                crate::lock(&self.dirs).push(name.to_owned());
                 continue;
             }
             if !ty.is_file() {
                 return Err(invalid("symlinks and special files cannot be saved"));
             }
-            let explicit = requested.remove(name);
-            let original = previous.remove_entry(name);
+            let explicit = self.requested.get(name);
+            if let Some(found) = explicit {
+                found.store(true, Ordering::Relaxed);
+            }
             if original.is_none() {
-                if !explicit {
-                    omitted += 1;
+                if explicit.is_none() {
+                    scan.omitted += 1;
                     continue;
                 }
-                let status = git(path)
+                let status = git(self.path)
                     .env_remove("GIT_LITERAL_PATHSPECS")
                     .args(["check-ignore", "--quiet", "--no-index", "--", name])
                     .stderr(Stdio::null())
@@ -1098,32 +1145,100 @@ fn scan_checkout(
                 return Err(invalid("workspace files must be private regular files"));
             }
             // Also bound a single materialized tree, even with duplicate paths.
-            charge(&mut bytes, meta.len(), limit)?;
+            charge(&mut scan.bytes, meta.len(), self.limit)?;
             let stamp = Stamp::new(&meta);
-            if original.as_ref().and_then(|(_, old)| old.stamp.as_ref()) == Some(&stamp) {
-                reused += 1;
-                continue;
+            if let Some(old) = original {
+                old.present.store(true, Ordering::Relaxed);
+                if old.stamp.as_ref() == Some(&stamp) {
+                    scan.reused += 1;
+                    continue;
+                }
             }
-            let (name, original) = match original {
-                Some((name, old)) => (name, Some(old.entry)),
-                None => (name.to_owned(), None),
-            };
-            candidates.push(Candidate {
-                name,
-                original,
+            scan.candidates.push(Candidate {
+                name: name.to_owned(),
+                original: original.map(|old| old.entry),
                 stamp,
             });
         }
+        Ok(())
     }
-    if !requested.is_empty() {
+
+    fn drain(&self, scan: &mut Scan, activity: Option<&AtomicUsize>) -> Result<()> {
+        // The helper yields between directories when an OverlayFS checkout
+        // or another large save starts. The caller always runs to completion.
+        while activity.is_none_or(|n| n.load(Ordering::Relaxed) <= 1) {
+            // Release the queue lock before doing I/O or queuing children.
+            let next = crate::lock(&self.dirs).pop();
+            let Some(folder) = next else { return Ok(()) };
+            self.directory(folder, scan)?;
+        }
+        Ok(())
+    }
+}
+
+fn scan_checkout(
+    path: &Path,
+    include: &[String],
+    limit: u64,
+    previous: &mut HashMap<String, Original>,
+    activity: Option<&AtomicUsize>,
+) -> Result<Scan> {
+    let walk = Walk {
+        path,
+        previous,
+        limit,
+        requested: include
+            .iter()
+            .map(|s| (s.as_str(), AtomicBool::new(false)))
+            .collect(),
+        dirs: Mutex::default(),
+        scanned: AtomicUsize::new(0),
+    };
+    let mut scan = Scan::default();
+    walk.directory(String::new(), &mut scan)?;
+    // Only a large Linux tree with enough CPU and independent directories
+    // gets a helper. The caller participates and joins before staging blobs.
+    if cfg!(target_os = "linux")
+        && previous.len() >= PARALLEL_FILES
+        && activity.is_none_or(|n| n.load(Ordering::Relaxed) <= 1)
+        && crate::lock(&walk.dirs).len() > 1
+        && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4)
+    {
+        let other = std::thread::scope(|s| -> Result<Scan> {
+            let helper = std::thread::Builder::new().spawn_scoped(s, || -> Result<Scan> {
+                let mut part = Scan::default();
+                walk.drain(&mut part, activity)?;
+                Ok(part)
+            });
+            let primary = walk.drain(&mut scan, None);
+            let other = match helper {
+                Ok(t) => t
+                    .join()
+                    .map_err(|_| git_error("workspace scan thread panicked"))??,
+                Err(_) => Scan::default(),
+            };
+            primary?;
+            Ok(other)
+        })?;
+        scan.bytes = scan
+            .bytes
+            .checked_add(other.bytes)
+            .filter(|sum| *sum <= limit)
+            .ok_or_else(|| Error::WorkspaceLimit("file or retained byte limit".into()))?;
+        scan.helper_files = other.candidates.len() + other.reused + other.omitted;
+        scan.reused += other.reused;
+        scan.omitted += other.omitted;
+        scan.candidates.extend(other.candidates);
+    }
+    // A worker can enqueue children after the caller observed an empty
+    // queue and then yield to a checkout. Drain again after joining it.
+    walk.drain(&mut scan, None)?;
+    if walk.requested.values().any(|v| !v.load(Ordering::Relaxed)) {
         return Err(invalid("include_new must name existing regular files"));
     }
-    Ok(Scan {
-        candidates,
-        reused,
-        bytes,
-        omitted,
-    })
+    // After the join only missing tracked paths remain for tree deletion.
+    previous.retain(|_, old| !*old.present.get_mut());
+    Ok(scan)
 }
 
 pub(super) fn snapshot(
@@ -1131,7 +1246,7 @@ pub(super) fn snapshot(
     tree: &str,
     path: &Path,
     include: &[String],
-    mut quota: Quota<'_>,
+    mut context: SaveContext<'_>,
     baseline: Baseline,
     revision: String,
 ) -> Result<Staged> {
@@ -1153,12 +1268,24 @@ pub(super) fn snapshot(
         batch.order_marker(&pending)?;
         Instant::now()
     };
+    #[cfg(target_os = "linux")]
+    let activity = context.store.overlay_activity.as_ref();
+    #[cfg(not(target_os = "linux"))]
+    let activity = None;
     let Scan {
         candidates,
         reused,
         bytes,
         omitted,
-    } = scan_checkout(path, include, quota.limit, &mut previous)?;
+        helper_files,
+    } = scan_checkout(
+        path,
+        include,
+        context.store.config.max_bytes,
+        &mut previous,
+        activity,
+    )?;
+    let scan_files = candidates.len() + reused + omitted;
     let walked = Instant::now();
     let mut quota_time = Duration::ZERO;
     let mut changes = Files::new();
@@ -1178,7 +1305,7 @@ pub(super) fn snapshot(
             .map_err(git_error)?;
         if original != Some((kind, id)) {
             let start = Instant::now();
-            quota.account(id, stamp.len)?;
+            context.account(id, stamp.len)?;
             quota_time += start.elapsed();
             if !repo.has_object(id) {
                 repo.write_blob(&data).map_err(git_error)?;
@@ -1208,14 +1335,14 @@ pub(super) fn snapshot(
     };
     let saved = pin(dir, revision, root, bytes, omitted)?;
     let pinned = Instant::now();
-    let writeback_files = sync_delta(&batch, &repo, quota.shared.as_ref(), old, root)?;
+    let writeback_files = sync_delta(&batch, &repo, context.shared.as_ref(), old, root)?;
     let refs = dir.join("store.git/refs/hocket");
     batch.path(refs.join(&saved.revision))?;
     batch.path(refs)?;
     batch.finish()?;
     Ok(Staged {
         checkpoint: saved,
-        added: quota.added,
+        added: context.added,
         timing: SaveTiming {
             marker: ordered - started,
             scan: walked - ordered,
@@ -1224,6 +1351,8 @@ pub(super) fn snapshot(
             tree: pinned - walked,
             sync: pinned.elapsed(),
             writeback_files,
+            scan_files,
+            helper_files,
         },
     })
 }
@@ -1475,11 +1604,12 @@ fn snapshot_rejects_same_size_replacement_after_scan() {
     let mut base = HashMap::from([(
         "tracked".into(),
         Original {
+            present: AtomicBool::new(false),
             entry: (EntryKind::Blob, id),
             stamp: None,
         },
     )]);
-    let scan = scan_checkout(tmp.path(), &[], 3, &mut base).unwrap();
+    let scan = scan_checkout(tmp.path(), &[], 3, &mut base, None).unwrap();
     assert_eq!(scan.candidates.len(), 1);
     let candidate = &scan.candidates[0];
     assert_eq!(candidate.read(tmp.path()).unwrap(), b"one");
@@ -1518,6 +1648,100 @@ fn baseline_pairs_sorted_paths_and_keeps_entries_with_ambiguous_stamps() {
     assert!(base.files["a"].stamp.is_some());
     assert!(base.files["b"].stamp.is_none());
     assert!(base.files["z"].stamp.is_none());
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn large_scan_accounts_for_all_directories_under_pressure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path();
+    let id = gix::ObjectId::empty_blob(gix::hash::Kind::Sha1);
+    let mut files = Files::new();
+    for i in 0..PARALLEL_FILES {
+        let name = format!("d{}/item-{i}", i % 16);
+        write_file(path, &name, EntryKind::Blob, b"x").unwrap();
+        files.insert(name, (EntryKind::Blob, id));
+    }
+    let mut initial = Baseline::capture(path, files, &path.metadata().unwrap(), None).unwrap();
+    // Exercise deletion, replacement, a new omitted file and file -> directory.
+    fs::remove_file(path.join("d1/item-1")).unwrap();
+    fs::write(path.join("d2/item-2"), b"abc").unwrap();
+    fs::remove_file(path.join("d3/item-3")).unwrap();
+    write_file(path, "d3/item-3/nested", EntryKind::Blob, b"omit").unwrap();
+    fs::write(path.join("d4/extra"), b"omit").unwrap();
+    let baseline = || {
+        initial
+            .files
+            .iter()
+            .map(|(name, old)| {
+                (
+                    name.clone(),
+                    Original {
+                        entry: old.entry,
+                        stamp: None,
+                        present: AtomicBool::new(false),
+                    },
+                )
+            })
+            .collect::<HashMap<_, _>>()
+    };
+    let mut parallel = baseline();
+    let mut serial = baseline();
+    let mut limited = baseline();
+    let busy = AtomicUsize::new(2);
+    let size = PARALLEL_FILES as u64;
+    let include = ["d2/item-2".to_owned()];
+    let a = scan_checkout(path, &include, size, &mut parallel, None).unwrap();
+    let b = scan_checkout(path, &include, size, &mut serial, Some(&busy)).unwrap();
+    assert_eq!(b.helper_files, 0);
+    for scan in [&a, &b] {
+        assert_eq!(
+            (scan.bytes, scan.omitted, scan.candidates.len()),
+            (size, 2, PARALLEL_FILES - 2)
+        );
+        let file = scan
+            .candidates
+            .iter()
+            .find(|c| c.name == "d2/item-2")
+            .unwrap();
+        assert_eq!(file.read(path).unwrap(), b"abc");
+    }
+    for removed in [parallel, serial] {
+        assert_eq!(removed.len(), 2);
+        assert!(removed.contains_key("d1/item-1") && removed.contains_key("d3/item-3"));
+    }
+    assert!(matches!(
+        scan_checkout(path, &[], size - 1, &mut limited, None),
+        Err(Error::WorkspaceLimit(_))
+    ));
+    fs::hard_link(path.join("d4/item-4"), path.join("d15/other")).unwrap();
+    assert!(scan_checkout(path, &[], size, &mut initial.files, None).is_err());
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn scan_helper_yields_between_directories_without_losing_children() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_file(tmp.path(), "a/child/file", EntryKind::Blob, b"extra").unwrap();
+    let walk = Walk {
+        path: tmp.path(),
+        previous: &HashMap::new(),
+        limit: 1,
+        requested: Default::default(),
+        dirs: Mutex::default(),
+        scanned: AtomicUsize::new(0),
+    };
+    let mut scan = Scan::default();
+    walk.directory("a".into(), &mut scan).unwrap();
+    walk.drain(&mut scan, Some(&AtomicUsize::new(2))).unwrap();
+    assert_eq!(scan.omitted, 0);
+    walk.drain(&mut scan, None).unwrap();
+    assert_eq!(scan.omitted, 1);
+    walk.scanned.store(MAX_FILES, Ordering::Relaxed);
+    assert!(matches!(
+        walk.directory("a".into(), &mut scan),
+        Err(Error::WorkspaceLimit(_))
+    ));
 }
 
 #[cfg(all(test, target_os = "linux"))]
