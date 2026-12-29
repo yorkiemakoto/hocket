@@ -199,6 +199,8 @@ def leg(arm, sessions=2, upstream=None, *, daemon_path=DAEMON):
                     copied_entries=list(map(int, re.findall(r"workspace packed blobs=\d+ trees=\d+ copied=(\d+)", log))),
                     cloned_files=list(map(int, re.findall(r"workspace cloned cloned=(\d+)", log))),
                     reused_blobs=list(map(int, re.findall(r"workspace snapshot reused=(\d+)", log))),
+                    overlay_batches=[list(map(int, counts)) for counts in re.findall(
+                        r"workspace overlay batches single=(\d+) dual=(\d+) triple=(\d+) quad=(\d+)", log)],
                     cache_hits=list(map(int, re.findall(r"workspace base cache hits=(\d+)", log))),
                     cache_bytes=list(map(int, re.findall(r"workspace base cache hits=\d+ decoded=(\d+)", log))),
                     warnings=sum("WARN" in line for line in log.splitlines()))

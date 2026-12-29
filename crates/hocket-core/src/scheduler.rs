@@ -238,23 +238,6 @@ async fn wait_for_deadline(deadline: Option<Instant>) {
     }
 }
 
-// OverlayFS can spend more time contending on metadata than creating
-// files when two earlier trees are still being retired. Wait for the
-// first release, but never carry a maintenance permit into a command.
-#[cfg(target_os = "linux")]
-async fn wait_for_overlay_room(
-    maintenance: &tokio::sync::Semaphore,
-    cancel: &mut watch::Receiver<bool>,
-    deadline: Option<Instant>,
-) -> bool {
-    tokio::select! {
-        biased;
-        _ = cancel.changed() => false,
-        _ = wait_for_deadline(deadline) => false,
-        permit = maintenance.acquire() => permit.is_ok() && !*cancel.borrow(),
-    }
-}
-
 /// Owns admission, the task state machine and every lease transition.
 ///
 /// A submitted task is stored as Admitted and queued. The admission loop hands
@@ -1053,19 +1036,6 @@ impl TaskScheduler {
         // A spawn_blocking call cannot be aborted. Always wait for the path
         // and register it before allowing cancellation to skip the pipeline.
         let worktree = if let Some(ws) = workspace {
-            #[cfg(target_os = "linux")]
-            {
-                let store = self.workspace_store()?.0;
-                if store.overlayfs && store.maintenance.available_permits() == 0 {
-                    let start = Instant::now();
-                    if !wait_for_overlay_room(&store.maintenance, cancel, queued.deadline).await
-                        || queued.expired()
-                    {
-                        return Ok(());
-                    }
-                    tracing::debug!(target: "hocket::timing", task = %id, overlay_wait_us = ?start.elapsed().as_micros(), "workspace checkout resumed");
-                }
-            }
             let scheduler = self.clone();
             let input = ws.clone();
             let id = id.clone();
@@ -1415,32 +1385,6 @@ mod tests {
     use crate::llm::MockLlmClient;
     use crate::worktree::PlainWorktreeBackend;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn overlay_pressure_wait_releases_its_permit_and_honors_cancellation() {
-        let slots = tokio::sync::Semaphore::new(2);
-        let first = slots.acquire().await.unwrap();
-        let _second = slots.acquire().await.unwrap();
-        let (send, mut cancel) = watch::channel(false);
-        assert!(!wait_for_overlay_room(&slots, &mut cancel, Some(Instant::now())).await);
-        {
-            let wait = wait_for_overlay_room(&slots, &mut cancel, None);
-            tokio::pin!(wait);
-            assert!(futures_util::poll!(&mut wait).is_pending());
-            drop(first);
-            assert!(wait.await);
-        }
-        assert_eq!(slots.available_permits(), 1);
-        let last = slots.acquire().await.unwrap();
-        let wait = wait_for_overlay_room(&slots, &mut cancel, None);
-        tokio::pin!(wait);
-        assert!(futures_util::poll!(&mut wait).is_pending());
-        send.send(true).unwrap();
-        drop(last);
-        assert!(!wait.await);
-        assert_eq!(slots.available_permits(), 1);
-    }
 
     fn harness(cpu: usize, io: usize) -> (TaskScheduler, tempfile::TempDir) {
         harness_with(

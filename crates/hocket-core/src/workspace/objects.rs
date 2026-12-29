@@ -187,8 +187,14 @@ fn chunks_with_limit<T: Sync, U: Send>(
         return Ok(vec![work(files)?]);
     }
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(limit));
+    join_chunks(files.chunks(files.len().div_ceil(workers)), work)
+}
+
+fn join_chunks<T: Send, U: Send>(
+    mut chunks: impl Iterator<Item = T>,
+    work: impl Fn(T) -> Result<U> + Send + Clone,
+) -> Result<Vec<U>> {
     std::thread::scope(|scope| {
-        let mut chunks = files.chunks(files.len().div_ceil(workers));
         let first = chunks.next().unwrap();
         let mut handles = Vec::new();
         for chunk in chunks {
@@ -519,13 +525,108 @@ fn write_contents(target: &Path, kind: EntryKind, data: &[u8]) -> Result<File> {
 fn materialize(src: &Repository, root: &Path, files: &Files) -> Result<()> {
     #[cfg(target_os = "linux")]
     if files.len() >= PARALLEL_FILES {
-        return parallel_checkout(src, root, files, None, false, 4).map(drop);
+        return parallel_checkout(src, root, files, None, false, None).map(drop);
     }
     for (name, &(kind, id)) in files {
         let blob = src.find_blob(id).map_err(git_error)?;
         write_file(root, name, kind, &blob.data)?;
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn checkout_chunks<T: Sync, U: Send>(
+    files: &[T],
+    store: Option<&Store>,
+    work: impl Fn(&[T]) -> Result<U> + Send + Clone,
+) -> Result<Vec<U>> {
+    let Some(store) = store else {
+        return file_chunks(files, work);
+    };
+    let Some(active) = &store.overlay_checkouts else {
+        return chunks_with_limit(files, 2 + store.maintenance.available_permits(), work);
+    };
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    let (result, widths) = overlay_chunks(files, cpus, active, &store.maintenance, work)?;
+    tracing::debug!(
+        target: "hocket::timing",
+        single = widths[0], dual = widths[1], triple = widths[2], quad = widths[3],
+        "workspace overlay batches"
+    );
+    Ok(result)
+}
+
+#[cfg(target_os = "linux")]
+const OVERLAY_BATCH: usize = 512;
+
+// On OverlayFS, resample pressure between batches of a large checkout.
+// The count of checkouts on this task root only guides worker allocation.
+// Even at saturation the caller keeps making progress.
+#[cfg(target_os = "linux")]
+fn overlay_chunks<T: Sync, U: Send>(
+    files: &[T],
+    cpus: usize,
+    active: &std::sync::atomic::AtomicUsize,
+    maintenance: &tokio::sync::Semaphore,
+    work: impl Fn(&[T]) -> Result<U> + Send + Clone,
+) -> Result<(Vec<U>, [usize; 4])> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    struct Checkout<'a>(&'a AtomicUsize);
+    impl Drop for Checkout<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Relaxed);
+        }
+    }
+    active.fetch_add(1, Relaxed);
+    let _checkout = Checkout(active);
+    let capacity = || {
+        let busy = MAINTENANCE_SLOTS.saturating_sub(maintenance.available_permits());
+        let share = cpus.saturating_sub(busy) / active.load(Relaxed);
+        share.clamp(1, 4 - busy)
+    };
+
+    // Keep the same threads while pressure is steady. Assign each one a
+    // batch up front, then let fast writers take more without a barrier.
+    let total = files.len().div_ceil(OVERLAY_BATCH);
+    let mut next = 0;
+    let mut result = Vec::with_capacity(total);
+    let mut widths = [0usize; 4];
+    while next < total {
+        let limit = capacity();
+        let workers = limit.min(total - next);
+        let cursor = AtomicUsize::new(next + workers);
+        let claim = &cursor;
+        // If one writer sees a change, regroup even if the pressure was
+        // transient. Otherwise a lone writer could drain the entire queue.
+        let regroup = &std::sync::atomic::AtomicBool::new(false);
+        let write = work.clone();
+        let parts = join_chunks(next..next + workers, move |mut i| {
+            let mut done = Vec::new();
+            while i < total {
+                let start = i * OVERLAY_BATCH;
+                let end = (start + OVERLAY_BATCH).min(files.len());
+                done.push((i, write(&files[start..end])?));
+                if regroup.load(Relaxed) || capacity() != limit {
+                    regroup.store(true, Relaxed);
+                    break;
+                }
+                i = claim.fetch_add(1, Relaxed);
+            }
+            Ok(done)
+        })?;
+        for part in parts {
+            widths[workers - 1] += part.len();
+            result.extend(part);
+        }
+        next = cursor.into_inner();
+    }
+    // Baseline::capture zips stamps with sorted paths, independent of
+    // which worker claimed a batch or finished first.
+    result.sort_unstable_by_key(|(i, _)| *i);
+    Ok((
+        result.into_iter().map(|(_, values)| values).collect(),
+        widths,
+    ))
 }
 
 // Keep siblings together, and sample writable baselines on the same file
@@ -537,11 +638,11 @@ fn parallel_checkout(
     files: &Files,
     cache: Option<&cache::Base>,
     save: bool,
-    workers: usize,
+    workspace: Option<&Store>,
 ) -> Result<Vec<Stamp>> {
     let entries: Vec<_> = files.iter().collect();
     let store = src.clone();
-    let chunks = chunks_with_limit(&entries, workers, move |chunk| {
+    let chunks = checkout_chunks(&entries, workspace, move |chunk| {
         let mut last = PathBuf::new();
         let mut hits = 0;
         let mut stamps = Vec::with_capacity(if save { chunk.len() } else { 0 });
@@ -573,7 +674,7 @@ fn parallel_checkout(
     let hits: usize = chunks.iter().map(|(hits, _)| hits).sum();
     let decoded = cache.map_or(0, cache::Base::bytes);
     tracing::debug!(target: "hocket::timing", hits, decoded, "workspace base cache");
-    // file_chunks joins handles in input order, preserving files.keys().
+    // Both checkout paths return chunks in file order, preserving files.keys().
     Ok(chunks.into_iter().flat_map(|(_, stamps)| stamps).collect())
 }
 
@@ -791,16 +892,13 @@ pub(super) fn checkout(
         fs::create_dir(path)?;
         #[cfg(target_os = "linux")]
         if files.len() >= PARALLEL_FILES {
-            // Leave a worker for each active save/removal. An idle store
-            // can use all four even when the base is already warm.
-            let workers = 2 + store.maintenance.available_permits();
             Some(parallel_checkout(
                 &src,
                 path,
                 &files,
                 cached.as_deref(),
                 save,
-                workers,
+                Some(store),
             )?)
         } else {
             materialize(&src, path, &files)?;
@@ -1257,6 +1355,68 @@ pub(super) fn diff(dir: &Path, base: &str, tree: &str) -> Result<String> {
         return Err(git_error(status));
     }
     String::from_utf8(bytes).map_err(|_| git_error("diff is not UTF-8"))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn overlay_checkout_starts_under_pressure_then_expands_in_order() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    let slots = tokio::sync::Semaphore::new(0);
+    let active = AtomicUsize::new(0);
+    let files: Vec<_> = (0..8 * OVERLAY_BATCH + 4).collect();
+    let (chunks, widths) = overlay_chunks(&files, 3, &active, &slots, |chunk| {
+        if chunk[0] == 0 {
+            // Release both slots only after the first batch has started.
+            slots.add_permits(2);
+        }
+        Ok(chunk.to_vec())
+    })
+    .unwrap();
+    assert_eq!(widths, [1, 0, 8, 0]);
+    assert_eq!(chunks.concat(), files);
+    assert_eq!(active.load(Relaxed), 0);
+    assert_eq!(slots.available_permits(), 2);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn overlay_checkout_shrinks_when_maintenance_starts() {
+    let slots = tokio::sync::Semaphore::new(2);
+    let active = std::sync::atomic::AtomicUsize::new(0);
+    let first_pair = std::sync::Barrier::new(2);
+    let files: Vec<_> = (0..4 * OVERLAY_BATCH).collect();
+    let (chunks, widths) = overlay_chunks(&files, 2, &active, &slots, |chunk| {
+        if chunk[0] < 2 * OVERLAY_BATCH {
+            if chunk[0] == 0 {
+                slots.try_acquire().unwrap().forget();
+            }
+            first_pair.wait();
+        }
+        Ok(chunk.to_vec())
+    })
+    .unwrap();
+    assert_eq!(widths, [2, 2, 0, 0]);
+    assert_eq!(chunks.concat(), files);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn overlay_checkout_shares_cpus_and_drops_its_count_on_error() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    let slots = tokio::sync::Semaphore::new(2);
+    let active = AtomicUsize::new(1); // Another checkout on this root.
+    let files: Vec<_> = (0..4 * PARALLEL_FILES + 2).collect();
+    let (_, widths) = overlay_chunks(&files, 4, &active, &slots, |_| Ok(())).unwrap();
+    assert_eq!(widths, [0, files.len().div_ceil(OVERLAY_BATCH), 0, 0]);
+    let _busy = slots.try_acquire_many(2).unwrap();
+    let result = overlay_chunks(&files, 1, &active, &slots, |chunk| {
+        assert_eq!(chunk.len(), OVERLAY_BATCH);
+        Err::<(), _>(git_error("injected write failure"))
+    });
+    assert!(result.is_err());
+    assert_eq!(active.load(Relaxed), 1);
 }
 
 #[cfg(all(test, target_os = "linux"))]

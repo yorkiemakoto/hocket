@@ -183,17 +183,21 @@ for the lookup table, allocator overhead and active checkouts.
 Only blob IDs from the original tree qualify. Hocket verifies each blob
 before sharing it and checks the tree ID and both pack files before reuse.
 Retiring the last workspace on that base releases the cache. Linux uses
-up to four checkout workers, reducing the limit by one per occupied
-maintenance slot to leave room for saves and cleanup.
+up to four writers for large direct checkouts. Each occupied maintenance
+slot reduces that limit by one to leave room for saves and cleanup.
 
 At startup on Linux the daemon checks the filesystem of the task root
-(`--worktrees-root`). On OverlayFS, if both maintenance slots are busy,
-a workspace task waits for the first release before restoring files.
-This limits contention between file creation and directory removal.
-The task holds its CPU and I/O leases during this wait. Cancellation and
-the task deadline still apply. The task releases the maintenance permit
-immediately, so one cleanup can overlap the checkout. Other filesystems
-keep the usual checkout policy.
+(`--worktrees-root`). On OverlayFS a large direct checkout starts writing
+even when both maintenance slots are busy. Writers take batches of up
+to 512 paths. Between batches they check maintenance activity and the
+number of large direct checkouts on this root. They divide the remaining
+CPU capacity among checkouts, keeping at least one writer per checkout.
+The same writers continue while pressure is steady. When the budget
+changes, they finish their batches and resize the group. The checkout
+restores file order before pairing paths with their metadata.
+This adjustment changes only file creation. The two-slot limit on saves
+and cleanup still applies at handoff. Other filesystems keep the same
+writer count throughout each checkout.
 
 A writer records file identity, size, mode, mtime and ctime before commands
 start. The parallel Linux path takes these readings from the open file
@@ -470,7 +474,11 @@ Use **both** head blocks to judge the +5% target against the head's own
 client. The base-to-head change compares only the two workspace paths.
 Check first-read p95, peak pending cleanup at handoff and shutdown time
 together. Moving work into checkout or shutdown still costs wall time.
-The separate fork test verifies revision isolation and recovery.
+The summary counts batches at each writer count and checkouts that changed
+parallelism. The raw `overlay_batches` arrays hold counts for one through
+four writers in that order, one array per large direct checkout. Older
+recordings can still report time spent waiting before checkout. The
+separate fork test verifies revision isolation and recovery.
 
 #### One-file control before copy-on-write
 

@@ -134,6 +134,8 @@ fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
+const MAINTENANCE_SLOTS: usize = 2;
+
 pub(crate) struct Store {
     config: WorkspaceConfig,
     token: String,
@@ -146,7 +148,8 @@ pub(crate) struct Store {
     #[cfg(target_os = "linux")]
     cache: objects::cache::Cache,
     #[cfg(target_os = "linux")]
-    pub(crate) overlayfs: bool,
+    // Active large direct checkouts on an OverlayFS task root.
+    overlay_checkouts: Option<std::sync::atomic::AtomicUsize>,
     // Short catalog operations use SQLite. Only diff/creation/removal need
     // this extra fence across filesystem operations. Admitted tasks have SQL pins.
     lifecycle: RwLock<()>,
@@ -212,17 +215,18 @@ impl Store {
             #[cfg(target_os = "linux")]
             cache: Default::default(),
             #[cfg(target_os = "linux")]
-            overlayfs: {
+            overlay_checkouts: {
                 use nix::sys::statfs::{statfs, OVERLAYFS_SUPER_MAGIC};
                 statfs(&scheduler.worktrees_root)
                     .is_ok_and(|fs| fs.filesystem_type() == OVERLAYFS_SUPER_MAGIC)
+                    .then(Default::default)
             },
             clone_checkouts: cow::supported(&root, &scheduler.worktrees_root)?,
             roots: PlainWorktreeBackend::new(root)?,
             tasks: PlainWorktreeBackend::new(&scheduler.worktrees_root)?,
             checkout_fs: gix::fs::Capabilities::probe_dir(&scheduler.worktrees_root),
             lifecycle: RwLock::new(()),
-            maintenance: Arc::new(tokio::sync::Semaphore::new(2)),
+            maintenance: Arc::new(tokio::sync::Semaphore::new(MAINTENANCE_SLOTS)),
         })
     }
 

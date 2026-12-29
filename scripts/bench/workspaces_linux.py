@@ -70,6 +70,11 @@ def load(results, require_overlayfs=False):
             if "overlay_wait_us" in t:
                 assert arm == SAVED and t["overlay_wait_us"] >= 0
             assert t["submitted_ns"] <= t["first_ns"] <= t["exit_ns"] <= t["terminal_ns"] <= t["readable_ns"]
+        if row.get("overlay_batches"):
+            assert arm == SAVED and len(row["overlay_batches"]) == len(tasks)
+            for counts in row["overlay_batches"]:
+                assert len(counts) == 4 and all(type(n) is int and n >= 0 for n in counts)
+                assert sum(counts) > 0
         if arm == SAVED:
             if build == "head":
                 (packed,) = row["packed_blobs"]
@@ -144,8 +149,17 @@ def report(rows):
     head = [r for r in candidate if r["arm"] == SAVED]
     if overlay:
         waits = [t["overlay_wait_us"] / 1e3 for r in head for t in r["tasks"] if "overlay_wait_us" in t]
-        lines += ["", f"Head recorded {len(waits)} waits for a maintenance slot before checkout. "
-                  f"Longest wait {max(waits, default=0):.1f} ms. This time is included in read latency and wall time."]
+        widths = [counts for r in head for counts in r.get("overlay_batches", [])]
+        if widths:
+            assert len(widths) == sum(len(r["tasks"]) for r in head) and not waits
+            changed = sum(sum(n > 0 for n in counts) > 1 for counts in widths)
+            totals = ", ".join(str(sum(column)) for column in zip(*widths))
+            lines += ["", f"Head used 1, 2, 3 and 4 writers for {totals} batches respectively. "
+                      f"{changed}/{len(widths)} checkouts changed parallelism while writing files. "
+                      "No pre-checkout maintenance waits were recorded."]
+        else:
+            lines += ["", f"Head recorded {len(waits)} waits for a maintenance slot before checkout. "
+                      f"Longest wait {max(waits, default=0):.1f} ms. This time is included in read latency and wall time."]
     hits = [n for r in head for n in r.get("cache_hits", [])]
     payload = [n for r in head for n in r.get("cache_bytes", [])]
     if hits and payload:
