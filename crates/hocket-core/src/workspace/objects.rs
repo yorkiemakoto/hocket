@@ -560,13 +560,23 @@ fn checkout_chunks<T: Sync, U: Send>(
     Ok(result)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const OVERLAY_BATCH: usize = 512;
+
+// Adjacent batches of sorted paths often write into the same directory.
+// Deal from four contiguous ranges in turn so that up to four concurrent
+// writers start apart. The first ranges get one extra batch if needed.
+// The mapping must stay fixed when the live writer count changes.
+#[cfg(any(target_os = "linux", test))]
+fn overlay_batch(ticket: usize, total: usize) -> usize {
+    let range = ticket % 4;
+    range * (total / 4) + range.min(total % 4) + ticket / 4
+}
 
 // On OverlayFS, resample pressure between batches of a large checkout.
 // Count large snapshot walks as well as checkouts when dividing CPU.
 // Even at saturation the caller keeps making progress.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn overlay_chunks<T: Sync, U: Send>(
     files: &[T],
     cpus: usize,
@@ -597,9 +607,10 @@ fn overlay_chunks<T: Sync, U: Send>(
         // transient. Otherwise a lone writer could drain the entire queue.
         let regroup = &std::sync::atomic::AtomicBool::new(false);
         let write = work.clone();
-        let parts = join_chunks(next..next + workers, move |mut i| {
+        let parts = join_chunks(next..next + workers, move |mut ticket| {
             let mut done = Vec::new();
-            while i < total {
+            while ticket < total {
+                let i = overlay_batch(ticket, total);
                 let start = i * OVERLAY_BATCH;
                 let end = (start + OVERLAY_BATCH).min(files.len());
                 done.push((i, write(&files[start..end])?));
@@ -607,7 +618,7 @@ fn overlay_chunks<T: Sync, U: Send>(
                     regroup.store(true, Relaxed);
                     break;
                 }
-                i = claim.fetch_add(1, Relaxed);
+                ticket = claim.fetch_add(1, Relaxed);
             }
             Ok(done)
         })?;
@@ -1744,7 +1755,16 @@ fn scan_helper_yields_between_directories_without_losing_children() {
     ));
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn overlay_batch_order_visits_every_path_range_once() {
+    assert_eq!([0, 1, 2, 3].map(|i| overlay_batch(i, 26)), [0, 7, 14, 20]);
+    for total in 1..=MAX_FILES.div_ceil(OVERLAY_BATCH) {
+        let mut order: Vec<_> = (0..total).map(|i| overlay_batch(i, total)).collect();
+        order.sort_unstable();
+        assert!(order.into_iter().eq(0..total));
+    }
+}
+
 #[test]
 fn overlay_checkout_starts_under_pressure_then_expands_in_order() {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -1766,7 +1786,6 @@ fn overlay_checkout_starts_under_pressure_then_expands_in_order() {
     assert_eq!(slots.available_permits(), 2);
 }
 
-#[cfg(all(test, target_os = "linux"))]
 #[test]
 fn overlay_save_shares_workers_until_staging_finishes() {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -1791,7 +1810,6 @@ fn overlay_save_shares_workers_until_staging_finishes() {
     assert_eq!(slots.available_permits(), 1);
 }
 
-#[cfg(all(test, target_os = "linux"))]
 #[test]
 fn overlay_checkout_shrinks_when_maintenance_starts() {
     let slots = tokio::sync::Semaphore::new(2);
@@ -1812,7 +1830,6 @@ fn overlay_checkout_shrinks_when_maintenance_starts() {
     assert_eq!(chunks.concat(), files);
 }
 
-#[cfg(all(test, target_os = "linux"))]
 #[test]
 fn overlay_checkout_shares_cpus_and_drops_its_count_on_error() {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};

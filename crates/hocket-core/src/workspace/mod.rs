@@ -153,10 +153,10 @@ const MAINTENANCE_SLOTS: usize = 2;
 
 // An in-flight save is also foreground I/O. Share the available workers
 // with it, and let optional cleanup helpers yield between subtrees.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 struct OverlayActivity<'a>(&'a std::sync::atomic::AtomicUsize);
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 impl<'a> OverlayActivity<'a> {
     fn new(count: &'a std::sync::atomic::AtomicUsize) -> Self {
         count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -164,7 +164,7 @@ impl<'a> OverlayActivity<'a> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 impl Drop for OverlayActivity<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);

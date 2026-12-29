@@ -298,6 +298,12 @@ their share between batches, with at least one writer per checkout.
 The share returns when staging finishes, including on error. The main
 cleanup thread keeps removing files throughout.
 
+The OverlayFS checkout divides sorted batches into four contiguous ranges
+and takes one batch from each range in turn. This spreads concurrent file
+creation across the tree when a single directory spans many batches.
+The order stays fixed even if the number of writers changes. Metadata
+returns to path order before Hocket uses it to detect edits.
+
 During large direct Linux checkouts each writer keeps one parent directory
 open while creating adjacent siblings. It uses `openat` with exclusive
 creation for each file and takes metadata from the descriptor it wrote.
