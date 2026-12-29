@@ -7,7 +7,7 @@ import statistics
 import subprocess
 from pathlib import Path
 
-from workspaces import CLIENT, SAVED, TURNS, leg
+from workspaces import CLIENT, COMMIT_PHASES, SAVED, SAVE_PHASES, TURNS, leg
 
 # For each binary the original order remains CWWC, WCCW. Swap which
 # binary goes first in each arm and again at the start of block two.
@@ -78,6 +78,18 @@ def load(results, require_overlayfs=False):
                 assert arm == SAVED and t["edit"]
                 for k in ("save_us", "maintenance_wait_us"):
                     assert type(t.get(k)) is int and t[k] >= 0
+            if any(k in t for k in SAVE_PHASES + COMMIT_PHASES):
+                assert arm == SAVED
+                for k in COMMIT_PHASES:
+                    assert type(t.get(k)) is int and t[k] >= 0
+                if t["edit"]:
+                    for k in SAVE_PHASES:
+                        assert type(t.get(k)) is int and t[k] >= 0
+                    assert t["preparation_us"] >= max(t["marker_us"], t["scan_us"])
+                    assert t["quota_us"] <= t["tree_us"]
+                    assert t["preparation_us"] + t["tree_us"] + t["sync_us"] <= t["save_us"]
+                else:
+                    assert not any(k in t for k in SAVE_PHASES)
             if "overlay_wait_us" in t:
                 assert arm == SAVED and t["overlay_wait_us"] >= 0
             assert t["submitted_ns"] <= t["first_ns"] <= t["exit_ns"] <= t["terminal_ns"] <= t["readable_ns"]
@@ -95,8 +107,10 @@ def load(results, require_overlayfs=False):
             assert len(row["reused_blobs"]) == SESSIONS * TURNS
         rows.append(row)
     for build in BUILDS:
-        edits = [t for r in rows if r["build"] == build and r["arm"] == SAVED
-                 for t in r["tasks"] if t["edit"]]
+        tasks = [t for r in rows if r["build"] == build and r["arm"] == SAVED for t in r["tasks"]]
+        if any("db_commit_us" in t for t in tasks):
+            assert all("db_commit_us" in t for t in tasks), "incomplete commit timings"
+        edits = [t for t in tasks if t["edit"]]
         if any("save_us" in t for t in edits):
             assert all("save_us" in t for t in edits), "incomplete workspace save timings"
     return rows
@@ -182,6 +196,22 @@ def report(rows):
     lines += ["", "Terminal is observed by the client. The next interval includes the log read and diff request. "
               "Save and permit wait can overlap. Each p95 is ranked separately."]
     head = [r for r in candidate if r["arm"] == SAVED]
+    edits = [t for r in head for t in r["tasks"] if t["edit"]]
+    if all("db_commit_us" in t for t in edits):
+        phases = SAVE_PHASES + COMMIT_PHASES
+        ranked = sorted(edits, key=lambda t: t["readable_ns"] - t["exit_ns"])
+        tail = ranked[math.ceil(.95 * len(ranked)) - 1]
+        lines += [
+            "",
+            "| Head edit (ms) | Marker | Scan | Preparation | Quota | Tree | Sync | DB wait | DB write | DB commit |",
+            "| --- |" + " ---: |" * len(phases),
+            "| Per-stage p95 |" + "".join(f" {p95(t[k] for t in edits) / 1e3:.2f} |" for k in phases),
+            "| At handoff p95 |" + "".join(f" {tail[k] / 1e3:.2f} |" for k in phases),
+            "",
+            f"The second row follows the single edit at the handoff p95 (`{tail['id']}`). "
+            "Preparation includes marker sync and scan, which can overlap. Tree includes quota. "
+            "The terminal database transaction follows staging.",
+        ]
     if all(r.get("drain_us") is not None for r in head):
         tasks = [t for r in head for t in r["tasks"]]
         lines += [

@@ -22,6 +22,8 @@ GO_COMMIT = "194de8fbfaf4c3ed54e1a3c1b14fc67a830b8d95"
 GO_TREE = "cde752c9cafd6314b74dbd489bc038bdedf674cb"
 TURNS = 5
 CLIENT, SAVED = "client", "workspace"
+SAVE_PHASES = ("marker_us", "scan_us", "preparation_us", "quota_us", "tree_us", "sync_us")
+COMMIT_PHASES = ("db_wait_us", "db_write_us", "db_commit_us")
 SOURCE = "".join(
     f"def gate{i}(used, limit): return used <= limit\n" for i in range(TURNS)
 )
@@ -185,6 +187,7 @@ def leg(arm, sessions=2, upstream=None, *, daemon_path=DAEMON):
             pending = db.execute("SELECT count(*) FROM workspace_cleanup").fetchone()[0]
             assert pending == 0, "workspace cleanup was deferred to restart"
         log = (root / "trace").read_text()
+        phases = "workspace snapshot stages" in log or "workspace terminal commit" in log
         drain = re.findall(r"scheduler drained drain_us=(\d+)", log)
         assert len(drain) <= 1
         for row in rows:
@@ -204,6 +207,12 @@ def leg(arm, sessions=2, upstream=None, *, daemon_path=DAEMON):
                     ((save_us, wait_us),) = saves
                     assert row["edit"]
                     row.update(save_us=int(save_us), maintenance_wait_us=int(wait_us))
+                if phases:
+                    groups = (COMMIT_PHASES, SAVE_PHASES) if row["edit"] else (COMMIT_PHASES,)
+                    for fields in groups:
+                        pattern = " ".join(rf"{key}=(\d+)" for key in fields)
+                        (values,) = re.findall(rf'task="?{tid}"? {pattern}', log)
+                        row.update(zip(fields, map(int, values), strict=True))
             assert row["submitted_ns"] <= row["first_ns"] <= row["exit_ns"] <= row["terminal_ns"]
             assert row["terminal_ns"] <= row["before_persist_ns"] <= row["readable_ns"]
         retained = root / ("carry" if arm == CLIENT else "spaces")

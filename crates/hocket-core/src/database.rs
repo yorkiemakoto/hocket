@@ -159,12 +159,21 @@ impl Database {
     }
 
     pub fn save(&self, task: &Task, added: &Charges) -> Result<()> {
+        let start = std::time::Instant::now();
         let mut db = lock(&self.0);
         if task.workspace.is_some() && task.state.is_terminal() {
+            let acquired = std::time::Instant::now();
             let tx = db.transaction()?;
             catalog::finish(&tx, task, added)?;
             update(&tx, task)?;
+            let written = std::time::Instant::now();
             tx.commit()?;
+            let committed = std::time::Instant::now();
+            drop(db);
+            tracing::debug!(target: "hocket::timing", task = %task.id,
+                db_wait_us = ?(acquired - start).as_micros(),
+                db_write_us = ?(written - acquired).as_micros(),
+                db_commit_us = ?(committed - written).as_micros(), "workspace terminal commit");
             Ok(())
         } else {
             update(&db, task)

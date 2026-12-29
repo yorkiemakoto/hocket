@@ -89,6 +89,16 @@ pub(crate) type Charges = BTreeMap<gix::ObjectId, u64>;
 pub(crate) struct Staged {
     pub checkpoint: Checkpoint,
     pub added: Charges,
+    pub timing: SaveTiming,
+}
+
+pub(crate) struct SaveTiming {
+    pub marker: Duration,
+    pub scan: Duration,
+    pub preparation: Duration,
+    pub quota: Duration,
+    pub tree: Duration,
+    pub sync: Duration,
 }
 
 impl WorkspaceTask {

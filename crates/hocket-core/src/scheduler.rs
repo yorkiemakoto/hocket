@@ -1002,7 +1002,15 @@ impl TaskScheduler {
                     save_us = ?elapsed.as_micros(), maintenance_wait_us = ?wait.as_micros(),
                     "workspace staged");
                 match result {
-                    Ok(version) => saved = Some(version),
+                    Ok(version) => {
+                        let t = &version.timing;
+                        tracing::debug!(target: "hocket::timing", task = %id,
+                            marker_us = ?t.marker.as_micros(), scan_us = ?t.scan.as_micros(),
+                            preparation_us = ?t.preparation.as_micros(),
+                            quota_us = ?t.quota.as_micros(), tree_us = ?t.tree.as_micros(),
+                            sync_us = ?t.sync.as_micros(), "workspace snapshot stages");
+                        saved = Some(version);
+                    }
                     Err(err) => failure = Some(err),
                 }
             }

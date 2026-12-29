@@ -288,6 +288,13 @@ and runs the normal recursive removal before acknowledging cleanup in
 SQLite. A missing helper or an incomplete pass leaves the remaining work
 to the normal removal path. Retained workspace stores use the normal path.
 
+On Linux with at least two available CPUs and 1,024 tracked files, one
+helper orders the pending revision marker while the saving thread walks
+the checkout. If the helper cannot start, both steps run in sequence.
+The walk retains only paths and metadata for potential changes. Both
+steps must succeed before writing objects. Hocket opens one candidate
+at a time and checks its identity and timestamps before and after reading.
+
 Before publishing, Hocket syncs new Git objects, the private ref and their
 directories. On macOS it orders the recovery marker before new writes, syncs
 the changed files and directories on one device and requests one final
@@ -500,8 +507,8 @@ four writers in that order, one array per large direct checkout. Older
 recordings can still report time spent waiting before checkout. The
 separate fork test verifies revision isolation and recovery.
 
-For a comparison against the cleanup optimization before overlapping saves,
-set `workspace_base` to `e80f8b1153190e85a96701654e031e00f66dcbc5`.
+To isolate overlap between the recovery marker and checkout scan, set
+`workspace_base` to `ef6710d7336a841eda1760e9499e4e3de5992fd3`.
 Edit handoff runs from command exit through retrieval of the saved diff.
 The report splits it at the terminal event observed by the client. The
 second interval includes reading the log. The diff request is also shown
@@ -509,6 +516,14 @@ separately. Each p95 uses the nearest rank across 40 edits per build.
 The daemon records staging time (`save_us`) and the wait for a background
 permit (`maintenance_wait_us`). They can overlap, and their percentiles
 refer to independently ranked observations.
+
+For builds with stage timings, the report shows individual p95s and the
+stages of the single edit at the handoff p95. Use the latter to investigate
+one slow handoff. Preparation spans marker sync and the checkout walk.
+Tree work includes candidate reads, quota accounting and the provisional
+pin. Sync covers the changed objects, ref and directories. The terminal
+transaction reports its lock wait, writes and commit separately. Adding
+independently ranked p95s would mix different tasks.
 
 The driver keeps timing through observed process exit (`shutdown_s`).
 `drain_us` measures the scheduler wait after HTTP connections drain.

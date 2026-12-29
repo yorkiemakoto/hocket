@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::process::{Command, Stdio};
+use std::time::Instant;
 
 const PARALLEL_FILES: usize = 1024;
 const MAX_FILES: usize = 100_000;
@@ -992,29 +993,70 @@ impl<'a> Quota<'a> {
     }
 }
 
-pub(super) fn snapshot(
-    dir: &Path,
-    tree: &str,
+// Only overlap independent operations. A helper always finishes before
+// either result is consumed, even if the foreground operation failed.
+fn alongside<T: Send, U>(
+    parallel: bool,
+    background: impl Fn() -> Result<T> + Sync,
+    foreground: impl FnOnce() -> Result<U>,
+) -> Result<(T, U)> {
+    std::thread::scope(|scope| {
+        if parallel {
+            if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, &background) {
+                let result = foreground();
+                let other = handle
+                    .join()
+                    .map_err(|_| Error::UncertainCheckout("snapshot helper panicked".into()))??;
+                return Ok((other, result?));
+            }
+        }
+        Ok((background()?, foreground()?))
+    })
+}
+
+struct Candidate {
+    name: String,
+    original: Option<(EntryKind, ObjectId)>,
+    stamp: Stamp,
+}
+
+impl Candidate {
+    fn read(&self, path: &Path) -> Result<Vec<u8>> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(path.join(&self.name))?;
+        if Stamp::private(&file.metadata()?)? != self.stamp {
+            return Err(Error::UncertainCheckout("file replaced during save".into()));
+        }
+        let mut data = Vec::new();
+        Read::by_ref(&mut file)
+            .take(self.stamp.len + 1)
+            .read_to_end(&mut data)?;
+        if data.len() as u64 != self.stamp.len || Stamp::private(&file.metadata()?)? != self.stamp {
+            return Err(Error::UncertainCheckout("file changed during save".into()));
+        }
+        Ok(data)
+    }
+}
+
+struct Scan {
+    candidates: Vec<Candidate>,
+    reused: usize,
+    bytes: u64,
+    omitted: usize,
+}
+
+// Read only the checkout. Keep metadata for possible changes, never
+// file contents or open descriptors. The remaining originals are deletions.
+fn scan_checkout(
     path: &Path,
     include: &[String],
-    mut quota: Quota<'_>,
-    baseline: Baseline,
-) -> Result<Staged> {
-    let repo = open_store(&dir.join("store.git"))?;
-    let mut previous = baseline.files;
-    let original_count = previous.len();
+    limit: u64,
+    previous: &mut HashMap<String, Original>,
+) -> Result<Scan> {
     let mut requested: BTreeSet<_> = include.iter().cloned().collect();
-    if !path.symlink_metadata()?.is_dir() {
-        return Err(Error::UncertainCheckout("replaced checkout".into()));
-    }
-    let revision = Uuid::new_v4().to_string();
-    // Until the SQL transaction commits this pin is provisional. A single
-    // writer owns the marker. Reconcile it on restart or before the next save.
-    let mut pending = File::create_new(dir.join("pending"))?;
-    pending.write_all(revision.as_bytes())?;
-    let batch = SyncBatch::new(dir)?;
-    batch.order_marker(&pending)?;
-    let mut changes = Files::new();
+    let mut candidates = Vec::new();
     let mut reused = 0;
     let mut bytes = 0;
     let mut omitted = 0;
@@ -1055,7 +1097,7 @@ pub(super) fn snapshot(
                 return Err(invalid("symlinks and special files cannot be saved"));
             }
             let explicit = requested.remove(name);
-            let original = previous.remove(name);
+            let original = previous.remove_entry(name);
             if original.is_none() {
                 if !explicit {
                     omitted += 1;
@@ -1079,44 +1121,103 @@ pub(super) fn snapshot(
                 return Err(invalid("workspace files must be private regular files"));
             }
             // Also bound a single materialized tree, even with duplicate paths.
-            charge(&mut bytes, meta.len(), quota.limit)?;
+            charge(&mut bytes, meta.len(), limit)?;
             let stamp = Stamp::new(&meta);
-            if original.as_ref().and_then(|old| old.stamp.as_ref()) == Some(&stamp) {
+            if original.as_ref().and_then(|(_, old)| old.stamp.as_ref()) == Some(&stamp) {
                 reused += 1;
                 continue;
             }
-            let mut file = OpenOptions::new()
-                .read(true)
-                .custom_flags(nix::libc::O_NOFOLLOW)
-                .open(entry.path())?;
-            if Stamp::new(&file.metadata()?) != stamp {
-                return Err(Error::UncertainCheckout("file replaced during save".into()));
-            }
-            let mut data = Vec::new();
-            Read::by_ref(&mut file)
-                .take(meta.len() + 1)
-                .read_to_end(&mut data)?;
-            if data.len() as u64 != meta.len() || Stamp::new(&file.metadata()?) != stamp {
-                return Err(Error::UncertainCheckout("file changed during save".into()));
-            }
-            let kind = if meta.mode() & 0o100 == 0 {
-                EntryKind::Blob
-            } else {
-                EntryKind::BlobExecutable
+            let (name, original) = match original {
+                Some((name, old)) => (name, Some(old.entry)),
+                None => (name.to_owned(), None),
             };
-            let id = gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, &data)
-                .map_err(git_error)?;
-            if original.map(|old| old.entry) != Some((kind, id)) {
-                quota.account(id, meta.len())?;
-                if !repo.has_object(id) {
-                    repo.write_blob(&data).map_err(git_error)?;
-                }
-                changes.insert(name.to_owned(), (kind, id));
-            }
+            candidates.push(Candidate {
+                name,
+                original,
+                stamp,
+            });
         }
     }
     if !requested.is_empty() {
         return Err(invalid("include_new must name existing regular files"));
+    }
+    Ok(Scan {
+        candidates,
+        reused,
+        bytes,
+        omitted,
+    })
+}
+
+pub(super) fn snapshot(
+    dir: &Path,
+    tree: &str,
+    path: &Path,
+    include: &[String],
+    mut quota: Quota<'_>,
+    baseline: Baseline,
+) -> Result<Staged> {
+    let repo = open_store(&dir.join("store.git"))?;
+    let mut previous = baseline.files;
+    let original_count = previous.len();
+    if !path.symlink_metadata()?.is_dir() {
+        return Err(Error::UncertainCheckout("replaced checkout".into()));
+    }
+    let parallel = cfg!(target_os = "linux")
+        && original_count >= PARALLEL_FILES
+        && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2);
+    let revision = Uuid::new_v4().to_string();
+    let batch = SyncBatch::new(dir)?;
+    let started = Instant::now();
+    // No provisional object or pin can be written until the recovery
+    // marker has been ordered. The checkout walk is independent of it.
+    let (marker, (scan, elapsed)) = alongside(
+        parallel,
+        || {
+            let start = Instant::now();
+            let mut pending = File::create_new(dir.join("pending"))?;
+            pending.write_all(revision.as_bytes())?;
+            batch.order_marker(&pending)?;
+            Ok(start.elapsed())
+        },
+        || {
+            let start = Instant::now();
+            let scan = scan_checkout(path, include, quota.limit, &mut previous)?;
+            Ok((scan, start.elapsed()))
+        },
+    )?;
+    let Scan {
+        candidates,
+        reused,
+        bytes,
+        omitted,
+    } = scan;
+    let walked = Instant::now();
+    let mut quota_time = Duration::ZERO;
+    let mut changes = Files::new();
+    for candidate in candidates {
+        let data = candidate.read(path)?;
+        let Candidate {
+            name,
+            original,
+            stamp,
+        } = candidate;
+        let kind = if stamp.mode & 0o100 == 0 {
+            EntryKind::Blob
+        } else {
+            EntryKind::BlobExecutable
+        };
+        let id = gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, &data)
+            .map_err(git_error)?;
+        if original != Some((kind, id)) {
+            let start = Instant::now();
+            quota.account(id, stamp.len)?;
+            quota_time += start.elapsed();
+            if !repo.has_object(id) {
+                repo.write_blob(&data).map_err(git_error)?;
+            }
+            changes.insert(name, (kind, id));
+        }
     }
     // Remaining input paths are deletions. Remove them first so that
     // swapping files and directories works in both directions.
@@ -1139,6 +1240,7 @@ pub(super) fn snapshot(
         edit.write().map_err(git_error)?.detach()
     };
     let saved = pin(dir, revision, root, bytes, omitted)?;
+    let pinned = Instant::now();
     sync_delta(&batch, &repo, quota.shared.as_ref(), old, root)?;
     let refs = dir.join("store.git/refs/hocket");
     batch.path(refs.join(&saved.revision))?;
@@ -1147,6 +1249,14 @@ pub(super) fn snapshot(
     Ok(Staged {
         checkpoint: saved,
         added: quota.added,
+        timing: SaveTiming {
+            marker,
+            scan: elapsed,
+            preparation: walked - started,
+            quota: quota_time,
+            tree: pinned - walked,
+            sync: pinned.elapsed(),
+        },
     })
 }
 
@@ -1374,6 +1484,51 @@ pub(super) fn diff(dir: &Path, base: &str, tree: &str) -> Result<String> {
         return Err(git_error(status));
     }
     String::from_utf8(bytes).map_err(|_| git_error("diff is not UTF-8"))
+}
+
+#[test]
+fn preparation_requires_both_scan_and_marker_and_joins_on_error() {
+    for parallel in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let batch = SyncBatch::new(tmp.path()).unwrap();
+        let marker = tmp.path().join("pending");
+        let order = || {
+            let pending = File::create_new(&marker)?;
+            batch.order_marker(&pending)?;
+            Ok(())
+        };
+        let scan_failure = alongside(parallel, order, || Err::<(), _>(invalid("scan failed")));
+        assert!(scan_failure.is_err());
+        assert!(marker.exists());
+        // A pending save prevents a second publication even if the walk succeeds.
+        assert!(alongside(parallel, order, || Ok(())).is_err());
+    }
+}
+
+#[test]
+fn snapshot_rejects_same_size_replacement_after_scan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("tracked");
+    fs::write(&file, "one").unwrap();
+    let id = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, b"one").unwrap();
+    let mut base = HashMap::from([(
+        "tracked".into(),
+        Original {
+            entry: (EntryKind::Blob, id),
+            stamp: None,
+        },
+    )]);
+    let scan = scan_checkout(tmp.path(), &[], 3, &mut base).unwrap();
+    assert_eq!(scan.candidates.len(), 1);
+    let candidate = &scan.candidates[0];
+    assert_eq!(candidate.read(tmp.path()).unwrap(), b"one");
+    let replacement = tmp.path().join("other");
+    fs::write(&replacement, "two").unwrap();
+    fs::rename(replacement, file).unwrap();
+    assert!(matches!(
+        candidate.read(tmp.path()),
+        Err(Error::UncertainCheckout(_))
+    ));
 }
 
 #[test]
