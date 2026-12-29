@@ -141,6 +141,83 @@ async fn opt_in_migration_and_root_identity() {
 
 #[cfg(not(feature = "cgroup"))]
 #[tokio::test]
+async fn both_diff_paths_apply_to_the_saved_tree() {
+    // Exercise two separated hunks, nested paths, CRLF and a final line
+    // without a newline (which needs Git's own patch formatting).
+    for format in ["sha1", "sha256"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let src = root.join("source");
+        fs::create_dir_all(src.join("dir")).unwrap();
+        git(root, &["init", "-q", &format!("--object-format={format}")]);
+        let lines: String = (0..40).map(|i| format!("line {i}\n")).collect();
+        fs::write(src.join("lines"), &lines).unwrap();
+        fs::write(src.join("dir/text"), "before\r\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+
+        let d = Daemon::with_flags(root, None, FLAGS).await;
+        let (path, mut head) = d.create().await;
+        let edit = format!(
+            "test $(git rev-parse --show-object-format) = {format} && \
+             git diff --cached --quiet && \
+             sed '1s/line/start/;40s/line/end/' lines > tmp && mv tmp lines && \
+             printf 'café\\r\\n' > dir/text"
+        );
+        for (command, missing_newline) in [
+            (edit.as_str(), false),
+            ("git diff --cached --quiet && printf tail > dir/text", true),
+        ] {
+            let save = json!({"revision": head, "save": true, "commands": [command]});
+            let task = d.job(&path, &save, "").await;
+            let result = d.wait(&task, "completed").await;
+            let saved = &result["workspace"]["saved"];
+            head = saved["revision"].as_str().unwrap().to_owned();
+            let response = d
+                .request(&format!("{path}/revisions/{head}/diff"), None, "", 200)
+                .await;
+            let patch = response.as_str().unwrap();
+            assert_eq!(
+                patch.contains("\\ No newline at end of file"),
+                missing_newline
+            );
+            fs::write(root.join("review.diff"), patch).unwrap();
+            git(root, &["apply", "--index", "../review.diff"]);
+            assert_eq!(git(root, &["write-tree"]), saved["tree"]);
+            git(root, &["reset", "--hard", "-q", "HEAD"]);
+        }
+        d.stop().await;
+    }
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn wide_diff_falls_back_without_returning_a_partial_patch() {
+    let dir = fixture();
+    let root = dir.path();
+    for i in 0..129 {
+        fs::write(root.join(format!("source/item{i}")), "before\n").unwrap();
+    }
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "wide"]);
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (path, head) = d.create().await;
+    let save = json!({
+        "revision": head, "save": true,
+        "commands": ["for name in item*; do echo after > \"$name\"; done"]
+    });
+    let task = d.job(&path, &save, "").await;
+    let result = d.wait(&task, "completed").await;
+    let head = result["workspace"]["saved"]["revision"].as_str().unwrap();
+    let patch = d
+        .request(&format!("{path}/revisions/{head}/diff"), None, "", 200)
+        .await;
+    assert_eq!(patch.as_str().unwrap().matches("+after\n").count(), 129);
+    d.stop().await;
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
 async fn check_reviewed_tree_after_cleanup_crash_and_source_removal() {
     let dir = fixture();
     let root = dir.path();

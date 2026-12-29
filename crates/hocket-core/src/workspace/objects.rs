@@ -1,6 +1,7 @@
 //! A shallow, private Git object store per workspace. Import and snapshot
 //! operate on raw blobs, independent of user hooks, index and clean filters.
 use super::*;
+use crate::durability::SyncBatch;
 use crate::worktree::{gix_options, GixBackend};
 use gix::objs::{tree::EntryKind, Write as _};
 use gix::{ObjectId, Repository};
@@ -15,6 +16,10 @@ type Files = BTreeMap<String, (EntryKind, ObjectId)>;
 
 fn git_error(err: impl std::fmt::Display) -> Error {
     Error::Worktree(format!("workspace Git operation failed: {err}"))
+}
+
+fn open_store(bare: &Path) -> Result<Repository> {
+    gix::open_opts(bare, gix::open::Options::isolated().open_path_as_is(true)).map_err(git_error)
 }
 
 fn git(cwd: &Path) -> Command {
@@ -116,6 +121,43 @@ fn build_tree(dest: &Repository, files: Files) -> Result<ObjectId> {
     Ok(tree.write().map_err(git_error)?.detach())
 }
 
+// Both the private store and detached checkouts need a repository without
+// templates. Write a fresh config from the destination filesystem and source
+// object format, never copying hooks or config from a user repository.
+fn init_git(
+    admin: &Path,
+    hash: gix::hash::Kind,
+    caps: gix::fs::Capabilities,
+    bare: bool,
+) -> Result<()> {
+    fs::create_dir(admin)?;
+    for sub in [
+        "objects/info",
+        "objects/pack",
+        "refs/heads",
+        "refs/tags",
+        "info",
+        "hooks",
+    ] {
+        fs::create_dir_all(admin.join(sub))?;
+    }
+    let format = match hash {
+        gix::hash::Kind::Sha1 => "repositoryformatversion = 0",
+        gix::hash::Kind::Sha256 => {
+            "repositoryformatversion = 1\n[extensions]\nobjectformat = sha256"
+        }
+        _ => return Err(git_error("unsupported object format")),
+    };
+    fs::write(
+        admin.join("config"),
+        format!(
+            "[core]\nbare = {bare}\nlogallrefupdates = {}\nfilemode = {}\nignorecase = {}\nprecomposeunicode = {}\nsymlinks = {}\n{format}\n",
+            !bare, caps.executable_bit, caps.ignore_case, caps.precompose_unicode, caps.symlink,
+        ),
+    )?;
+    Ok(())
+}
+
 pub(super) fn import(
     source: &Path,
     base_ref: &str,
@@ -128,11 +170,14 @@ pub(super) fn import(
         return Err(invalid("workspace root and Git directory overlap"));
     }
     let bare = dir.join("store.git");
-    fs::create_dir(&bare)?;
-    run(git(&bare)
-        .args(["init", "--bare", "-q", "--template="])
-        .arg(format!("--object-format={}", src.object_hash())))?;
-    let dest = gix::open_opts(&bare, gix_options()).map_err(git_error)?;
+    init_git(
+        &bare,
+        src.object_hash(),
+        gix::fs::Capabilities::probe_dir(dir),
+        true,
+    )?;
+    fs::write(bare.join("HEAD"), format!("{base}\n"))?;
+    let dest = open_store(&bare)?;
     let commit = src.find_commit(base).map_err(git_error)?;
     let root = commit.tree_id().map_err(git_error)?.detach();
     let files = entries(&src, root)?;
@@ -158,28 +203,25 @@ pub(super) fn import(
         return Err(git_error("source tree or commit failed validation"));
     }
     fs::write(bare.join("shallow"), format!("{base}\n"))?;
-    fs::write(bare.join("HEAD"), format!("{base}\n"))?;
     fs::create_dir(bare.join("refs/hocket"))?;
-    let saved = pin(dir, revision, root, bytes, 0, None)?;
+    // The caller syncs the entire imported tree, including this ref and
+    // both ownership records, before inserting the first catalog row.
+    let saved = pin(dir, revision, root, bytes, 0)?;
     Ok((base.to_string(), saved))
 }
 
-pub(super) fn checkout(dir: &Path, base: &str, tree: &str, path: &Path) -> Result<()> {
+pub(super) fn checkout(
+    dir: &Path,
+    base: &str,
+    tree: &str,
+    path: &Path,
+    caps: gix::fs::Capabilities,
+) -> Result<()> {
     let bare = dir.join("store.git");
-    let src = gix::open_opts(&bare, gix_options()).map_err(git_error)?;
-    let options = gix::create::Options {
-        object_hash: Some(src.object_hash()),
-        destination_must_be_empty: Some(true),
-        ..Default::default()
-    };
-    gix::ThreadSafeRepository::init_opts(
-        path,
-        gix::create::Kind::WithWorktree,
-        options,
-        gix_options(),
-    )
-    .map_err(git_error)?;
+    let src = open_store(&bare)?;
+    fs::create_dir(path)?;
     let admin = path.join(".git");
+    init_git(&admin, src.object_hash(), caps, false)?;
     fs::write(admin.join("HEAD"), format!("{base}\n"))?;
     fs::write(admin.join("shallow"), format!("{base}\n"))?;
     fs::write(
@@ -218,7 +260,7 @@ pub(super) fn snapshot(
     budget: u64,
 ) -> Result<Checkpoint> {
     use std::os::unix::fs::MetadataExt;
-    let repo = gix::open_opts(dir.join("store.git"), gix_options()).map_err(git_error)?;
+    let repo = open_store(&dir.join("store.git"))?;
     let previous = entries(&repo, oid(tree)?)?;
     let mut requested: BTreeSet<_> = include.iter().cloned().collect();
     if !path.symlink_metadata()?.is_dir() {
@@ -229,8 +271,8 @@ pub(super) fn snapshot(
     // writer owns the marker. Reconcile it on restart or before the next save.
     let mut pending = File::create_new(dir.join("pending"))?;
     pending.write_all(revision.as_bytes())?;
-    pending.sync_all()?;
-    File::open(dir)?.sync_all()?;
+    let batch = SyncBatch::new(dir)?;
+    batch.order_marker(&pending)?;
     let mut files = Files::new();
     let mut bytes = 0;
     let mut omitted = 0;
@@ -307,35 +349,19 @@ pub(super) fn snapshot(
         return Err(invalid("include_new must name existing regular files"));
     }
     let root = build_tree(&repo, files)?;
-    pin(
-        dir,
-        revision,
-        root,
-        bytes,
-        omitted,
-        Some((&repo, oid(tree)?)),
-    )
-}
-
-fn sync_dir(path: &Path) -> Result<()> {
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            sync_dir(&entry.path())?;
-        } else if entry.file_type()?.is_file() {
-            File::open(entry.path())?.sync_all()?;
-        } else {
-            return Err(git_error("unexpected entry in private store"));
-        }
-    }
-    File::open(path)?.sync_all()?;
-    Ok(())
+    let saved = pin(dir, revision, root, bytes, omitted)?;
+    sync_delta(&batch, &repo, oid(tree)?, root)?;
+    let refs = dir.join("store.git/refs/hocket");
+    batch.path(refs.join(&saved.revision))?;
+    batch.path(refs)?;
+    batch.finish()?;
+    Ok(saved)
 }
 
 // The managed store writes only loose objects. A published input has
 // already been synced. Flush only the newly reachable blobs and trees,
 // including the directories that link their names, before exposing a pin.
-fn sync_delta(repo: &Repository, old: ObjectId, new: ObjectId) -> Result<()> {
+fn sync_delta(batch: &SyncBatch, repo: &Repository, old: ObjectId, new: ObjectId) -> Result<()> {
     if old == new {
         return Ok(());
     }
@@ -365,13 +391,13 @@ fn sync_delta(repo: &Repository, old: ObjectId, new: ObjectId) -> Result<()> {
         }
         let hex = id.to_string();
         let dir = root.join(&hex[..2]);
-        File::open(dir.join(&hex[2..]))?.sync_all()?;
+        batch.path(dir.join(&hex[2..]))?;
         dirs.insert(dir);
     }
     for dir in dirs {
-        File::open(dir)?.sync_all()?;
+        batch.path(dir)?;
     }
-    File::open(root)?.sync_all()?;
+    batch.path(root)?;
     Ok(())
 }
 
@@ -381,19 +407,10 @@ fn pin(
     root: ObjectId,
     bytes: u64,
     omitted_files: usize,
-    previous: Option<(&Repository, ObjectId)>,
 ) -> Result<Checkpoint> {
     let bare = dir.join("store.git");
     let mut pin = File::create_new(bare.join("refs/hocket").join(&revision))?;
     writeln!(pin, "{root}")?;
-    if let Some((repo, input)) = previous {
-        sync_delta(repo, input, root)?;
-        pin.sync_all()?;
-        File::open(bare.join("refs/hocket"))?.sync_all()?;
-    } else {
-        sync_dir(&bare)?;
-    }
-    File::open(dir)?.sync_all()?;
     Ok(Checkpoint {
         revision,
         tree: root.to_string(),
@@ -413,7 +430,110 @@ pub(super) fn discard(dir: &Path, pending: &str) -> Result<()> {
     run(git(&bare).args(["prune", "--expire=now"]))
 }
 
+// Ordinary text edits can be reviewed without launching a process. Leave
+// path quoting, attributes, binary files and structural changes to Git.
+// Bound the input to the line interner independently of the HTTP limit.
+fn text_diff(repo: &Repository, base: ObjectId, tree: ObjectId) -> Result<Option<String>> {
+    use gix::diff::blob::{self, unified_diff::ConsumeBinaryHunk, Algorithm, InternedInput};
+    use gix::object::tree::diff::ChangeDetached;
+    let old = repo
+        .find_commit(base)
+        .map_err(git_error)?
+        .tree()
+        .map_err(git_error)?;
+    let new = repo.find_tree(tree).map_err(git_error)?;
+    const MAX_CHANGES: usize = 128;
+    let mut changes = Vec::new();
+    let walk = old
+        .changes()
+        .map_err(git_error)?
+        .options(|opts| {
+            opts.track_path().track_rewrites(None);
+        })
+        .for_each_to_obtain_tree(&new, |change| {
+            use std::ops::ControlFlow;
+            changes.push(change.detach());
+            Ok(if changes.len() > MAX_CHANGES {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        });
+    // gix reports an explicit early break as a cancelled walk.
+    if changes.len() > MAX_CHANGES {
+        return Ok(None);
+    }
+    walk.map_err(git_error)?;
+    changes.sort_by(|a, b| a.location().cmp(b.location()));
+    let mut patch = String::new();
+    let mut remaining = 256 * 1024;
+    for change in changes {
+        let ChangeDetached::Modification {
+            location,
+            previous_entry_mode,
+            entry_mode,
+            previous_id,
+            id,
+        } = change
+        else {
+            return Ok(None);
+        };
+        if entry_mode.is_tree() && previous_entry_mode.is_tree() {
+            continue;
+        }
+        if !entry_mode.is_blob()
+            || entry_mode != previous_entry_mode
+            || !location
+                .iter()
+                .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
+        {
+            return Ok(None);
+        }
+        let path = std::str::from_utf8(&location).map_err(git_error)?;
+        for parent in Path::new(path).ancestors().skip(1) {
+            if old
+                .lookup_entry_by_path(parent.join(".gitattributes"))
+                .map_err(git_error)?
+                .is_some()
+            {
+                return Ok(None);
+            }
+        }
+        for oid in [previous_id, id] {
+            let len = repo.find_header(oid).map_err(git_error)?.size();
+            if len == 0 || len > remaining {
+                return Ok(None);
+            }
+            remaining -= len;
+        }
+        let a = repo.find_blob(previous_id).map_err(git_error)?;
+        let b = repo.find_blob(id).map_err(git_error)?;
+        if [&a.data, &b.data]
+            .iter()
+            .any(|s| !s.ends_with(b"\n") || s.contains(&0) || std::str::from_utf8(s).is_err())
+        {
+            return Ok(None);
+        }
+        patch.push_str(&format!(
+            "diff --git a/{path} b/{path}\nindex {previous_id}..{id} {:o}\n--- a/{path}\n+++ b/{path}\n",
+            entry_mode.value(),
+        ));
+        let input = InternedInput::new(a.data.as_slice(), b.data.as_slice());
+        let delta = blob::diff_with_slider_heuristics(Algorithm::Myers, &input);
+        let output = ConsumeBinaryHunk::new(patch, "\n");
+        patch = blob::UnifiedDiff::new(&delta, &input, output, Default::default()).consume()?;
+        if patch.len() as u64 > MAX_DIFF {
+            return Err(Error::WorkspaceLimit("diff exceeds 1 MiB".into()));
+        }
+    }
+    Ok(Some(patch))
+}
+
 pub(super) fn diff(dir: &Path, base: &str, tree: &str) -> Result<String> {
+    let repo = open_store(&dir.join("store.git"))?;
+    if let Some(patch) = text_diff(&repo, oid(base)?, oid(tree)?)? {
+        return Ok(patch);
+    }
     let mut child = git(&dir.join("store.git"))
         .args([
             "diff",

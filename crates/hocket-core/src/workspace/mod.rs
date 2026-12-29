@@ -118,10 +118,11 @@ pub(crate) struct Store {
     verifying: std::sync::Mutex<()>,
     roots: PlainWorktreeBackend,
     tasks: PlainWorktreeBackend,
+    checkout_fs: gix::fs::Capabilities,
     // Short catalog operations use SQLite. Only diff/creation/removal need
     // this extra fence across filesystem operations. Admitted tasks have SQL pins.
     lifecycle: RwLock<()>,
-    pub(crate) cleanup: Arc<tokio::sync::Semaphore>,
+    pub(crate) maintenance: Arc<tokio::sync::Semaphore>,
 }
 
 impl Store {
@@ -182,8 +183,9 @@ impl Store {
             verifying: std::sync::Mutex::new(()),
             roots: PlainWorktreeBackend::new(root)?,
             tasks: PlainWorktreeBackend::new(&scheduler.worktrees_root)?,
+            checkout_fs: gix::fs::Capabilities::probe_dir(&scheduler.worktrees_root),
             lifecycle: RwLock::new(()),
-            cleanup: Arc::new(tokio::sync::Semaphore::new(2)),
+            maintenance: Arc::new(tokio::sync::Semaphore::new(2)),
         })
     }
 
@@ -212,7 +214,7 @@ impl Store {
         let result = (|| {
             let (base, snapshot) =
                 objects::import(&repo, base_ref, &dir, head, self.config.max_bytes)?;
-            self.roots.sync_owner(&dir)?;
+            self.roots.sync_owned_tree(&dir)?;
             let ws = Workspace {
                 id,
                 base,
@@ -261,7 +263,7 @@ impl Store {
         let dir = self.dir(&ws.id)?;
         let checkout = self.tasks.create(&dir, &ws.base, task)?;
         let repo = checkout.join("repo");
-        if let Err(e) = objects::checkout(&dir, &ws.base, &tree, &repo) {
+        if let Err(e) = objects::checkout(&dir, &ws.base, &tree, &repo, self.checkout_fs) {
             self.tasks.retire(&checkout)?;
             return Err(e);
         }
@@ -273,7 +275,7 @@ impl Store {
             .verify(path.parent().ok_or_else(|| invalid("invalid checkout"))?)?;
         let (ws, tree) = db.revision(&input.id, &input.revision, true)?;
         let dir = self.dir(&ws.id)?;
-        self.reconcile_save(db, &ws.id)?;
+        self.reconcile_save(db, &ws.id, &dir)?;
         let budget = self.config.max_bytes.saturating_sub(ws.retained_bytes);
         objects::snapshot(&dir, &tree, path, &input.include_new, budget)
     }

@@ -76,7 +76,7 @@ impl Store {
                     tracing::warn!(%id, %error,"preserving unverified workspace residue");
                 }
             } else {
-                self.reconcile_save(db, id)?;
+                self.reconcile_save(db, id, &self.dir(id)?)?;
             }
         }
         let pending = {
@@ -104,12 +104,11 @@ impl Store {
         self.expire(db)
     }
 
-    pub(super) fn reconcile_save(&self, db: &Database, id: &str) -> Result<()> {
-        let dir = self.dir(id)?;
+    pub(super) fn reconcile_save(&self, db: &Database, id: &str, dir: &Path) -> Result<()> {
         if dir.join("pending").try_exists()? {
             let pending = fs::read_to_string(dir.join("pending"))?;
             if !db.published(id, &pending)? {
-                objects::discard(&dir, &pending)?;
+                objects::discard(dir, &pending)?;
             }
             fs::remove_file(dir.join("pending"))?;
         }

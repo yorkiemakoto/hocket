@@ -6,6 +6,7 @@
 //! so tests can inject in-memory, noop or gated doubles.
 
 mod database;
+mod durability;
 pub mod error;
 pub mod exec;
 #[cfg(feature = "http-llm")]

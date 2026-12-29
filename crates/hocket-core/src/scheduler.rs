@@ -922,7 +922,18 @@ impl TaskScheduler {
         if input.save && failure.is_none() && !*cancel.borrow() && !queued.expired() {
             let scheduler = self.clone();
             let path = checkout.clone();
+            // The foreground group has exited. Hand off to the same bounded
+            // maintenance budget as checkout removal. Under contention keep
+            // the current leases instead of queueing unbounded saves. The SQL
+            // writer and input pin stay reserved through the terminal commit.
+            let store = self.inner.workspaces.clone().unwrap();
+            let permit = store.maintenance.clone().try_acquire_owned().ok();
+            if permit.is_some() {
+                leases.release_all();
+                self.record_leases(id, &leases);
+            }
             let result = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 let (store, db) = scheduler.workspace_store()?;
                 let path = path.ok_or_else(|| storage("missing workspace checkout"))?;
                 store.stage(db, &input, &path)
@@ -951,7 +962,7 @@ impl TaskScheduler {
         if let Some(path) = checkout.filter(|_| !quarantine && self.check_storage().is_ok()) {
             let store = self.inner.workspaces.clone().unwrap();
             let _permit = store
-                .cleanup
+                .maintenance
                 .clone()
                 .acquire_owned()
                 .await

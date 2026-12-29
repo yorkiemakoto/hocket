@@ -929,14 +929,14 @@ impl PlainWorktreeBackend {
 
     // A retained object store also needs both ownership records after a
     // restart. Keep this durability cost off the disposable checkout path.
-    pub(crate) fn sync_owner(&self, path: &Path) -> Result<()> {
+    pub(crate) fn sync_owned_tree(&self, path: &Path) -> Result<()> {
         self.verify(path)?;
         let owners = self.root.join(STATE_DIR);
-        fs::File::open(owners.join(path.file_name().expect("verified name")))?.sync_all()?;
-        fs::File::open(owners)?.sync_all()?;
-        fs::File::open(path.join(ownership::OWNER))?.sync_all()?;
-        fs::File::open(path)?.sync_all()?;
-        fs::File::open(&self.root)?.sync_all()?;
+        let batch = crate::durability::SyncBatch::new(&self.root)?;
+        batch.path(owners.join(path.file_name().expect("verified name")))?;
+        batch.path(owners)?;
+        batch.tree(path)?;
+        batch.finish()?;
         Ok(())
     }
 

@@ -7,7 +7,7 @@ use same_file::Handle;
 use super::{validate_path, HocketError, Result};
 
 pub(super) const STATE_DIR: &str = ".hocket-owners";
-pub(super) const OWNER: &str = ".hocket-owner";
+const OWNER: &str = ".hocket-owner";
 
 // A valid .git file and both copies of a random token can survive a directory
 // replacement. Bind the token to the directory opened at creation as well.
