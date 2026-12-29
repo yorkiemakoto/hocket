@@ -45,13 +45,13 @@ def payload(turn, edit, carry):
     return "python3 -BS -c " + shlex.quote("\n".join(script))
 
 
-async def workload(root, url, arm, base):
+async def workload(root, url, arm, base, sessions):
     records = []
     heads = {}
     carried = {}
     async with AsyncHocketClient(url) as client:
         if arm == SAVED:
-            for session in range(2):
+            for session in range(sessions):
                 heads[session] = await client.create_workspace("source", base)
 
         async def stage(session, turn, edit):
@@ -96,11 +96,11 @@ async def workload(root, url, arm, base):
 
         for turn in range(TURNS):
             for edit in (True, False):
-                await asyncio.gather(*(stage(i, turn, edit) for i in range(2)))
+                await asyncio.gather(*(stage(i, turn, edit) for i in range(sessions)))
     return records
 
 
-def leg(arm):
+def leg(arm, sessions=2):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         src = root / "source"
@@ -135,7 +135,7 @@ def leg(arm):
                     time.sleep(.01)
                 if not match:
                     raise TimeoutError("daemon startup")
-                rows = asyncio.run(workload(root, "http://" + match[1], arm, base))
+                rows = asyncio.run(workload(root, "http://" + match[1], arm, base, sessions))
             finally:
                 daemon.terminate()
                 try:
@@ -145,7 +145,7 @@ def leg(arm):
                     daemon.wait()
                     raise
         elapsed = time.monotonic() - start
-        assert code == 0 and len(rows) == TURNS * 4
+        assert code == 0 and len(rows) == TURNS * sessions * 2
         assert not any(p.is_dir() and not p.name.startswith(".") for p in (root / "trees").iterdir())
         log = (root / "trace").read_text()
         for row in rows:

@@ -113,9 +113,15 @@ Admission pins that revision and, for a save, reserves the sole writer in
 the task transaction. A detached checkout uses the private object store,
 with the index at the imported commit. Commands run in the foreground.
 
-After successful execution a writer stages the final files under a private
-Git ref and syncs the objects. The terminal SQLite transaction links the
-revision to its parent, advances the head and releases the pin and writer.
+After the foreground group exits successfully, a writer stages the files
+under a private Git ref and syncs the objects. Saves can share the two
+background permits used by checkout cleanup. A save that takes a permit
+returns its CPU and I/O slots immediately. When both permits are busy, the
+worker keeps its slots and saves inline. Readers still see only committed
+revisions, and the writer stays reserved in both cases.
+
+The terminal SQLite transaction links the revision to its parent, advances
+the head and releases the pin and writer.
 A provisional ref alone never makes a revision visible. Recovery discards
 unpublished work and never promotes a leftover checkout. It retries
 ownership-checked removal for completed tasks. A diff reads retained

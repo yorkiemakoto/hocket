@@ -98,6 +98,12 @@ the final files, including executable bits and deletions. Git staging, local
 commits, hooks, filters, empty directories, task logs and the task's home
 directory stay out of the snapshot.
 
+Small UTF-8 text edits use an in-process unified diff with full object IDs.
+Changes involving attributes, additions, deletions, mode changes, quoted
+paths, missing final newlines, binary data or more than 128 changed entries
+or 256 KiB of input use Git. Both paths enforce the 1 MiB response limit.
+Use the revision ID to reproduce a review. Hunk formatting can vary.
+
 Use UTF-8 relative paths and regular files. List up to 128 newly created
 files in `include_new`. Previously saved additions carry forward automatically.
 Unlisted additions count toward `omitted_files`. An explicit addition that
@@ -121,12 +127,23 @@ metadata, checkouts, logs and temporary writes. See [flags](reference.md#daemon-
 New requests stop at expiry. An admitted task pins its input until it finishes.
 Expired workspaces are collected at startup, before creation and every 30 seconds.
 
-Before publishing, Hocket syncs new Git objects and a private ref. One SQLite
-transaction records the revision and parent, advances the head, marks the
-task complete and releases the writer. Terminal events follow that commit.
+A task can stay in `running` with no command slots while it saves. Saves and
+cleanup share two background permits. When both are busy the save keeps its
+original slots. Wait for the terminal event and check `workspace.saved`
+before using the new revision.
+
+Before publishing, Hocket syncs new Git objects, the private ref and their
+directories. On macOS it orders the recovery marker before new writes, syncs
+the changed files and directories on one device and requests one final
+[device flush](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/fcntl.2)
+per import or save. A failed sync stops publication. Other systems retain
+the per-file and per-directory syncs.
+
+One SQLite transaction records the revision and parent, advances the head,
+marks the task complete and releases the writer. Terminal events follow that commit.
 A failed or cancelled task publishes no revision. Successful checkout cleanup
-runs separately with up to two removals in progress. Restart reconciles
-unpublished pins and pending cleanup. Missing objects cause explicit failures.
+runs separately. Restart reconciles unpublished pins and pending cleanup.
+Missing objects cause explicit failures.
 [Durable task recovery](reference.md#durable-tasks) applies to interrupted work.
 
 A surviving process in the command group blocks saving and leaves the checkout
@@ -137,13 +154,15 @@ process restore or fork operation.
 
 ## Small local comparison
 
-The [driver](../scripts/bench/workspaces.py) uses one CPU slot and one I/O
-slot, a release daemon, SQLite and two concurrent sessions. Each session
-makes five scripted fixes to a single small Python file. A separate task
-checks each fix in a new checkout. The order is client, workspace, workspace,
-client. Both paths retrieve stdout and verify the bytes. The client saves
-each edited file with `fsync` and passes it into subsequent tasks. The
-workspace path saves a revision and reads its diff. No model calls are involved.
+The [driver](../scripts/bench/workspaces.py) runs two concurrent sessions
+against a release daemon with SQLite, one CPU slot and one I/O slot. Each
+session makes five scripted fixes to one small Python file. A separate
+task tests each fix in a fresh checkout. Both paths fetch stdout and
+check the file bytes. The client saves each edit with `fsync` and sends it
+back to the next task. The workspace saves a revision and returns a diff.
+There are no model calls.
+
+With the Python SDK installed, run one comparison and replay the report.
 
 ```bash
 cargo build --release --locked -p hocketd
@@ -152,23 +171,81 @@ python scripts/bench/workspaces.py > "$results"
 python scripts/bench/workspaces.py "$results"
 ```
 
-One run on an arm64 Mac with 12 logical CPUs, 32 GiB RAM and macOS 27.0
-completed 20 verified fixes per path. Latency pairs are nearest-rank p50 / p95
-over 40 tasks per path, including the checks.
+### Measured overhead
 
-| Metric | Client carries files | Workspace |
-| --- | ---: | ---: |
-| Submission to first file read (ms) | 64.365 / 116.564 | 57.478 / 139.460 |
-| Queue time within that interval (ms) | 0.047 / 55.162 | 0.025 / 85.291 |
-| Command reaped to free slots and readable result (ms) | 3.045 / 3.569 | 5.415 / 56.462 |
-| Machine-seconds per verified fix | 0.1422 | 0.1613 |
-| Retained file bytes per ten fixes | 2,220 | 2,956 |
-| Most completed checkouts seen awaiting removal | 0 | 1 |
+On this two-session workload, retaining a revision added **1.21%** to
+machine time per verified fix (118.70 ms vs 117.28 ms). The eight blocks
+ranged from −1.81% to +2.70%. All finished under the 5% target for this
+metric. The original version measured +33.30% in the same experiment.
 
-The workspace path took 13% more machine time per fix in this small sample.
-Its benefit here is recovering and testing a reviewed version without the
-client storing file contents. This run cannot predict costs for larger
-repositories or sustained traffic.
+The test host was an arm64 Mac with 12 logical CPUs, 32 GiB of memory,
+macOS 27.0, Git 2.54.0 and Python 3.12.16 driving Python 3.9.6 tasks.
+Each column includes 160 verified repairs across 320 tasks. Latencies are
+nearest-rank p50 / p95 across all tasks.
+
+| Metric | Original client | Original workspace | Current client | Current workspace |
+| --- | ---: | ---: | ---: | ---: |
+| Machine-seconds per verified fix | 0.11804 | 0.15734 | 0.11728 | 0.11870 |
+| Submission to first file read (ms) | 98.906 / 121.205 | 72.315 / 138.825 | 78.279 / 118.544 | 67.763 / 113.009 |
+| Queue time within that interval (ms) | 0.024 / 59.633 | 0.042 / 83.189 | 0.026 / 60.246 | 0.030 / 55.754 |
+| Command reaped to free slots and readable result (ms) | 3.283 / 4.095 | 5.023 / 48.103 | 3.238 / 4.083 | 3.594 / 11.373 |
+| Retained file bytes per ten fixes | 2,220 | 2,956 | 2,220 | 3,028 |
+| Most completed checkouts seen awaiting removal | 0 | 1 | 0 | 1 |
+
+The wall time includes overlapping saves and unrelated commands. A caller
+waiting for a specific edit still pays for the save and diff. Across the
+160 edits alone, p95 handoff was 11.876 ms for a workspace and 4.371 ms
+for the client.
+
+A separate **single-session** check removed the opportunity to overlap a
+save with another session's command. The current build took 0.1268 vs
+0.1246 machine-seconds per fix (**+1.78%**, 80 fixes per path). Three of
+eight blocks exceeded 5%, with a high of 6.04%. These are small-sample
+averages. Large repositories, other devices and sustained traffic remain
+unmeasured.
+
+### Repeat the measurement
+
+Each block used both release binaries. The older build was
+[`ce288a3`](https://github.com/yorkiemakoto/hocket/commit/ce288a316f83b0f7876efd0137f0716c2ec0bea5).
+It went first in blocks 1, 4, 5 and 8. Odd blocks ran client, workspace,
+workspace, client. Even blocks reversed the paths. One unscored client leg
+and one unscored workspace leg per binary preceded the eight blocks.
+All scored legs include startup of a fresh daemon. The original single
+run (+13.43%) included an unusually slow first client startup. An interim
+build that overlapped only the last flush measured +5.31% over eight blocks.
+
+To run the same order, provide the path to the older release binary in
+`OLD_HOCKETD` and build the current binary as above.
+
+```bash
+python - <<'PY'
+import json, os, tempfile
+from pathlib import Path
+from scripts.bench import workspaces as ws
+
+binaries = [Path(os.environ["OLD_HOCKETD"]).resolve(), ws.DAEMON]
+rows = [[], []]
+output = Path(tempfile.mkdtemp(prefix="workspaces-"))
+for binary in binaries:
+    ws.DAEMON = binary
+    ws.leg(ws.CLIENT)
+    ws.leg(ws.SAVED)
+for block, order in enumerate([(0, 1), (1, 0), (1, 0), (0, 1)] * 2):
+    a, b = (ws.CLIENT, ws.SAVED) if block % 2 == 0 else (ws.SAVED, ws.CLIENT)
+    for i in order:
+        ws.DAEMON = binaries[i]
+        rows[i].extend(ws.leg(arm) for arm in (a, b, b, a))
+for label, legs in zip(("old", "new"), rows):
+    ws.report(legs)
+    (output / f"{label}.json").write_text(json.dumps(legs))
+print(output)
+PY
+```
+
+For the single-session check, use only the current binary, pass
+`sessions=1` to each `ws.leg` call and alternate the same two path orders
+for eight blocks after warmup.
 
 The first read is timestamped inside the command. Queue time runs from
 enqueue after admission to worker start. Handoff starts at the daemon's
