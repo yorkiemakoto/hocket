@@ -3,6 +3,8 @@ import argparse
 import json
 import math
 import platform
+import statistics
+import subprocess
 from pathlib import Path
 
 from workspaces import CLIENT, SAVED, TURNS, leg
@@ -23,24 +25,40 @@ def plan():
 
 def collect(args):
     args.results.mkdir(parents=True, exist_ok=True)
+    # Repair tasks run beside the Go clone. The fork driver creates its
+    # temporary checkout beside its output file. Never time a bind mount
+    # as OverlayFS just because the surrounding container uses it.
+    if args.require_overlayfs:
+        for parent in (args.go.resolve().parent, args.results.resolve()):
+            fs = subprocess.check_output(["stat", "-f", "-c", "%T", parent], text=True).strip()
+            if fs != "overlayfs":
+                raise ValueError(f"expected OverlayFS under {parent}, found {fs}")
     for i, (build, arm) in enumerate(plan(), 1):
         path = args.results / f"{i:02d}.json"
         if path.exists():
             raise ValueError(f"refusing to overwrite {path}")
         print(f"{i:02d} {build} {arm}", flush=True)
         row = leg(arm, SESSIONS, args.go.resolve(), daemon_path=getattr(args, build).resolve())
+        if args.require_overlayfs:
+            row["filesystem"] = "overlayfs"
         path.write_text(json.dumps(dict(build=build, **row)) + "\n")
         print(f"    {row['seconds']:.3f} s, {len(row['cloned_files'])} clones", flush=True)
 
 
-def load(results):
+def load(results, require_overlayfs=False):
     expected = {(s, t, edit) for s in range(SESSIONS) for t in range(TURNS) for edit in (True, False)}
     rows = []
     ids = set()
     for i, (build, arm) in enumerate(plan(), 1):
         row = json.loads((results / f"{i:02d}.json").read_text())
         assert (row["build"], row["arm"]) == (build, arm)
-        assert row["seconds"] > 0 and (not rows or row["fixture"] == rows[0]["fixture"])
+        assert math.isfinite(row["seconds"]) and row["seconds"] > 0
+        assert not rows or row["fixture"] == rows[0]["fixture"]
+        assert not rows or row.get("filesystem") == rows[0].get("filesystem")
+        if require_overlayfs:
+            assert row.get("filesystem") == "overlayfs"
+        if "shutdown_s" in row:
+            assert 0 <= row["shutdown_s"] <= row["seconds"]
         assert len(row["imports_ns"]) == (SESSIONS if arm == SAVED else 0)
         tasks = row["tasks"]
         assert len(tasks) == len(expected)
@@ -48,6 +66,9 @@ def load(results):
         for t in tasks:
             assert t["id"] not in ids
             ids.add(t["id"])
+            assert t["queue_us"] >= 0 and t["backlog"] >= 0
+            if "overlay_wait_us" in t:
+                assert arm == SAVED and t["overlay_wait_us"] >= 0
             assert t["submitted_ns"] <= t["first_ns"] <= t["exit_ns"] <= t["terminal_ns"] <= t["readable_ns"]
         if arm == SAVED:
             if build == "head":
@@ -66,8 +87,13 @@ def report(rows):
     def overhead(group):
         return per_fix(group, SAVED) / per_fix(group, CLIENT) - 1
 
+    def p95(values):
+        times = sorted(values)
+        return times[math.ceil(.95 * len(times)) - 1]
+
+    overlay = rows[0].get("filesystem") == "overlayfs"
     lines = [
-        "## Go 1.23.4 on Linux",
+        "## Go 1.23.4 on Linux" + (" · OverlayFS" if overlay else ""),
         "",
         "| Build | Client s/fix | Workspace s/fix | Overhead | Block 1 | Block 2 | Import s/fix | Read p95 ms | Cloned checkouts |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -77,18 +103,20 @@ def report(rows):
         group = [r for r in rows if r["build"] == build]
         saved = [r for r in group if r["arm"] == SAVED]
         tasks = [t for r in saved for t in r["tasks"]]
-        read = sorted((t["first_ns"] - t["submitted_ns"]) / 1e6 for t in tasks)
-        p95 = read[math.ceil(.95 * len(read)) - 1]
+        read = p95((t["first_ns"] - t["submitted_ns"]) / 1e6 for t in tasks)
         clones = sum(len(r["cloned_files"]) for r in saved)
         imports = sum(sum(r["imports_ns"]) for r in saved) / 1e9 / (len(tasks) // 2)
         times.append(per_fix(group, SAVED))
         lines.append(f"| {build} | {per_fix(group, CLIENT):.4f} | {times[-1]:.4f} | {overhead(group):+.2%} "
                      f"| {overhead(group[:4]):+.2%} | {overhead(group[4:]):+.2%} | {imports:.4f} "
-                     f"| {p95:.1f} | {clones}/{len(tasks)} |")
-    target = "met" if overhead([r for r in rows if r["build"] == "head"]) <= .05 else "missed"
+                     f"| {read:.1f} | {clones}/{len(tasks)} |")
+    candidate = [r for r in rows if r["build"] == "head"]
+    blocks = [overhead(candidate[:4]), overhead(candidate[4:])]
+    passing = sum(v <= 1.05 - 1 for v in blocks)
     lines += [
         "",
-        f"The head build **{target}** the 5% mean overhead target against its client control.",
+        f"**{passing}/2 head blocks** stayed within the +5% overhead limit. "
+        f"Worst block **{max(blocks):+.2%}**. Negative values mean less time per fix than the same build’s client.",
         "",
         f"Workspace time per verified fix changed by **{times[1] / times[0] - 1:+.2%}** from base to head.",
         "",
@@ -96,16 +124,35 @@ def report(rows):
         "Read p95 includes queueing and covers all workspace tasks. The workload changes a small Python file "
         "in a full Go checkout. No Go compilation or model calls. Timing is descriptive on shared runners.",
     ]
-    head = [r for r in rows if r["build"] == "head" and r["arm"] == SAVED]
+    lines += [
+        "",
+        "| Workspace | Queue p95 ms | Edit handoff p95 ms | Median shutdown ms | Peak pending cleanup |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    for build in BUILDS:
+        saved = [r for r in rows if r["build"] == build and r["arm"] == SAVED]
+        tasks = [t for r in saved for t in r["tasks"]]
+        queue = p95(t["queue_us"] / 1e3 for t in tasks)
+        handoff = p95((t["readable_ns"] - t["exit_ns"]) / 1e6 for t in tasks if t["edit"])
+        shutdown = "n/a"
+        if all("shutdown_s" in r for r in saved):
+            shutdown = f"{statistics.median(r['shutdown_s'] for r in saved) * 1e3:.1f}"
+        lines.append(f"| {build} | {queue:.1f} | {handoff:.1f} | {shutdown} | "
+                     f"{max(t['backlog'] for t in tasks)} |")
+    lines += ["", "Edit handoff spans command exit through diff retrieval. Pending cleanup counts completed "
+              "checkout directories sampled at handoff. Shutdown includes draining outstanding removals."]
+    head = [r for r in candidate if r["arm"] == SAVED]
+    if overlay:
+        waits = [t["overlay_wait_us"] / 1e3 for r in head for t in r["tasks"] if "overlay_wait_us" in t]
+        lines += ["", f"Head recorded {len(waits)} waits for a maintenance slot before checkout. "
+                  f"Longest wait {max(waits, default=0):.1f} ms. This time is included in read latency and wall time."]
     hits = [n for r in head for n in r.get("cache_hits", [])]
     payload = [n for r in head for n in r.get("cache_bytes", [])]
     if hits and payload:
-        backlog = max(t["backlog"] for r in head for t in r["tasks"])
         lines += [
             "",
             f"Head recorded {sum(hits):,} decoded blob hits across {len(hits)} checkouts. "
-            f"Peak sampled cache payload was {max(payload):,} bytes, excluding metadata. "
-            f"At most {backlog} completed checkouts awaited removal at handoff.",
+            f"Peak sampled cache payload was {max(payload):,} bytes, excluding metadata.",
         ]
     return "\n".join(lines) + "\n"
 
@@ -115,6 +162,8 @@ if __name__ == "__main__":
     parser.add_argument("results", type=Path)
     for name in ("go", "base", "head"):
         parser.add_argument("--" + name, type=Path)
+    parser.add_argument("--require-overlayfs", action="store_true",
+                        help="require a verified OverlayFS scratch directory or recording")
     args = parser.parse_args()
     if not __debug__:
         parser.error("run with assertions enabled")
@@ -122,6 +171,6 @@ if __name__ == "__main__":
         if platform.system() != "Linux" or not all((args.go, args.base, args.head)):
             parser.error("measurement requires Linux, --go, --base and --head")
         collect(args)
-    summary = report(load(args.results))
+    summary = report(load(args.results, args.require_overlayfs))
     print(summary, end="")
     (args.results / "report.md").write_text(summary)

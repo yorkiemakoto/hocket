@@ -23,10 +23,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y shellcheck
       - name: shellcheck
-        run: shellcheck scripts/bench-tools.sh
+        run: shellcheck scripts/bench-tools.sh scripts/bench/workspaces_overlay.sh
       - name: Python syntax
         run: |
-          for file in scripts/bench/monty_latency.py scripts/bench/wasi_latency.py scripts/check_readme_links.py; do
+          for file in scripts/bench/monty_latency.py scripts/bench/wasi_latency.py scripts/bench/workspaces*.py scripts/check_readme_links.py; do
             python3 -c 'import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text())' "$file"
           done
       - name: Node syntax

@@ -186,6 +186,15 @@ Retiring the last workspace on that base releases the cache. Linux uses
 up to four checkout workers, reducing the limit by one per occupied
 maintenance slot to leave room for saves and cleanup.
 
+At startup on Linux the daemon checks the filesystem of the task root
+(`--worktrees-root`). On OverlayFS, if both maintenance slots are busy,
+a workspace task waits for the first release before restoring files.
+This limits contention between file creation and directory removal.
+The task holds its CPU and I/O leases during this wait. Cancellation and
+the task deadline still apply. The task releases the maintenance permit
+immediately, so one cleanup can overlap the checkout. Other filesystems
+keep the usual checkout policy.
+
 A writer records file identity, size, mode, mtime and ctime before commands
 start. The parallel Linux path takes these readings from the open file
 descriptors before closing them. It scans the checkout again on save.
@@ -425,6 +434,43 @@ python scripts/bench/workspaces_linux.py "$work/linux" --go "$work/go" \
 The action keeps per-run JSON, build identities and the summary for 14 days.
 To recompute the table without starting a daemon, pass only the extracted
 artifact directory to `python scripts/bench/workspaces_linux.py`.
+
+#### Run on OverlayFS
+
+Open [Actions → Benchmark](https://github.com/yorkiemakoto/hocket/actions/workflows/benchmark.yml),
+choose **Run workflow**, select the revision to test and set **mode** to
+`overlayfs`. The default `workspace_base` is `f78e5dd`, just before the
+OverlayFS change. To test a branch containing this workflow from the CLI,
+set `ref` to that branch.
+
+```bash
+ref=main
+gh workflow run benchmark.yml --repo yorkiemakoto/hocket --ref "$ref" \
+  -f mode=overlayfs -f workspace_base=f78e5dd74417af7e325660fccc781bfbf0152ca7
+```
+
+Both release binaries run in the same offline Ubuntu container (4 CPUs,
+2,900 MiB). The driver copies inputs into the writable layer and checks the
+filesystem at both temporary directory locations before starting. Mounted
+folders carry inputs and results only. This measures fresh checkouts and
+their removal in the upper layer. It does not measure copying existing
+files up from a lower layer. The normal PR run stays on the host filesystem.
+
+Read the job summary and download `overlayfs-workspaces-<attempt>` within
+14 days. Check `environment.txt` for the actual filesystem, limits and
+binary hashes. `runner.txt` describes the host. Recompute both tables from
+the extracted directory with the Python SDK installed.
+
+```bash
+python scripts/bench/workspaces_linux.py results --require-overlayfs
+python scripts/bench/workspaces_fork.py results/fork.json
+```
+
+Use **both** head blocks to judge the +5% target against the head's own
+client. The base-to-head change compares only the two workspace paths.
+Check first-read p95, peak pending cleanup at handoff and shutdown time
+together. Moving work into checkout or shutdown still costs wall time.
+The separate fork test verifies revision isolation and recovery.
 
 #### One-file control before copy-on-write
 

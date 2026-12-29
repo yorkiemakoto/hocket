@@ -165,6 +165,7 @@ def leg(arm, sessions=2, upstream=None, *, daemon_path=DAEMON):
                     raise TimeoutError("daemon startup")
                 rows, imports = asyncio.run(workload(root, "http://" + match[1], arm, base, sessions))
             finally:
+                shutdown = time.monotonic()
                 daemon.terminate()
                 try:
                     code = daemon.wait(timeout=20)
@@ -172,7 +173,8 @@ def leg(arm, sessions=2, upstream=None, *, daemon_path=DAEMON):
                     daemon.kill()
                     daemon.wait()
                     raise
-        elapsed = time.monotonic() - start
+        end = time.monotonic()
+        elapsed = end - start
         assert code == 0 and len(rows) == TURNS * sessions * 2
         assert not any(p.is_dir() and not p.name.startswith(".") for p in (root / "trees").iterdir())
         log = (root / "trace").read_text()
@@ -181,13 +183,17 @@ def leg(arm, sessions=2, upstream=None, *, daemon_path=DAEMON):
             for key in ("exit_ns", "queue_us"):
                 (value,) = re.findall(rf'task="?{tid}"? {key}=(\d+)', log)
                 row[key] = int(value)
+            waits = re.findall(rf'task="?{tid}"? overlay_wait_us=(\d+)', log)
+            if waits:
+                (wait,) = waits
+                row["overlay_wait_us"] = int(wait)
             assert row["submitted_ns"] <= row["first_ns"] <= row["exit_ns"] <= row["terminal_ns"]
             assert row["terminal_ns"] <= row["before_persist_ns"] <= row["readable_ns"]
         retained = root / ("carry" if arm == CLIENT else "spaces")
         size = sum(p.stat().st_size for p in retained.rglob("*") if p.is_file())
         assert git("rev-parse", "HEAD") == base and not git("status", "--porcelain")
         return dict(arm=arm, seconds=elapsed, retained_bytes=size, tasks=rows,
-                    fixture=base, imports_ns=imports,
+                    fixture=base, imports_ns=imports, shutdown_s=end - shutdown,
                     packed_blobs=list(map(int, re.findall(r"workspace packed blobs=(\d+)", log))),
                     packed_trees=list(map(int, re.findall(r"workspace packed blobs=\d+ trees=(\d+)", log))),
                     copied_entries=list(map(int, re.findall(r"workspace packed blobs=\d+ trees=\d+ copied=(\d+)", log))),

@@ -7,6 +7,11 @@ see [64 concurrent sessions](repair-sessions.md) and the
 [1,024-repair batch](repair-w4.md). The former checks progress every
 2.5 seconds. The latter times short Git checks in a shared client queue.
 
+For [workspace persistence on OverlayFS](workspaces.md#run-on-overlayfs),
+choose `overlayfs` in the **Benchmark** workflow. This mode compares two
+daemon builds on a full Go checkout, then checks fork isolation and restart.
+It runs separately from the quick, full and scheduled suites.
+
 The measurements below come from one [full release run](https://github.com/yorkiemakoto/hocket/actions/runs/51965956543)
 of `hocket-bench` on a GitHub-hosted runner. The suite calls the in-memory
 scheduler directly. It excludes HTTP, SQLite and real model traffic.
