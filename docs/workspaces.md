@@ -9,8 +9,8 @@ branch moved, another save succeeded or the source disappeared.
 ```text
 source @ commit ── import ──► r0 ── edit and save ──► r1 ── save ──► r2 (head)
                                                       │
-                                           review diff and run r1
-                                           in a fresh checkout
+                                                      └── fork ──► f0 ──► f1
+                                                         same files, new history
 ```
 
 ## Try it locally
@@ -39,8 +39,9 @@ python sdk/python/examples/workspace.py
 
 The [example](../sdk/python/examples/workspace.py) imports a temporary repository,
 removes the source, fixes a boundary condition, deletes an obsolete file and
-adds a test. It prints the diff, checks the result in a second task and
-deletes the workspace. Look for `Verified revision` and a revision ID.
+adds a test. It prints the diff, checks the result in a second task, then
+forks the reviewed revision to try another edit. Look for `Verified revision`
+and `Forked workspace`. The example deletes both workspaces on exit.
 For a crash and restart with a changed branch, run the integration test.
 
 ```bash
@@ -55,6 +56,7 @@ The daemon returns `501` for workspace operations when the feature is off.
 | Request | Result |
 | --- | --- |
 | `POST /workspaces` with `{"repo":"/path/to/repo","base_ref":"HEAD"}` | `201` with `id`, pinned commit `base`, initial revision `head`, `expires_at_ms` and `retained_bytes`. Use a local path visible to the daemon. |
+| `POST /workspaces/{id}/fork` with `{"revision":"<retained revision ID>"}` | `201` with a new workspace at the selected tree. Use its new `id` and `head` together. |
 | `POST /workspaces/{id}/tasks` | `202` with the usual task ID and state. Read logs, follow events and cancel via [task routes](reference.md#http-api). |
 | `GET /workspaces/{id}` | Current head, base, expiry in Unix milliseconds and [distinct blob bytes](#storage-limits) retained. |
 | `GET /workspaces/{id}/revisions/{rev}/diff` | UTF-8 Git diff from the pinned base, capped at 1 MiB. No checkout or task. Binary changes may appear as notices. |
@@ -88,6 +90,39 @@ and the input revision as its synthetic `spec.repo` and `spec.base_ref`.
   Count, history and diff limits can return `507`. A quota or file error
   during execution fails the task. Check the terminal state and error
   before accessing `saved`.
+
+## Fork a retained revision
+
+Use a fork when two agents need to save different fixes from the same
+starting point. For a read-only check, submit a task against the original
+revision with `save=false`.
+
+```python
+# Keep the revision returned by the save you reviewed, even if the head moves.
+child = await client.fork_workspace(parent_id, reviewed_revision)
+trial = await client.create_workspace_task(
+    child["id"],
+    {"revision": child["head"], "commands": ["echo ready >> readiness.txt"], "save": True},
+)
+```
+
+Wait for the trial to finish before deleting the child. The child has its
+own writer, revision IDs, quota and lifetime starting at creation. Forking
+consumes one workspace and its first revision. Each successful call creates
+a new child, so avoid automatic retries. An unknown, expired or deleted parent
+or a revision outside that parent returns `404`.
+
+The child starts with exactly the selected files, even while a writer is
+working on the parent. Its diff still compares against the original pinned
+commit. Other parent revisions stay private. Deleting or expiring either
+workspace leaves the other usable after a restart.
+
+Hocket compares the selected Git tree with the read-only base, skips
+identical subtrees and rebuilds the changed paths in a private object store.
+It verifies the resulting tree ID before publication. The operation needs
+no task checkout or original source repository. The child pays for the
+base plus each distinct extra blob in the selected tree. An older standalone
+workspace can require a one-time import of its base into shared storage.
 
 ## What survives
 
@@ -177,7 +212,7 @@ earlier revisions. Budget separately for checkouts, caches, metadata,
 logs and temporary writes. Neither counter measures physical disk use.
 
 By default the daemon retains up to 128 workspaces, each for 24 hours from
-creation, with at most 256 revisions including the base. New requests stop
+creation, with at most 256 revisions including the initial revision. New requests stop
 at expiry. An admitted task pins its input until it finishes. Expired
 workspaces are collected at startup, before creation and every 30 seconds.
 Deletion and expiry remove private state first. Only the last workspace
@@ -220,8 +255,8 @@ Missing objects cause explicit failures.
 A surviving process in the command group blocks saving and leaves the checkout
 for inspection. Commands that detach, start a new session or modify the
 daemon's files directly are outside the trust model. Check for surviving
-writers after a crash. These workspaces provide no sandbox, remote replication,
-process restore or fork operation.
+writers after a crash. These workspaces provide no sandbox, remote replication
+or process restore. A fork copies saved file state only.
 
 ## Measure persistence overhead
 
@@ -330,6 +365,27 @@ git clone --no-checkout --depth=1 --no-tags --single-branch --branch go1.23.4 \
 python scripts/bench/workspaces.py --go "$work/go" > "$work/results.json"
 python scripts/bench/workspaces.py "$work/results.json"
 ```
+
+#### Measure fork latency and private storage
+
+The [fork driver](../scripts/bench/workspaces_fork.py) uses the unmodified
+Go clone above. It times one first import, saves a comment in
+`src/runtime/runtime-gdb.py`, then moves the parent head forward again.
+It rotates and reverses three operations over 20 rounds. Each call either
+creates another workspace on the same commit (`reuse`), forks the initial
+revision (`fork_base`) or forks the earlier edit (`fork_edit`).
+
+```bash
+python scripts/bench/workspaces_fork.py "$work/fork.json" --go "$work/go"
+python scripts/bench/workspaces_fork.py "$work/fork.json"
+```
+
+The table reports serial loopback API latency and private file lengths.
+The latter exclude shared objects, SQLite and filesystem allocation overhead.
+Diff checks, task checkouts and cleanup are outside the timer. After removing
+the parent and taking the source offline, the driver restarts the daemon,
+edits one fork and checks that a sibling still has the reviewed version.
+The Linux workflow retains these results alongside the two-build comparison.
 
 #### Compare two Linux builds
 

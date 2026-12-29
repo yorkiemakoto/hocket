@@ -20,7 +20,7 @@ fn git_error(err: impl std::fmt::Display) -> Error {
     Error::Worktree(format!("workspace Git operation failed: {err}"))
 }
 
-fn open_store(bare: &Path) -> Result<Repository> {
+pub(super) fn open_store(bare: &Path) -> Result<Repository> {
     gix::open_opts(bare, gix::open::Options::isolated().open_path_as_is(true)).map_err(git_error)
 }
 
@@ -62,7 +62,7 @@ pub(super) fn check_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn oid(text: &str) -> Result<ObjectId> {
+pub(super) fn oid(text: &str) -> Result<ObjectId> {
     ObjectId::from_hex(text.as_bytes()).map_err(git_error)
 }
 
@@ -325,7 +325,14 @@ fn alternate(dir: &Path) -> String {
     format!("{}/store.git/objects\n", dir.display())
 }
 
-pub(super) fn attach(dir: &Path, shared: &Path, base: &SharedBase, revision: &str) -> Result<()> {
+pub(super) fn attach(
+    dir: &Path,
+    shared: &Path,
+    base: &SharedBase,
+    revision: &str,
+    fork: Option<(&Repository, &str)>,
+    limit: u64,
+) -> Result<(String, Charges)> {
     check_alternate(shared, None)?;
     let commit = oid(&base.commit)?;
     let tree = oid(&base.tree)?;
@@ -352,8 +359,107 @@ pub(super) fn attach(dir: &Path, shared: &Path, base: &SharedBase, revision: &st
     {
         return Err(git_error("incomplete workspace base"));
     }
-    pin(dir, revision.into(), tree, base.logical, 0)?;
-    Ok(())
+    let (root, logical, added) = match fork {
+        Some((source, selected)) if selected != base.tree => {
+            let root = oid(selected)?;
+            let (logical, added) = copy_revision(source, &repo, base, root, limit)?;
+            (root, logical, added)
+        }
+        _ => (tree, base.logical, Charges::new()),
+    };
+    pin(dir, revision.into(), root, logical, 0)?;
+    Ok((root.to_string(), added))
+}
+
+// Compare with the pinned base, never with the parent's current head.
+// Equal subtrees need neither a checkout nor a scan of their file sizes.
+fn copy_revision(
+    source: &Repository,
+    dest: &Repository,
+    base: &SharedBase,
+    root: ObjectId,
+    limit: u64,
+) -> Result<(u64, Charges)> {
+    use gix::object::tree::diff::ChangeDetached::*;
+    let old = oid(&base.tree)?;
+    let mut delta = Vec::new();
+    source
+        .find_tree(old)
+        .map_err(git_error)?
+        .changes()
+        .map_err(git_error)?
+        .options(|o| {
+            o.track_path().track_rewrites(None);
+        })
+        .for_each_to_obtain_tree(&source.find_tree(root).map_err(git_error)?, |c| {
+            delta.push(c.detach());
+            Ok(std::ops::ControlFlow::Continue(()))
+        })
+        .map_err(git_error)?;
+
+    // Subtract all old paths first. This also handles directory-to-file
+    // transitions and a rename at the exact logical byte limit.
+    let mut logical = base.logical;
+    let mut edit = dest.edit_tree(old).map_err(git_error)?;
+    for change in &delta {
+        let (mode, id) = match change {
+            Deletion { entry_mode, id, .. } => (entry_mode, id),
+            Modification {
+                previous_entry_mode,
+                previous_id,
+                ..
+            } => (previous_entry_mode, previous_id),
+            Addition { .. } => continue,
+            Rewrite { .. } => return Err(git_error("unexpected rename during fork")),
+        };
+        if mode.is_blob() {
+            let size = dest.find_header(*id).map_err(git_error)?.size();
+            logical = logical
+                .checked_sub(size)
+                .ok_or_else(|| git_error("invalid workspace size"))?;
+            edit.remove(change.location()).map_err(git_error)?;
+        }
+    }
+
+    // Only the immutable base and the objects copied so far are visible in
+    // the new store. Count every path, but retain each new blob just once.
+    let mut retained = base.bytes;
+    let mut added = Charges::new();
+    for change in &delta {
+        if matches!(change, Deletion { .. }) {
+            continue;
+        }
+        let (mode, id) = change.entry_mode_and_id();
+        if mode.is_tree() {
+            continue;
+        }
+        let header = source.find_header(id).map_err(git_error)?;
+        if !mode.is_blob() || header.kind() != gix::objs::Kind::Blob {
+            return Err(git_error("expected a workspace blob"));
+        }
+        charge(&mut logical, header.size(), limit)?;
+        if !dest.has_object(id) {
+            charge(&mut retained, header.size(), limit)?;
+            let blob = source.find_blob(id).map_err(git_error)?;
+            if blob.data.len() as u64 != header.size()
+                || dest.write_blob(&blob.data).map_err(git_error)?.detach() != id
+            {
+                return Err(git_error("damaged workspace blob"));
+            }
+            added.insert(id.to_owned(), header.size());
+        }
+        edit.upsert(change.location(), mode.kind(), id.to_owned())
+            .map_err(git_error)?;
+    }
+    let actual = if root.is_empty_tree() {
+        build_tree(dest, Files::new())?
+    } else {
+        edit.write().map_err(git_error)?.detach()
+    };
+    if actual != root {
+        return Err(git_error("forked tree differs from the selected revision"));
+    }
+    Ok((logical, added))
 }
 
 pub(super) fn check_alternate(dir: &Path, shared: Option<&Path>) -> Result<()> {

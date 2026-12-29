@@ -73,6 +73,26 @@ async def main(url: str) -> None:
             await completed(client, test["id"])
             assert (await client.get_workspace(wid))["head"] == revision
             print("Verified revision", revision)
+
+            # Try another fix without moving the reviewed workspace's head.
+            child = await client.fork_workspace(wid, revision)
+            try:
+                trial = await client.create_workspace_task(
+                    child["id"],
+                    {
+                        "revision": child["head"],
+                        "save": True,
+                        "commands": [
+                            "test ! -e obsolete && python3 -B check.py",
+                            "echo '# alternative' >> queue_limit.py",
+                        ],
+                    },
+                )
+                await completed(client, trial["id"])
+                assert (await client.get_workspace(wid))["head"] == revision
+                print("Forked workspace", child["id"])
+            finally:
+                await client.delete_workspace(child["id"])
         finally:
             await client.delete_workspace(wid)
 

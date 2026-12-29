@@ -147,6 +147,7 @@ pub fn router(state: AppState) -> Router {
             "/v1/workspaces/{id}",
             get(workspaces::get).delete(workspaces::delete),
         )
+        .route("/v1/workspaces/{id}/fork", post(workspaces::fork))
         .route("/v1/workspaces/{id}/tasks", post(workspaces::submit))
         .route(
             "/v1/workspaces/{id}/revisions/{rev}/diff",

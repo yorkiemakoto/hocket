@@ -239,6 +239,7 @@ The SDK includes a `py.typed` marker.
 | `await client.get_task_log(task_id, "stderr")` | Text from `stdout` (default), `stderr` or `llm`. Unavailable logs return HTTP 404. |
 | `await client.create_workspace(repo, base_ref="HEAD")` | `Workspace` with a pinned commit and initial head. |
 | `await client.get_workspace(workspace_id)` | Current head, expiry and retained bytes. |
+| `await client.fork_workspace(workspace_id, revision)` | Create an independent workspace at the selected tree. Use the returned `head` for the first task. |
 | `await client.create_workspace_task(workspace_id, spec, idempotency_key=key)` | Submit a `WorkspaceTask` with `revision` and `commands`. Optionally set `save` and `include_new`. |
 | `await client.get_workspace_diff(workspace_id, revision)` | Text diff against the imported commit. |
 | `await client.delete_workspace(workspace_id)` | Retire the workspace. In-use workspaces return HTTP 409. |

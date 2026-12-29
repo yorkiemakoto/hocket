@@ -56,6 +56,8 @@ With `--database` and `--workspaces-root`, the [workspace API](workspaces.md#cli
 also accepts submissions at `POST /v1/workspaces/{id}/tasks`. Use the usual
 task ID for cancellation, events and logs. A workspace task resource adds
 a `workspace` field with its pinned input and any saved result.
+Use `POST /v1/workspaces/{id}/fork` to start an independent workspace
+from a [retained revision](workspaces.md#fork-a-retained-revision).
 
 For retries, send the optional `Idempotency-Key` header with a nonempty
 ASCII value of up to 255 bytes.

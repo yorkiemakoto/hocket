@@ -127,6 +127,13 @@ class AsyncHocketClient:
         )
         return cast(Workspace, response.json())
 
+    async def fork_workspace(self, workspace_id: str, revision: str) -> Workspace:
+        """Start independent history at a retained revision. Each call creates a new workspace."""
+        response = await self._http.post(
+            f"/v1/workspaces/{_segment(workspace_id)}/fork", json={"revision": revision}
+        )
+        return cast(Workspace, response.json())
+
     async def get_workspace(self, workspace_id: str) -> Workspace:
         response = await self._http.get(f"/v1/workspaces/{_segment(workspace_id)}")
         return cast(Workspace, response.json())

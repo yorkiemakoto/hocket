@@ -233,19 +233,46 @@ impl Store {
         self.expire(db)?;
         let _guard = self.lifecycle.write().map_err(storage)?;
         db.check_count(self.config.max_workspaces)?;
+        let (source, commit) = objects::resolve(&repo, base_ref, &self.config.root)?;
+        self.create_locked(db, &source, commit, None)
+    }
+
+    pub(crate) fn fork(&self, db: &Database, id: &str, revision: &str) -> Result<Workspace> {
+        self.expire(db)?;
+        // Hold the same lifecycle guard as creation and retirement until the
+        // new base reference is committed. A writer may publish a newer head,
+        // but cannot mutate the selected tree.
+        let _guard = self.lifecycle.write().map_err(storage)?;
+        let (parent, tree) = db.revision(id, revision, false)?;
+        db.check_count(self.config.max_workspaces)?;
+        let (dir, _) = self.paths(db, &parent)?;
+        let source = objects::open_store(&dir.join("store.git"))?;
+        self.create_locked(db, &source, objects::oid(&parent.base)?, Some(&tree))
+    }
+
+    fn create_locked(
+        &self,
+        db: &Database,
+        source: &gix::Repository,
+        commit: gix::ObjectId,
+        selected: Option<&str>,
+    ) -> Result<Workspace> {
         let id = Uuid::new_v4().to_string();
-        let dir = self.roots.create(&repo, base_ref, &id)?;
+        let repo = source.git_dir();
+        let base_ref = commit.to_string();
+        let dir = self.roots.create(repo, &base_ref, &id)?;
         let mut provisional = None;
         let result = (|| {
-            let (source, commit) = objects::resolve(&repo, base_ref, &self.config.root)?;
-            let base = match db.shared_base(&commit.to_string())? {
+            let base = match db.shared_base(&base_ref)? {
                 Some(found) => found,
                 None => {
                     let key = Uuid::new_v4().to_string();
-                    let path = self.roots.create(&repo, base_ref, &key)?;
+                    let path = self.roots.create(repo, &base_ref, &key)?;
                     provisional = Some(path.clone());
+                    // This also upgrades a fork from a standalone v2 store
+                    // using its own pinned commit, without the original repo.
                     let base = objects::import(
-                        &source,
+                        source,
                         commit,
                         &path,
                         key,
@@ -260,17 +287,24 @@ impl Store {
                 return Err(Error::WorkspaceLimit("workspace base byte limit".into()));
             }
             let head = Uuid::new_v4().to_string();
-            objects::attach(&dir, &self.dir(&base.id)?, &base, &head)?;
+            let (tree, added) = objects::attach(
+                &dir,
+                &self.dir(&base.id)?,
+                &base,
+                &head,
+                selected.map(|tree| (source, tree)),
+                self.config.max_bytes,
+            )?;
             self.roots.sync_owned_tree(&dir)?;
             let ws = Workspace {
                 id,
                 base: base.commit.clone(),
                 head,
-                retained_bytes: base.bytes,
+                retained_bytes: base.bytes + added.values().sum::<u64>(),
                 expires_at_ms: (u128::from(now_ms()) + self.config.ttl.as_millis())
                     .min(i64::MAX as u128) as u64,
             };
-            db.create_workspace(&ws, &base)?;
+            db.create_workspace(&ws, &base, &tree, &added)?;
             Ok(ws)
         })();
         // A failed commit may have reached disk. Reconcile both roots at startup.

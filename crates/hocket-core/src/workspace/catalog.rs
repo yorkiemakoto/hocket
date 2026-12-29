@@ -233,7 +233,13 @@ impl Database {
             .query_row(params![id, blob.as_slice()], |r| r.get(0))?)
     }
 
-    pub(super) fn create_workspace(&self, ws: &Workspace, base: &SharedBase) -> Result<()> {
+    pub(super) fn create_workspace(
+        &self,
+        ws: &Workspace,
+        base: &SharedBase,
+        tree: &str,
+        added: &Charges,
+    ) -> Result<()> {
         let mut db = lock(&self.0);
         let tx = db.transaction()?;
         tx.execute(
@@ -253,8 +259,9 @@ impl Database {
         )?;
         tx.execute(
             "INSERT INTO revisions VALUES (?,?,NULL,?)",
-            params![ws.id, ws.head, base.tree],
+            params![ws.id, ws.head, tree],
         )?;
+        record_blobs(&tx, &ws.id, added)?;
         tx.commit()?;
         Ok(())
     }

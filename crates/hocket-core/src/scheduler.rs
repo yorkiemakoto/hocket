@@ -556,6 +556,12 @@ impl TaskScheduler {
         store.create(db, repo, base_ref)
     }
 
+    /// Create a new workspace rooted at one retained revision, without a task.
+    pub fn fork_workspace(&self, id: &str, revision: &str) -> Result<Workspace> {
+        let (store, db) = self.workspace_store()?;
+        store.fork(db, id, revision)
+    }
+
     pub fn workspace(&self, id: &str) -> Result<Workspace> {
         self.workspace_store()?.1.workspace(id)
     }

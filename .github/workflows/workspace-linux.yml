@@ -9,6 +9,7 @@ on:
       - "tests/durable_tasks/workspaces.rs"
       - "scripts/bench/workspaces.py"
       - "scripts/bench/workspaces_linux.py"
+      - "scripts/bench/workspaces_fork.py"
   workflow_dispatch:
     inputs:
       base:
@@ -80,6 +81,12 @@ jobs:
           python scripts/bench/workspaces_linux.py results --go "$RUNNER_TEMP/go" \
             --base "$RUNNER_TEMP/baseline" --head "$RUNNER_TEMP/candidate"
           cat results/report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Fork a reviewed Go revision and verify recovery
+        run: |
+          set -euo pipefail
+          python scripts/bench/workspaces_fork.py results/fork.json \
+            --go "$RUNNER_TEMP/go" --daemon "$RUNNER_TEMP/candidate" | tee results/fork.md
+          cat results/fork.md >> "$GITHUB_STEP_SUMMARY"
       - name: Retain measurements including partial runs
         if: always()
         uses: actions/upload-artifact@v4

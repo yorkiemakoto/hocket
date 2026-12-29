@@ -82,6 +82,21 @@ impl Daemon {
         )
     }
 
+    async fn fork(&self, path: &str, revision: &str) -> (String, String) {
+        let ws = self
+            .request(
+                &format!("{path}/fork"),
+                Some(&json!({"revision":revision})),
+                "",
+                201,
+            )
+            .await;
+        (
+            format!("/{}", ws["id"].as_str().unwrap()),
+            ws["head"].as_str().unwrap().into(),
+        )
+    }
+
     async fn job(&self, path: &str, body: &Value, key: &str) -> String {
         self.request(&format!("{path}/tasks"), Some(body), key, 202)
             .await["id"]
@@ -335,6 +350,12 @@ async fn writer_reservation_and_readers_share_one_pair() {
     let id = body["id"].as_str().unwrap();
     d.wait(id, "running").await;
     assert_eq!(d.job(&path, &write, key).await, id);
+    let (independent, _) = d.fork(&path, &r0).await;
+    assert_eq!(
+        d.request(&independent, None, "", 200).await["retained_bytes"],
+        19
+    );
+    d.delete(&independent, 204).await;
     let reader = d
         .job(
             &path,
@@ -418,6 +439,193 @@ async fn saves_reject_unsafe_or_undeclared_inputs_and_release_writer() {
     d.stop().await;
 }
 
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn fork_retains_only_the_selected_tree_and_outlives_its_parent() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (a, a0) = d.create().await;
+    let base = base_dir(root, &a);
+    let first = d.job(&a, &json!({
+        "revision":a0, "save":true, "include_new":["sub/tool"],
+        "commands":["printf fix >limit && mkdir sub && cp limit sub/tool && chmod +x sub/tool && rm old"]
+    }), "").await;
+    let t = d.wait(&first, "completed").await;
+    let selected = t["workspace"]["saved"]["revision"].as_str().unwrap();
+    let next = d
+        .job(
+            &a,
+            &json!({
+                "revision":selected, "save":true, "commands":["printf unrelated >limit"]
+            }),
+            "",
+        )
+        .await;
+    let t = d.wait(&next, "completed").await;
+    let other_tree = t["workspace"]["saved"]["tree"].as_str().unwrap();
+    let parent = d.request(&a, None, "", 200).await;
+    assert_eq!(parent["retained_bytes"], 31);
+    fs::remove_dir_all(root.join("source")).unwrap();
+
+    let (b, b0) = d.fork(&a, selected).await;
+    assert_ne!(a, b);
+    assert_ne!(b0, selected);
+    assert_eq!(base_dir(root, &b), base);
+    let child = d.request(&b, None, "", 200).await;
+    assert_eq!(child["base"], parent["base"]);
+    assert_eq!(child["retained_bytes"], 22); // Two paths, one new 3-byte blob.
+    let diff = d
+        .request(&format!("{a}/revisions/{selected}/diff"), None, "", 200)
+        .await;
+    assert_eq!(
+        d.request(&format!("{b}/revisions/{b0}/diff"), None, "", 200)
+            .await,
+        diff
+    );
+    d.request(&format!("{b}/revisions/{selected}/diff"), None, "", 404)
+        .await;
+    d.request(&format!("{a}/fork"), Some(&json!({"revision":b0})), "", 404)
+        .await;
+
+    let check = format!("test ! -e old && test -x sub/tool && grep -qx fix limit && cmp limit sub/tool && git diff --cached --quiet && ! git cat-file -e {other_tree}");
+    let edit = d
+        .job(
+            &b,
+            &json!({
+                "revision":b0,"save":true,"commands":[check,"printf child >limit"]
+            }),
+            "",
+        )
+        .await;
+    let t = d.wait(&edit, "completed").await;
+    let b1 = &t["workspace"]["saved"]["revision"];
+    assert_eq!(d.request(&b, None, "", 200).await["retained_bytes"], 27);
+    assert_eq!(d.request(&a, None, "", 200).await, parent);
+    let (c, _) = d.fork(&b, &b0).await;
+    d.delete(&c, 204).await;
+    d.delete(&a, 204).await;
+    d.crash().await;
+
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    d.request(&a, None, "", 404).await;
+    let revert = d
+        .job(
+            &b,
+            &json!({
+                "revision":b1,"save":true,
+                "commands":["grep -qx child limit && test -x sub/tool && cp sub/tool limit"]
+            }),
+            "",
+        )
+        .await;
+    d.wait(&revert, "completed").await;
+    assert_eq!(d.request(&b, None, "", 200).await["retained_bytes"], 27);
+    assert_eq!(
+        d.request(&format!("{b}/revisions/{b0}/diff"), None, "", 200)
+            .await,
+        diff
+    );
+    d.delete(&b, 204).await;
+    assert!(!base.exists());
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn fork_validates_input_and_rolls_back_catalog_failure() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (a, a0) = d.create().await;
+    let path = format!("{a}/fork");
+    for bad in [json!({}), json!({"revision":a0,"commands":[]}), json!([])] {
+        d.request(&path, Some(&bad), "", 400).await;
+    }
+    d.request(&path, Some(&json!({"revision":"HEAD"})), "", 404)
+        .await;
+    d.stop().await;
+    let db = Connection::open(root.join("tasks.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER stop_fork BEFORE INSERT ON revisions
+        BEGIN SELECT RAISE(ABORT, 'failed initial pin'); END;",
+    )
+    .unwrap();
+    drop(db);
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    d.request(&path, Some(&json!({"revision":a0})), "", 503)
+        .await;
+    d.crash().await;
+    let db = Connection::open(root.join("tasks.db")).unwrap();
+    db.execute_batch("DROP TRIGGER stop_fork").unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM workspaces", [], |r| r
+            .get::<_, usize>(0))
+            .unwrap(),
+        1
+    );
+    drop(db);
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    assert_eq!(
+        fs::read_dir(root.join("spaces"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().join("store.git").is_dir())
+            .count(),
+        2
+    );
+    let (b, _) = d.fork(&a, &a0).await;
+    d.delete(&b, 204).await;
+    assert_eq!(d.request(&a, None, "", 200).await["head"], a0);
+    d.stop().await;
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn fork_checks_quota_and_rejects_missing_delta() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (a, a0) = d.create().await;
+    let id = d
+        .job(
+            &a,
+            &json!({"revision":a0,"commands":["printf unique >limit"],"save":true}),
+            "",
+        )
+        .await;
+    let t = d.wait(&id, "completed").await;
+    let rev = &t["workspace"]["saved"]["revision"];
+    d.stop().await;
+    let d = Daemon::with_flags(
+        root,
+        None,
+        &["--workspaces-root", "spaces", "--workspace-max-bytes", "24"],
+    )
+    .await;
+    let path = format!("{a}/fork");
+    d.request(&path, Some(&json!({"revision":rev})), "", 507)
+        .await;
+    // The earlier revision fits even though the parent's whole history does not.
+    let (b, _) = d.fork(&a, &a0).await;
+    assert_eq!(d.request(&b, None, "", 200).await["retained_bytes"], 19);
+    d.stop().await;
+    fs::write(root.join("source/other"), "unique").unwrap();
+    let oid = git(root, &["hash-object", "other"]);
+    fs::remove_file(
+        root.join("spaces")
+            .join(&a[1..])
+            .join("store.git/objects")
+            .join(&oid[..2])
+            .join(&oid[2..]),
+    )
+    .unwrap();
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    d.request(&path, Some(&json!({"revision":rev})), "", 500)
+        .await;
+    assert_eq!(d.request(&a, None, "", 200).await["head"], *rev);
+    d.stop().await;
+}
+
 #[tokio::test]
 async fn retention_count_and_byte_budgets() {
     let dir = fixture();
@@ -435,6 +643,13 @@ async fn retention_count_and_byte_budgets() {
     )
     .await;
     let (path, r0) = d.create().await;
+    d.request(
+        &format!("{path}/fork"),
+        Some(&json!({"revision":r0})),
+        "",
+        507,
+    )
+    .await;
     d.request(
         "",
         Some(&json!({"repo":"source","base_ref":"HEAD"})),
@@ -484,6 +699,13 @@ async fn expiry_cannot_remove_a_checkout_in_use() {
     d.wait(&id, "running").await;
     sleep(Duration::from_millis(2150)).await;
     d.request(&path, None, "", 404).await;
+    d.request(
+        &format!("{path}/fork"),
+        Some(&json!({"revision":r0})),
+        "",
+        404,
+    )
+    .await;
     d.request(
         "",
         Some(&json!({"repo":"source","base_ref":"HEAD"})),
@@ -572,6 +794,12 @@ async fn last_file_deletion_and_missing_objects_never_fall_back_to_source() {
     assert_eq!(
         diff.as_str().unwrap().matches("deleted file mode").count(),
         3
+    );
+    let (fork, head) = d.fork(&path, next.as_str().unwrap()).await;
+    assert_eq!(
+        d.request(&format!("{fork}/revisions/{head}/diff"), None, "", 200)
+            .await,
+        diff
     );
     let read = d
         .job(
@@ -689,6 +917,11 @@ async fn incremental_snapshots_keep_replacements_modes_and_directory_transitions
     let again = d.wait(&task, "completed").await;
     assert_eq!(again["workspace"]["saved"]["tree"], saved["tree"]);
     assert_eq!(again["workspace"]["saved"]["bytes"], saved["bytes"]);
+    let (fork, fork_head) = d.fork(&path, head.as_str().unwrap()).await;
+    let probe = d
+        .job(&fork, &json!({"revision":fork_head,"commands":[check]}), "")
+        .await;
+    d.wait(&probe, "completed").await;
 
     let check = r#"test "$(cat old)" = stale && test "$(cat d/sub/a)" = one &&
         test ! -x script && test "$(cat limit)" = broken && test "$(cat replace)" = abc"#;
@@ -907,7 +1140,13 @@ async fn upgrade_counts_published_v2_blobs_and_keeps_legacy_pins() {
     d.wait(&id, "completed").await;
     assert_eq!(d.request(&path, None, "", 200).await["retained_bytes"], 19);
     assert!(!base.exists());
+    let (fork, fork_head) = d.fork(&path, head.as_str().unwrap()).await;
     d.delete(&path, 204).await;
+    assert_eq!(
+        d.request(&format!("{fork}/revisions/{fork_head}/diff"), None, "", 200)
+            .await,
+        ""
+    );
     d.stop().await;
 }
 
@@ -932,6 +1171,8 @@ async fn reject_a_private_store_redirected_to_another_workspaces_objects() {
         .as_str()
         .unwrap()
         .contains("unexpected workspace alternate"));
+    d.request(&format!("{a}/fork"), Some(&json!({"revision":a0})), "", 500)
+        .await;
     d.delete(&a, 204).await;
     let id = d.job(&b, &json!({"revision":b0,"commands":[]}), "").await;
     d.wait(&id, "completed").await;
