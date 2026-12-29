@@ -190,6 +190,7 @@ def leg(arm, sessions=2, upstream=None, *, daemon_path=DAEMON):
                     fixture=base, imports_ns=imports,
                     packed_blobs=list(map(int, re.findall(r"workspace packed blobs=(\d+)", log))),
                     packed_trees=list(map(int, re.findall(r"workspace packed blobs=\d+ trees=(\d+)", log))),
+                    copied_entries=list(map(int, re.findall(r"workspace packed blobs=\d+ trees=\d+ copied=(\d+)", log))),
                     cloned_files=list(map(int, re.findall(r"workspace cloned cloned=(\d+)", log))),
                     reused_blobs=list(map(int, re.findall(r"workspace snapshot reused=(\d+)", log))),
                     warnings=sum("WARN" in line for line in log.splitlines()))

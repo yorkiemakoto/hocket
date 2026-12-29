@@ -106,9 +106,11 @@ directory stay out of the snapshot.
 ### Checkout and save costs
 
 On Linux, a base with at least 1,024 distinct file blobs uses one
-self-contained Git pack for those blobs and their directory trees. The
-importer checks the resulting index against the source IDs before publishing
-the base. Private snapshots still write loose objects. Existing workspaces
+self-contained Git pack for those blobs and their directory trees.
+Hocket reuses compressed entries that already contain a complete object.
+It expands deltas and compresses them independently so the new pack needs
+no external base. The importer checks the resulting index against the
+source IDs before publishing the base. Private snapshots still write loose objects. Existing workspaces
 need no conversion.
 
 When the storage and task roots support file cloning, Hocket can also build

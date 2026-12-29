@@ -950,8 +950,16 @@ async fn packed_linux_base_keeps_private_edits_and_rejects_missing_data() {
     fs::create_dir(src.join("sub")).unwrap();
     fs::copy(src.join("file-0"), src.join("sub/duplicate")).unwrap();
     fs::write(src.join("empty"), "").unwrap();
+    let common = "shared input\n".repeat(1024);
+    for suffix in ["one", "two"] {
+        fs::write(src.join(suffix), format!("{common}{suffix}\n")).unwrap();
+    }
     git(root, &["add", "."]);
     git(root, &["commit", "-qm", "large base"]);
+    git(root, &["repack", "-adf"]);
+    fs::write(src.join("loose"), "also imported\n").unwrap();
+    git(root, &["add", "loose"]);
+    git(root, &["commit", "-qm", "mixed packed and loose objects"]);
     let d = Daemon::with_flags(root, None, FLAGS).await;
     let (a, rev) = d.create().await;
     let (b, old) = d.create().await;
@@ -971,7 +979,12 @@ async fn packed_linux_base_keeps_private_edits_and_rejects_missing_data() {
         .iter()
         .find(|p| p.extension().unwrap() == "idx")
         .unwrap();
-    git(root, &["verify-pack", index.to_str().unwrap()]);
+    let listing = git(root, &["verify-pack", "-v", index.to_str().unwrap()]);
+    // Each blob must stand on its own. Delta entries have two extra columns.
+    assert!(listing
+        .lines()
+        .filter(|line| line.contains(" blob "))
+        .all(|line| line.split_whitespace().count() == 5));
     let count = d.request(&a, None, "", 200).await["retained_bytes"]
         .as_u64()
         .unwrap();
@@ -991,7 +1004,9 @@ async fn packed_linux_base_keeps_private_edits_and_rejects_missing_data() {
     let d = Daemon::with_flags(root, None, FLAGS).await;
     let verify = concat!(
         "grep -qx changed file-0 && grep -qx test-0 sub/duplicate && ",
-        "test ! -s empty && test ! -e file-1023 && git diff --cached --quiet",
+        "test ! -s empty && test ! -e file-1023 && ",
+        "grep -qx 'also imported' loose && grep -qx one one && grep -qx two two && ",
+        "git diff --cached --quiet",
     );
     let task = d
         .job(&a, &json!({"revision":head,"commands":[verify]}), "")
