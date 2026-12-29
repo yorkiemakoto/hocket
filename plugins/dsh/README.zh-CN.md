@@ -1,0 +1,159 @@
+# 在 DeepSeek Harness 中使用 Hocket
+
+[English](README.md) · [简体中文](README.zh-CN.md)
+
+手头的代码改到一半，想试两种修法，又不想来回切分支？在本地 Git 仓库里，让
+[DeepSeek Harness（DSH）](https://github.com/deepseek-ai/deepseek-harness)
+从当前文件创建几个独立的试验工作区。每个方案都有名字，可以单独修改、测试和保存。
+你可以在同一个 DSH 对话里比较差异，只把选中的补丁应用到原工作目录，保留已有的暂存内容。
+
+> **仅限可信的本机环境。** 工作区隔开了各个方案的文件。命令以 `hocketd`
+> 的运行用户身份在 **DSH 沙箱之外**执行。绝对路径、网络请求和后台进程都可能影响宿主机。
+> 逐次检查待批准的命令和它调用的脚本。守护进程没有身份验证，只允许它监听本机回环地址，
+> 也不要让互不信任的用户或项目共用同一个守护进程。
+
+## 从源码安装
+
+支持 Linux 和 macOS。准备好 Git、稳定版 Rust、C 编译器、Node.js 22 或更高版本、pnpm 和
+[DSH CLI](https://github.com/deepseek-ai/deepseek-harness#readme)。
+插件的安装测试使用 Node.js `26.13.1` 和 DSH `0.4.0-rc.2`。
+DSH 和启用了工作区功能的 `hocketd` 需要在同一台机器上运行。
+
+在 **Hocket 仓库根目录**运行以下命令。第一次执行 `dsh web --dump-config`
+会按 Web 模板初始化配置。最后一条命令应能看到 `dsh-hocket`。
+
+```sh
+cargo build --locked -p hocketd
+npm ci --ignore-scripts --prefix plugins/dsh
+dsh web --dump-config > /dev/null
+dsh plugin --profile web add ./plugins/dsh
+dsh web --dump-config | grep dsh-hocket
+```
+
+在项目之外创建私有数据目录，再启动守护进程。重启后继续使用同一目录，才能读回已保存的工作区。
+
+```sh
+umask 077
+data="$HOME/.local/share/hocket-dsh"
+mkdir -p "$data"
+./target/debug/hocketd --addr 127.0.0.1:8787 \
+  --database "$data/tasks.db" --workspaces-root "$data/spaces" \
+  --worktrees-root "$data/trees" --outputs-root "$data/outputs"
+```
+
+如果 8787 端口已被占用，改用其他端口，并在启动 DSH 时将 `HOCKET_DSH_PORT`
+设为相同端口号。安装插件后重启 DSH。卸载时执行 `dsh plugin --profile web remove dsh-hocket`。
+
+## 试两种修法
+
+另开一个终端，在**准备修改的项目根目录**启动 `dsh web`。
+创建允许写入工作区、开启审批提示的本地会话，输入斜杠命令。
+
+```text
+/hocket start minimal refactor
+```
+
+接下来照常给 Agent 发消息。假设你的 Python 项目有个队列容量的边界测试失败了，可以这样说。
+
+> 这次只用 Hocket 工具。在 minimal 里用最小改动修复 queue_limit.py 中容量判断差一的问题。
+> 在 refactor 里把容量判断提取为独立函数。两边都用 hocket_run 配合 save=true 保存修改，
+> 然后分别用 save=false 运行 python3 -m unittest。给我看两个方案的差异和测试结果。保留原工作目录。
+
+逐条检查并批准你想执行的命令。DSH 自带的 Shell 和文件工具仍指向原工作目录。
+插件不会替换它们，也不会额外启动模型会话。
+
+```text
+/hocket diff minimal
+/hocket diff refactor
+```
+
+选好方案后，复制并执行对应差异末尾的 `/hocket apply` 命令。它包含你刚审阅过的完整版本 ID。
+如果又保存了修改，需要重新查看差异。应用后用 `git diff` 和 `git status` 核对结果，
+确定无需保留其他方案后清理这组工作区。
+
+```text
+/hocket drop all
+```
+
+## 用 Requests 的真实问题比较修法
+
+[Requests #2316](https://github.com/psf/requests/issues/2316) 中，传入 `b'GET'` 后，
+服务器收到的方法名变成了 `B'GET'`。我们在[修复前的版本](https://github.com/psf/requests/tree/091991be0da19de9108dbe5e3752917fea3d7fdc)
+中暂存了[上游回归测试](https://github.com/psf/requests/pull/2317/files)，还保留了一处未暂存的 README 修改。
+本机 HTTP 服务复现了错误。最初两种修法都通过了选定的 47 个上游用例。
+
+再补 3 个测试，分别检查 `Session` 子类收到的方法名、直接调用 `Request.prepare()` 的结果，
+以及未设置方法名的情况。此时两个方案的区别就显现出来了。
+
+| 方案 | 在哪里把字节转成文本 | 加测后的结果 |
+| --- | --- | --- |
+| `boundary` | `Session.request` | 49/50，直接准备请求时仍返回字节 |
+| `central` | `PreparedRequest.prepare_method` | 49/50，`Session` 子类仍收到字节 |
+| `combined` | 两处都处理 | 50/50，应用到原目录后复测也全部通过 |
+
+我们用 `/hocket fork boundary combined` 从第一份修法派生出第三个方案，保留原方案供对照。
+在新工作区补上另一处转换，并用 `include_new` 保存新增测试文件。用 `/hocket diff combined`
+审阅后，只把两个源文件的修改和一个新测试文件带回原目录。原有的暂存内容、README 修改、
+未跟踪文件和 HEAD 都保持原样。
+
+本次由 Codex 通过 DSH `0.2.2-rc.5` 的临时配置调用工具，命令由本机 `hocketd` 执行。
+只跑了部分 Requests 测试，未调用 DeepSeek API。
+
+## 命令速查
+
+| 在 DSH 中输入 | 用途 |
+| --- | --- |
+| `/hocket start a b` | 将当前已跟踪的文件保存为一份快照，再从中派生独立工作区。每个会话可有 1 到 8 个方案，名称可用 `a`、`fix-2` 等。 |
+| `/hocket list` | 查看当前会话的方案名称、版本 ID 和未保存的新文件数量。 |
+| `/hocket fork a c` | 从 `a` 的已保存版本派生 `c`，之后两边的修改互不影响。 |
+| `/hocket diff a` | 查看 `a` 相对最初快照的累计 Git 差异。 |
+| `/hocket apply a REVISION` | 校验并应用刚审阅的版本。Git 暂存区和当前分支保持原样。 |
+| `/hocket drop a` 或 `/hocket drop all` | 删除指定工作区或整组工作区，解除会话绑定。守护进程仍保留任务记录和日志。 |
+
+## Agent 可以调用哪些工具
+
+- `hocket_list({})` 返回方案名称和版本 ID。
+- `hocket_run({ trial: "a", command: "python3 -m unittest" })` 从记录的版本检出一份干净副本，执行一条前台命令。
+  先查看 `state`、`stdout`、`stderr` 和 `error`。结果还包含任务 ID、当前版本和未保存的新文件数量。
+  每个输出流最多保留末尾 16,384 个字符，守护进程的输出上限也会生效。
+- `hocket_run({ trial: "a", command: "echo ready > check.txt", save: true, include_new: ["check.txt"] })`
+  在命令成功后保存修改。要保留的新文件需要逐一列入 `include_new`，其余新文件会计入 `omitted`。
+  命令失败或使用默认的 `save: false` 时，已记录的版本保持原样。
+- `hocket_diff({ trial: "a" })` 返回已保存的补丁。只有你在 DSH 中输入 `/hocket diff a`
+  审阅后，才能执行对应的 `/hocket apply`。
+
+每次执行命令都要在 DSH 中单独批准一次（`allowed-once`）。只读模式、没有审批界面或自动拒绝策略都会阻止执行。
+命令使用独立的主目录和精简环境，`PATH=/usr/bin:/bin`。其他位置的工具请使用绝对路径。
+命令和日志会保存在 Hocket 中，DSH 也可能把工具结果发给配置的模型。请勿在命令或输出里放入密钥。
+
+## 快照与恢复限制
+
+- 从至少有一次提交的 Git 仓库根目录开始。快照按暂存区中的路径读取**磁盘上的当前内容**，
+  包含已暂存的新增文件和未暂存的修改。未跟踪文件、被忽略的构建产物和 Git 历史不会导入。
+  导入时需要为临时 Git 数据库预留空间。创建快照和应用补丁时请暂停其他写入，先解决合并冲突。
+  暂不支持稀疏检出条目、符号链接或子模块。
+- 应用前，插件检查原仓库的 HEAD 和已跟踪文件，在私有索引中重建候选文件树，并核对本地文件。
+  与未跟踪文件冲突、二进制差异不完整等情况会阻止应用。守护进程的差异大小上限为 1 MiB。
+  最后一步 Git 写入时若发生文件系统故障，可能需要手动恢复。
+- DSH 按会话 ID 保存工作区绑定。请在同一项目里恢复原会话，并使用同一份守护进程数据。
+  工作区默认从创建起保留 24 小时。可用 `/hocket drop all` 清除过期绑定。
+  插件不会自动重试创建或执行命令。响应丢失时，工作区可能一直保留到过期。
+  如果取消和保存同时发生，请先检查对应任务，也可以从最后记录的版本派生新方案继续。
+
+另见[工作区存储与配额](https://github.com/yorkiemakoto/hocket/blob/main/docs/workspaces.md)
+和[命令运行环境](https://github.com/yorkiemakoto/hocket/blob/main/docs/reference.md#command-environment)。
+
+## 本地验证
+
+在 Hocket 仓库根目录构建守护进程并安装插件依赖后，运行与插件工作流相同的检查。
+
+```sh
+cd plugins/dsh
+npm test
+npm run test:integration
+npm run test:profile
+npm pack --dry-run
+```
+
+`test:profile` 需要在 `PATH` 中找到 `dsh` 和 `pnpm`。它使用临时配置、真实的命令和工具注册表、
+动态端口上的私有守护进程，并由脚本只批准一次测试文件编辑。整个测试不会发出模型请求。

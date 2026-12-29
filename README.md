@@ -68,6 +68,7 @@ eight-repair example runs locally without a benchmark archive.
 ## Fork a reviewed fix
 
 **Using DeepSeek Harness?** [Install Hocket for DSH](plugins/dsh/README.md)
+([简体中文](plugins/dsh/README.zh-CN.md))
 and enter `/hocket start minimal refactor` to try two fixes from the same
 uncommitted edits to tracked files. Review each diff and bring one back
 without changing your Git index. Each trial command needs approval to

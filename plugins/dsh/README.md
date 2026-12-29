@@ -1,5 +1,7 @@
 # Hocket for DeepSeek Harness
 
+[English](README.md) · [简体中文](README.zh-CN.md)
+
 Try two fixes to the same bug while keeping your current edits. Start in
 a local Git repository, let [DSH](https://github.com/deepseek-ai/deepseek-harness)
 work in named Hocket trials, then review and bring back one patch. The trials
@@ -82,6 +84,34 @@ Check `git diff` and `git status`, then remove the trials when done.
 ```text
 /hocket drop all
 ```
+
+## Worked example with Requests
+
+In [Requests #2316](https://github.com/psf/requests/issues/2316),
+passing `b'GET'` produced the HTTP method `B'GET'`. We checked out
+[the affected code](https://github.com/psf/requests/tree/091991be0da19de9108dbe5e3752917fea3d7fdc),
+staged the [upstream regression test](https://github.com/psf/requests/pull/2317/files)
+and left a local README edit unstaged. The test failed against a loopback
+HTTP server. Both fixes passed all 47 selected upstream checks.
+
+Three extra tests checked the method seen by a `Session` subclass, direct
+`Request.prepare()` and an unset method. They changed which patch we chose.
+
+| Trial | Where the method becomes text | Result with the extra tests |
+| --- | --- | --- |
+| `boundary` | `Session.request` | 49/50. Direct preparation still returned bytes. |
+| `central` | `PreparedRequest.prepare_method` | 49/50. A session subclass still saw bytes. |
+| `combined` | Both paths | 50/50, including after apply. |
+
+`/hocket fork boundary combined` kept the first fix intact while we added
+the second conversion and saved the new tests with `include_new`. Reviewing
+`/hocket diff combined` and applying that revision brought back the two
+source edits and one new test file. The staged test, README edit, untracked
+file and HEAD stayed intact.
+
+Codex directed the tools through a temporary DSH `0.2.2-rc.5` profile and
+a local `hocketd`. This exercise used a subset of Requests tests and no
+DeepSeek API calls.
 
 ## Commands
 
