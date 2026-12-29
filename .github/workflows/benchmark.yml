@@ -8,8 +8,12 @@ on:
       mode:
         description: Suite mode
         type: choice
-        options: [quick, full]
+        options: [quick, full, overlayfs]
         default: quick
+      workspace_base:
+        description: Reference commit for the OverlayFS workspace comparison
+        type: string
+        default: "f78e5dd74417af7e325660fccc781bfbf0152ca7"
       toolchains:
         description: Install the competitor toolchains (Monty, WASI, Pyodide)
         type: boolean
@@ -19,7 +23,15 @@ permissions:
   contents: read
 
 jobs:
+  overlayfs:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'overlayfs'
+    uses: ./.github/workflows/workspace-linux.yml
+    with:
+      base: ${{ inputs.workspace_base }}
+      overlayfs: true
+
   bench:
+    if: inputs.mode != 'overlayfs'
     name: hocket-bench
     runs-on: ubuntu-latest
     timeout-minutes: 30

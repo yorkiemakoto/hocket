@@ -9,6 +9,15 @@ on:
       - "tests/durable_tasks/workspaces.rs"
       - "scripts/bench/workspaces.py"
       - "scripts/bench/workspaces_linux.py"
+      - "scripts/bench/workspaces_fork.py"
+  workflow_call:
+    inputs:
+      base:
+        type: string
+        required: true
+      overlayfs:
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       base:
@@ -20,14 +29,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: linux-workspaces-${{ github.event.pull_request.number || github.ref }}
+  group: linux-workspaces-${{ inputs.overlayfs && 'overlayfs' || 'native' }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   linux:
     name: Linux workspace regression
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,7 +64,9 @@ jobs:
           cargo clean --release --manifest-path reference/Cargo.toml -p hocket-core -p hocketd
           cargo build --release --locked -p hocketd
           cp "$CARGO_TARGET_DIR/release/hocketd" "$RUNNER_TEMP/candidate"
-          python -m pip install ./sdk/python
+          if [[ "${{ inputs.overlayfs }}" != true ]]; then
+            python -m pip install ./sdk/python
+          fi
       - name: Prepare pinned Go fixture and record the runner
         run: |
           set -euo pipefail
@@ -75,16 +86,44 @@ jobs:
             sha256sum "$RUNNER_TEMP/baseline" "$RUNNER_TEMP/candidate" scripts/bench/workspaces*.py
           } | tee results/environment.txt
       - name: Compare both releases and their client controls
+        if: ${{ !inputs.overlayfs }}
         run: |
           set -euo pipefail
           python scripts/bench/workspaces_linux.py results --go "$RUNNER_TEMP/go" \
             --base "$RUNNER_TEMP/baseline" --head "$RUNNER_TEMP/candidate"
           cat results/report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Fork a reviewed Go revision and verify recovery
+        if: ${{ !inputs.overlayfs }}
+        run: |
+          set -euo pipefail
+          python scripts/bench/workspaces_fork.py results/fork.json \
+            --go "$RUNNER_TEMP/go" --daemon "$RUNNER_TEMP/candidate" | tee results/fork.md
+          cat results/fork.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Measure both builds on a writable OverlayFS layer
+        if: inputs.overlayfs
+        run: |
+          set -euo pipefail
+          docker build -t hocket-workspace-runner -f - sdk/python <<'EOF'
+          FROM ubuntu:24.04
+          RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates python3-venv
+          COPY . /sdk
+          RUN python3 -m venv /env && /env/bin/pip install --no-cache-dir /sdk
+          ENV PATH="/env/bin:${PATH}"
+          EOF
+          docker image inspect --format '{{.Id}}' hocket-workspace-runner >> results/environment.txt
+          mkdir "$RUNNER_TEMP/input"
+          mv "$RUNNER_TEMP"/{go,baseline,candidate} "$RUNNER_TEMP/input/"
+          cp scripts/bench/workspaces*.py scripts/bench/workspaces_overlay.sh "$RUNNER_TEMP/input/"
+          docker run --rm --network none --cpus 4 --memory 2900m --pids-limit 768 \
+            --mount "type=bind,src=$RUNNER_TEMP/input,dst=/input,readonly" \
+            --mount "type=bind,src=$PWD/results,dst=/results" \
+            hocket-workspace-runner bash /input/workspaces_overlay.sh
+          cat results/report.md results/fork.md >> "$GITHUB_STEP_SUMMARY"
       - name: Retain measurements including partial runs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: linux-workspaces-${{ github.run_attempt }}
+          name: ${{ inputs.overlayfs && 'overlayfs-workspaces' || 'linux-workspaces' }}-${{ github.run_attempt }}
           path: results/
           retention-days: 14
           if-no-files-found: warn

@@ -82,9 +82,10 @@ uses the daemon's built-in mock step to show the same slot handoff.
   and a task-local `HOME`. Keep [worktrees and outputs](docs/reference.md#task-files)
   in separate directories.
 - **Review across tasks.** [Persistent workspaces](docs/workspaces.md)
-  can save a fix, show its diff and test the reviewed revision after a
-  restart. Workspaces on the same commit share a read-only base. Each
-  keeps its edits private and releases execution slots between tasks.
+  let you save a fix, review its diff and test it after a restart.
+  [Fork a revision](docs/workspaces.md#fork-a-retained-revision) to try
+  two fixes independently. Both workspaces share a read-only base and
+  release execution slots between tasks.
 - **Restarts** discard in-memory history and retry keys by default.
   [`--database`](docs/reference.md#durable-tasks) retains them in SQLite.
   After a crash, Hocket requeues only unstarted tasks whose deadlines have

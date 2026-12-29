@@ -44,6 +44,26 @@ pub(super) async fn create(
     Ok((StatusCode::CREATED, Json(ws)))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fork {
+    revision: String,
+}
+
+pub(super) async fn fork(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<Box<RawValue>>, JsonRejection>,
+) -> Result<(StatusCode, Json<Workspace>), ApiError> {
+    let Path(id) = path?;
+    let spec: Fork = object(payload)?;
+    let ws = blocking(state, move |scheduler| {
+        scheduler.fork_workspace(&id, &spec.revision)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(ws)))
+}
+
 pub(super) async fn submit(
     State(state): State<AppState>,
     path: Result<Path<String>, PathRejection>,

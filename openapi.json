@@ -646,6 +646,70 @@
         }
       }
     },
+    "/v1/workspaces/{id}/fork": {
+      "parameters": [
+        {
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "in": "path"
+        }
+      ],
+      "post": {
+        "summary": "Fork a retained revision into an independent workspace",
+        "operationId": "forkWorkspace",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ForkWorkspace"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Independent workspace with its own head, quota and expiry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Workspace"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "404": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "413": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "415": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "500": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "501": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "503": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "507": {
+            "$ref": "#/components/responses/WorkspaceError"
+          }
+        },
+        "description": "Pin the original base and start a fresh history at the selected tree. A new workspace and head are allocated on every success. No task or checkout is created."
+      }
+    },
     "/v1/workspaces/{id}/tasks": {
       "parameters": [
         {
@@ -1182,6 +1246,19 @@
         "required": [
           "repo",
           "base_ref"
+        ],
+        "additionalProperties": false
+      },
+      "ForkWorkspace": {
+        "type": "object",
+        "properties": {
+          "revision": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "required": [
+          "revision"
         ],
         "additionalProperties": false
       },

@@ -9,8 +9,8 @@ branch moved, another save succeeded or the source disappeared.
 ```text
 source @ commit ── import ──► r0 ── edit and save ──► r1 ── save ──► r2 (head)
                                                       │
-                                           review diff and run r1
-                                           in a fresh checkout
+                                                      └── fork ──► f0 ──► f1
+                                                         same files, new history
 ```
 
 ## Try it locally
@@ -39,8 +39,9 @@ python sdk/python/examples/workspace.py
 
 The [example](../sdk/python/examples/workspace.py) imports a temporary repository,
 removes the source, fixes a boundary condition, deletes an obsolete file and
-adds a test. It prints the diff, checks the result in a second task and
-deletes the workspace. Look for `Verified revision` and a revision ID.
+adds a test. It prints the diff, checks the result in a second task, then
+forks the reviewed revision to try another edit. Look for `Verified revision`
+and `Forked workspace`. The example deletes both workspaces on exit.
 For a crash and restart with a changed branch, run the integration test.
 
 ```bash
@@ -55,6 +56,7 @@ The daemon returns `501` for workspace operations when the feature is off.
 | Request | Result |
 | --- | --- |
 | `POST /workspaces` with `{"repo":"/path/to/repo","base_ref":"HEAD"}` | `201` with `id`, pinned commit `base`, initial revision `head`, `expires_at_ms` and `retained_bytes`. Use a local path visible to the daemon. |
+| `POST /workspaces/{id}/fork` with `{"revision":"<retained revision ID>"}` | `201` with a new workspace at the selected tree. Use its new `id` and `head` together. |
 | `POST /workspaces/{id}/tasks` | `202` with the usual task ID and state. Read logs, follow events and cancel via [task routes](reference.md#http-api). |
 | `GET /workspaces/{id}` | Current head, base, expiry in Unix milliseconds and [distinct blob bytes](#storage-limits) retained. |
 | `GET /workspaces/{id}/revisions/{rev}/diff` | UTF-8 Git diff from the pinned base, capped at 1 MiB. No checkout or task. Binary changes may appear as notices. |
@@ -88,6 +90,39 @@ and the input revision as its synthetic `spec.repo` and `spec.base_ref`.
   Count, history and diff limits can return `507`. A quota or file error
   during execution fails the task. Check the terminal state and error
   before accessing `saved`.
+
+## Fork a retained revision
+
+Use a fork when two agents need to save different fixes from the same
+starting point. For a read-only check, submit a task against the original
+revision with `save=false`.
+
+```python
+# Keep the revision returned by the save you reviewed, even if the head moves.
+child = await client.fork_workspace(parent_id, reviewed_revision)
+trial = await client.create_workspace_task(
+    child["id"],
+    {"revision": child["head"], "commands": ["echo ready >> readiness.txt"], "save": True},
+)
+```
+
+Wait for the trial to finish before deleting the child. The child has its
+own writer, revision IDs, quota and lifetime starting at creation. Forking
+consumes one workspace and its first revision. Each successful call creates
+a new child, so avoid automatic retries. An unknown, expired or deleted parent
+or a revision outside that parent returns `404`.
+
+The child starts with exactly the selected files, even while a writer is
+working on the parent. Its diff still compares against the original pinned
+commit. Other parent revisions stay private. Deleting or expiring either
+workspace leaves the other usable after a restart.
+
+Hocket compares the selected Git tree with the read-only base, skips
+identical subtrees and rebuilds the changed paths in a private object store.
+It verifies the resulting tree ID before publication. The operation needs
+no task checkout or original source repository. The child pays for the
+base plus each distinct extra blob in the selected tree. An older standalone
+workspace can require a one-time import of its base into shared storage.
 
 ## What survives
 
@@ -127,7 +162,7 @@ at least 1,024 files when retained blob bytes per path are at most 16 KiB.
 This estimate uses the existing quota count, so retained history can affect
 the choice. Both paths enforce the same quota and restore the same revision.
 The daemon checks the actual roots at startup.
-Unsupported clones and cross-device checkouts use ordinary Git reads.
+Unsupported clones and cross-device checkouts use managed Git data.
 Neither path hard-links writable files. The daemon creates a new Git index
 at the base commit for every task.
 
@@ -138,11 +173,40 @@ space for one extra working copy per cached commit, plus any data the
 task changes. For trees of at least 1,024 files, Linux can use up to
 four workers to create files, including on filesystems without reflinks.
 
+On Linux, large direct checkouts can reuse decoded blobs from one shared
+pack and a serialized Git index built from its original tree. Each task
+gets its own writable index file. If the index size estimate exceeds
+4 MiB, Hocket rebuilds the index for each checkout. The cache holds at
+most 128 MiB of index and blob data across all sessions. Budget separately
+for the lookup table, allocator overhead and active checkouts.
+
+Only blob IDs from the original tree qualify. Hocket verifies each blob
+before sharing it and checks the tree ID and both pack files before reuse.
+Retiring the last workspace on that base releases the cache. Linux uses
+up to four writers for large direct checkouts. Each occupied maintenance
+slot reduces that limit by one to leave room for saves and cleanup.
+
+For direct Linux task checkouts of at least 1,024 files, each writer
+takes up to 256 paths at a time. The planner targets 2 MiB of already
+decoded content per batch. Larger cached files get their own batch.
+Uncached files count toward the path limit only, so planning needs no
+extra disk reads. Writers can claim more work as soon as they finish a
+batch. A slow batch leaves the others free to progress.
+
+Writers check maintenance activity between batches and resize the group
+when the budget changes. On OverlayFS the daemon also shares remaining
+CPU capacity among large direct checkouts and saves on the task root
+(`--worktrees-root`). Each checkout keeps at least one writer even when
+both maintenance slots are busy. The two-slot limit still applies at handoff.
+
 A writer records file identity, size, mode, mtime and ctime before commands
-start. It scans the checkout again on save. A match can reuse the prior
-blob only when its ctime is strictly earlier than the final index write
-on the same device. Ambiguous timestamps, replacements and metadata changes force a
-reread. The scan still checks file types, link counts, new paths, deletions
+start. The parallel Linux path takes these readings from the open file
+descriptors before closing them. On save, the scan looks up the original
+blob and its metadata together. Paths left in the table are deletions.
+A match can reuse the prior blob only when its ctime is strictly earlier
+than the final index write on the same device. Ambiguous timestamps,
+replacements and metadata changes force a reread. The scan still checks
+file types, link counts, new paths, deletions
 and the size of the complete revision. Only changed tree paths need editing.
 Treat the daemon's private files as off limits to commands and other writers.
 
@@ -177,7 +241,7 @@ earlier revisions. Budget separately for checkouts, caches, metadata,
 logs and temporary writes. Neither counter measures physical disk use.
 
 By default the daemon retains up to 128 workspaces, each for 24 hours from
-creation, with at most 256 revisions including the base. New requests stop
+creation, with at most 256 revisions including the initial revision. New requests stop
 at expiry. An admitted task pins its input until it finishes. Expired
 workspaces are collected at startup, before creation and every 30 seconds.
 Deletion and expiry remove private state first. Only the last workspace
@@ -190,29 +254,98 @@ task roots and database. Stop the daemon and back up the database and
 workspace root together before upgrading. Keep the same paths, working
 directory and task roots when you restart.
 
-Enabling workspaces upgrades SQLite to schema version 3. On a version 2
+Enabling workspaces upgrades SQLite to schema version 4. On a version 2
 store the first start walks published trees to rebuild quota usage. Allow
 extra startup time for long histories. Existing workspaces keep standalone
 objects and retain their revision IDs. New workspaces share bases. A missing
 object needed for migration aborts the upgrade. Older daemons cannot open
 the upgraded database. To roll back, restore the matching backup.
 
+The upgrade assigns provisional revision IDs to outstanding writers.
+Startup still reads older `pending` files. It keeps published revisions
+and removes private refs left by interrupted saves.
+
 A task can stay in `running` with no command slots while it saves. Saves and
-cleanup share two background permits. When both are busy the save keeps its
-original slots. Wait for the terminal event and check `workspace.saved`
-before using the new revision.
+cleanup share two background permits. On Linux a successful command needs
+a permit before it can release its slots and publish a revision. It keeps
+that permit through removal and the database acknowledgement.
+
+On OverlayFS, if both permits are busy, the writer starts the snapshot
+on its existing CPU and I/O slots while it waits in the same FIFO queue.
+If the permit arrives first, it releases those slots and finishes saving
+in the background. If the snapshot finishes first, it stays private until
+handoff. Cancellation and deadlines still wait for an in-flight save to
+return and leave the head unchanged. Other Linux filesystems wait for a
+permit before starting the save. Other hosts can save on the original slots
+if both permits are busy. Wait for the terminal event and check
+`workspace.saved` before using the new revision.
+
+On Linux, shutdown releases an idle decoded base cache alongside the final
+removals. The scheduler joins both before reporting that it stopped.
+An active reader keeps its cache. The durable Git objects stay on disk.
+
+On an OverlayFS task root with at least four CPUs, a cleanup slot may use
+one helper to remove independent subdirectories of a retired checkout.
+This requires procfs and at least 16 eligible subdirectories. The helper
+stops claiming work when it sees a large direct checkout or save in progress.
+While it finishes a subtree, checkouts count the helper against their
+writer budget in addition to the primary cleanup worker.
+Hocket pins the parent directories, checks ownership again after pruning
+and runs the normal recursive removal before acknowledging cleanup in
+SQLite. A missing helper or an incomplete pass leaves the remaining work
+to the normal removal path. Retained workspace stores use the normal path.
+
+On OverlayFS, a save with at least 1,024 tracked files participates in
+the same worker allocation as a large checkout. Writers recalculate
+their share between batches, with at least one writer per checkout.
+The share returns when staging finishes, including on error. The main
+cleanup thread keeps removing files throughout.
+
+The large Linux checkout divides sorted batches into four contiguous ranges
+and takes one batch from each range in turn. This spreads concurrent file
+creation across the tree when a single directory spans many batches.
+The order stays fixed even if the number of writers changes. Metadata
+returns to path order before Hocket uses it to detect edits.
+
+During large direct Linux checkouts each writer keeps one parent directory
+open while creating adjacent siblings. It uses `openat` with exclusive
+creation for each file and takes metadata from the descriptor it wrote.
+This saves repeated path traversal before the command's first read.
+
+When saving at least 1,024 tracked files on Linux with four or more CPUs
+and multiple top-level directories, the caller can share the scan with
+one helper. On OverlayFS the helper yields between directories if another
+large checkout or save starts. The caller joins the helper and drains
+any remaining directories before checking deletions. Both workers share
+one entry limit and their combined byte count must fit the tree quota.
+Tracked paths already validated in the original tree still get fresh file
+type and metadata checks. New names go through the full path policy.
+
+The writer reserves a private revision ID in the same SQLite transaction
+that admits the task (`synchronous=FULL`). Linux uses that durable record
+for recovery, saving a separate marker file and directory sync. The walk
+retains only paths and metadata for potential changes. Hocket opens one
+candidate at a time and checks its identity and timestamps before and
+after reading.
 
 Before publishing, Hocket syncs new Git objects, the private ref and their
-directories. On macOS it orders the recovery marker before new writes, syncs
+directories. On Linux it can ask the kernel to start
+[writeback](https://man7.org/linux/man-pages/man2/sync_file_range.2.html)
+on up to eight loose objects at a time. Each open file still requires a
+successful `fsync`. If hints are unavailable the same syncs run directly.
+On macOS it orders the recovery marker before new writes, syncs
 the changed files and directories on one device and requests one final
 [device flush](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/fcntl.2)
 per synced object store or save. A failed sync stops publication. Other
 systems retain the per-file and per-directory syncs.
 
 One SQLite transaction records the revision, parent and new blob charges,
-advances the head, marks the task complete and releases the writer.
+advances the head, clears the reservation, marks the task complete and
+releases the writer.
 Terminal events follow that commit.
-A failed or cancelled task publishes no revision. Successful checkout cleanup
+A failed or cancelled task publishes no revision. Its provisional ID stays
+in the catalog until restart or a retry cleans up the unpublished pin.
+Successful checkout cleanup
 runs separately. Restart reconciles unpublished pins and pending cleanup.
 Missing objects cause explicit failures.
 [Durable task recovery](reference.md#durable-tasks) applies to interrupted work.
@@ -220,8 +353,8 @@ Missing objects cause explicit failures.
 A surviving process in the command group blocks saving and leaves the checkout
 for inspection. Commands that detach, start a new session or modify the
 daemon's files directly are outside the trust model. Check for surviving
-writers after a crash. These workspaces provide no sandbox, remote replication,
-process restore or fork operation.
+writers after a crash. These workspaces provide no sandbox, remote replication
+or process restore. A fork copies saved file state only.
 
 ## Measure persistence overhead
 
@@ -331,6 +464,27 @@ python scripts/bench/workspaces.py --go "$work/go" > "$work/results.json"
 python scripts/bench/workspaces.py "$work/results.json"
 ```
 
+#### Measure fork latency and private storage
+
+The [fork driver](../scripts/bench/workspaces_fork.py) uses the unmodified
+Go clone above. It times one first import, saves a comment in
+`src/runtime/runtime-gdb.py`, then moves the parent head forward again.
+It rotates and reverses three operations over 20 rounds. Each call either
+creates another workspace on the same commit (`reuse`), forks the initial
+revision (`fork_base`) or forks the earlier edit (`fork_edit`).
+
+```bash
+python scripts/bench/workspaces_fork.py "$work/fork.json" --go "$work/go"
+python scripts/bench/workspaces_fork.py "$work/fork.json"
+```
+
+The table reports serial loopback API latency and private file lengths.
+The latter exclude shared objects, SQLite and filesystem allocation overhead.
+Diff checks, task checkouts and cleanup are outside the timer. After removing
+the parent and taking the source offline, the driver restarts the daemon,
+edits one fork and checks that a sibling still has the reviewed version.
+The Linux workflow retains these results alongside the two-build comparison.
+
 #### Compare two Linux builds
 
 The [Linux workspace regression](../.github/workflows/workspace-linux.yml)
@@ -351,6 +505,88 @@ python scripts/bench/workspaces_linux.py "$work/linux" --go "$work/go" \
 The action keeps per-run JSON, build identities and the summary for 14 days.
 To recompute the table without starting a daemon, pass only the extracted
 artifact directory to `python scripts/bench/workspaces_linux.py`.
+
+#### Run on OverlayFS
+
+Open [Actions → Benchmark](https://github.com/yorkiemakoto/hocket/actions/workflows/benchmark.yml),
+choose **Run workflow**, select the revision to test and set **mode** to
+`overlayfs`. The default `workspace_base` is `f78e5dd`, just before the
+OverlayFS change. To isolate the changes to file writing and cleanup
+contention, compare with `e232d35` and set `ref` to the branch under test.
+
+```bash
+ref=main
+gh workflow run benchmark.yml --repo yorkiemakoto/hocket --ref "$ref" \
+  -f mode=overlayfs -f workspace_base=e232d358ccaa15b5ee294c9458df395bc4ed9093
+```
+
+Both release binaries run in the same offline Ubuntu container (4 CPUs,
+2,900 MiB). The driver copies inputs into the writable layer and checks the
+filesystem at both temporary directory locations before starting. Mounted
+folders carry inputs and results only. This measures fresh checkouts and
+their removal in the upper layer. It does not measure copying existing
+files up from a lower layer. The normal PR run stays on the host filesystem.
+
+Read the job summary and download `overlayfs-workspaces-<attempt>` within
+14 days. Check `environment.txt` for the actual filesystem, limits and
+binary hashes. `runner.txt` describes the host. Recompute both tables from
+the extracted directory with the Python SDK installed.
+
+```bash
+python scripts/bench/workspaces_linux.py results --require-overlayfs
+python scripts/bench/workspaces_fork.py results/fork.json
+```
+
+Use **both** head blocks to judge the +5% target against the head's own
+client. The base-to-head change compares only the two workspace paths.
+Check first-read p95, peak pending cleanup at handoff and shutdown time
+together. Moving work into checkout or shutdown still costs wall time.
+When both builds report checkout stages and cleanup, compare file writing
+and removal within each 40-checkout block. Their durations can overlap.
+Batch counts depend on cache contents and the batch size used by each
+build. Use time per checkout for cross-build comparisons.
+The raw `overlay_batches` arrays hold counts for one through
+four writers in that order, one array per large direct checkout. Older
+recordings can still report time spent waiting before checkout. The
+separate fork test verifies revision isolation and recovery.
+
+First read spans submission through the command's first read across 80
+workspace tasks per build. The report also subtracts each task's queue
+time before ranking. That interval still includes command startup. Checkout
+covers revision lookup, tree listing, writing files and Git setup, including
+baseline capture for writers. The report shows the actual task at the
+first-read p95 alongside independently ranked stage times. Do not add the
+percentiles. Save scans cover only the 40 edits. `scan_files` includes
+omitted regular files and `helper_files` counts the subset the helper saw.
+
+To compare save-aware scheduling with the earlier checkout policy, set
+`workspace_base` to `ef6710d7336a841eda1760e9499e4e3de5992fd3`.
+Edit handoff runs from command exit through retrieval of the saved diff.
+The report splits it at the terminal event observed by the client. The
+second interval includes reading the log. The diff request is also shown
+separately. Each p95 uses the nearest rank across 40 edits per build.
+The daemon records staging time (`save_us`) and the wait for a background
+permit (`maintenance_wait_us`). They can overlap, and their percentiles
+refer to independently ranked observations.
+
+For builds with stage timings, the report shows individual p95s and the
+stages of the single edit at the handoff p95. Use the latter to investigate
+one slow handoff. Preparation spans any separate marker sync and the
+checkout walk. On Linux with schema 4 the separate marker time is zero.
+The wall time includes the admission transaction. The writeback count
+measures accepted requests. It cannot tell how much data reached disk.
+Tree work includes candidate reads, quota accounting and the provisional
+pin. Sync covers the changed objects, ref and directories. The terminal
+transaction reports its lock wait, writes and commit separately. Adding
+independently ranked p95s would mix different tasks.
+
+The driver keeps timing through observed process exit (`shutdown_s`).
+`drain_us` measures the scheduler wait after HTTP connections drain.
+Each saved-workspace task records directory removal (`cleanup_us`) and
+its database acknowledgement (`ack_us`). These intervals can overlap
+other work. Do not add them to the elapsed time. After exit, the driver
+also verifies that no durable cleanup entries remain. Older binaries
+can omit the internal timings.
 
 #### One-file control before copy-on-write
 

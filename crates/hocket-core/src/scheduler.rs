@@ -556,6 +556,12 @@ impl TaskScheduler {
         store.create(db, repo, base_ref)
     }
 
+    /// Create a new workspace rooted at one retained revision, without a task.
+    pub fn fork_workspace(&self, id: &str, revision: &str) -> Result<Workspace> {
+        let (store, db) = self.workspace_store()?;
+        store.fork(db, id, revision)
+    }
+
     pub fn workspace(&self, id: &str) -> Result<Workspace> {
         self.workspace_store()?.1.workspace(id)
     }
@@ -815,6 +821,17 @@ impl TaskScheduler {
                 }
             }
         }
+        // Admission is closed. Release an idle decoded base (up to 128 MiB)
+        // alongside the last removals and join it before signalling stopped.
+        #[cfg(target_os = "linux")]
+        if let Some(cache) = self
+            .inner
+            .workspaces
+            .as_ref()
+            .and_then(|s| s.take_idle_cache())
+        {
+            workers.spawn_blocking(move || drop(cache));
+        }
         while let Some(result) = workers.join_next().await {
             if let Err(err) = result {
                 tracing::error!(error = %err, "task worker failed");
@@ -866,7 +883,7 @@ impl TaskScheduler {
             )),
         };
         if let Some(input) = task.workspace {
-            self.finish_workspace(&queued, input, baseline, &cancel, failure, leases)
+            self.finish_workspace(&queued, input, baseline, &mut cancel, failure, leases)
                 .await;
             lock(&self.inner.lifecycle).running.remove(id);
             return;
@@ -917,39 +934,88 @@ impl TaskScheduler {
         queued: &QueuedTask,
         input: Binding,
         baseline: Option<Baseline>,
-        cancel: &watch::Receiver<bool>,
+        cancel: &mut watch::Receiver<bool>,
         mut failure: Option<HocketError>,
         mut leases: TaskLeases,
     ) {
         let id = &queued.id;
         let checkout = self.task(id).and_then(|t| t.worktree_path);
         let mut saved = None;
-        if input.save && failure.is_none() && !*cancel.borrow() && !queued.expired() {
-            let scheduler = self.clone();
-            let path = checkout.clone();
-            // The foreground group has exited. Hand off to the same bounded
-            // maintenance budget as checkout removal. Under contention keep
-            // the current leases instead of queueing unbounded saves. The SQL
-            // writer and input pin stay reserved through the terminal commit.
-            let store = self.inner.workspaces.clone().unwrap();
-            let permit = store.maintenance.clone().try_acquire_owned().ok();
-            if permit.is_some() {
-                leases.release_all();
-                self.record_leases(id, &leases);
+        let store = self.inner.workspaces.clone().unwrap();
+        let mut cleanup = None;
+        if failure.is_none() && !*cancel.borrow() && !queued.expired() {
+            let reserve = cfg!(target_os = "linux") && checkout.is_some();
+            let save = input.save;
+            let staging_cancel = cancel.clone();
+            let start = Instant::now();
+            let handoff = async {
+                let permit = if reserve {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.changed() => None,
+                        _ = wait_for_deadline(queued.deadline) => None,
+                        permit = store.maintenance.clone().acquire_owned() => Some(permit.expect("cleanup gate")),
+                    }
+                } else if save {
+                    store.maintenance.clone().try_acquire_owned().ok()
+                } else {
+                    None
+                };
+                if save && permit.is_some() {
+                    leases.release_all();
+                    self.record_leases(id, &leases);
+                }
+                (permit, start.elapsed())
+            };
+            let stage = async {
+                if !save || *staging_cancel.borrow() || queued.expired() {
+                    return None;
+                }
+                let scheduler = self.clone();
+                let path = checkout.clone();
+                let task = id.clone();
+                let began = Instant::now();
+                let result = tokio::task::spawn_blocking(move || {
+                    let (store, db) = scheduler.workspace_store()?;
+                    let path = path.ok_or_else(|| storage("missing workspace checkout"))?;
+                    let baseline = baseline.ok_or_else(|| storage("missing workspace baseline"))?;
+                    store.stage(db, &task, &input, &path, baseline)
+                })
+                .await
+                .map_err(|e| HocketError::UncertainCheckout(e.to_string()))
+                .and_then(|v| v);
+                Some((result, began.elapsed()))
+            };
+
+            // Poll the FIFO gate first. Under OverlayFS removal pressure the
+            // save can run on the command's leases until a permit takes over.
+            // Join even on cancellation: staging may still be writing a pin.
+            let ((permit, wait), staged) = if reserve && save && store.overlay_task_root() {
+                tokio::join!(biased; handoff, stage)
+            } else {
+                (handoff.await, stage.await)
+            };
+            if reserve {
+                cleanup = permit;
             }
-            let result = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                let (store, db) = scheduler.workspace_store()?;
-                let path = path.ok_or_else(|| storage("missing workspace checkout"))?;
-                let baseline = baseline.ok_or_else(|| storage("missing workspace baseline"))?;
-                store.stage(db, &input, &path, baseline)
-            })
-            .await
-            .map_err(|e| HocketError::UncertainCheckout(e.to_string()))
-            .and_then(|v| v);
-            match result {
-                Ok(version) => saved = Some(version),
-                Err(err) => failure = Some(err),
+            if let Some((result, elapsed)) = staged {
+                tracing::debug!(target: "hocket::timing", task = %id,
+                    save_us = ?elapsed.as_micros(), maintenance_wait_us = ?wait.as_micros(),
+                    "workspace staged");
+                match result {
+                    Ok(version) => {
+                        let t = &version.timing;
+                        tracing::debug!(target: "hocket::timing", task = %id,
+                            marker_us = ?t.marker.as_micros(), scan_us = ?t.scan.as_micros(),
+                            preparation_us = ?t.preparation.as_micros(),
+                            quota_us = ?t.quota.as_micros(), tree_us = ?t.tree.as_micros(),
+                            sync_us = ?t.sync.as_micros(), writeback_files = t.writeback_files,
+                            scan_files = t.scan_files, helper_files = t.helper_files,
+                            "workspace snapshot stages");
+                        saved = Some(version);
+                    }
+                    Err(err) => failure = Some(err),
+                }
             }
         }
         leases.release_all();
@@ -966,18 +1032,28 @@ impl TaskScheduler {
         // Cleanup runs after publication without compute leases. A committed
         // success has a durable cleanup record until removal is acknowledged.
         if let Some(path) = checkout.filter(|_| !quarantine && self.check_storage().is_ok()) {
-            let store = self.inner.workspaces.clone().unwrap();
-            let _permit = store
-                .maintenance
-                .clone()
-                .acquire_owned()
-                .await
-                .expect("cleanup gate");
+            let permit = match cleanup {
+                Some(permit) => permit,
+                None => store
+                    .maintenance
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("cleanup gate"),
+            };
             let db = self.inner.database.clone().unwrap();
             let id = id.clone();
             let result = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let start = std::time::Instant::now();
                 store.cleanup(&path)?;
-                db.cleaned(&id)
+                let removed = start.elapsed();
+                db.cleaned(&id)?;
+                tracing::debug!(target: "hocket::timing", task = %id,
+                    cleanup_us = ?removed.as_micros(),
+                    ack_us = ?start.elapsed().saturating_sub(removed).as_micros(),
+                    "workspace retired");
+                Ok(())
             })
             .await
             .map_err(storage)

@@ -8,9 +8,11 @@ import os
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 
 from hocket import AsyncHocketClient
@@ -20,6 +22,9 @@ GO_COMMIT = "194de8fbfaf4c3ed54e1a3c1b14fc67a830b8d95"
 GO_TREE = "cde752c9cafd6314b74dbd489bc038bdedf674cb"
 TURNS = 5
 CLIENT, SAVED = "client", "workspace"
+SAVE_PHASES = ("marker_us", "scan_us", "preparation_us", "quota_us", "tree_us", "sync_us")
+COMMIT_PHASES = ("db_wait_us", "db_write_us", "db_commit_us")
+CHECKOUT_PHASES = ("checkout_us", "entries_us", "materialize_us", "setup_us")
 SOURCE = "".join(
     f"def gate{i}(used, limit): return used <= limit\n" for i in range(TURNS)
 )
@@ -165,6 +170,7 @@ def leg(arm, sessions=2, upstream=None, *, daemon_path=DAEMON):
                     raise TimeoutError("daemon startup")
                 rows, imports = asyncio.run(workload(root, "http://" + match[1], arm, base, sessions))
             finally:
+                shutdown = time.monotonic()
                 daemon.terminate()
                 try:
                     code = daemon.wait(timeout=20)
@@ -172,27 +178,73 @@ def leg(arm, sessions=2, upstream=None, *, daemon_path=DAEMON):
                     daemon.kill()
                     daemon.wait()
                     raise
-        elapsed = time.monotonic() - start
+        end = time.monotonic()
+        elapsed = end - start
         assert code == 0 and len(rows) == TURNS * sessions * 2
         assert not any(p.is_dir() and not p.name.startswith(".") for p in (root / "trees").iterdir())
+        # Check the durable acknowledgements independently, after the same
+        # termination-to-exit clock on both builds. Never trigger recovery.
+        with closing(sqlite3.connect((root / "tasks.db").as_uri() + "?mode=ro", uri=True)) as db:
+            pending = db.execute("SELECT count(*) FROM workspace_cleanup").fetchone()[0]
+            assert pending == 0, "workspace cleanup was deferred to restart"
         log = (root / "trace").read_text()
+        phases = "workspace snapshot stages" in log or "workspace terminal commit" in log
+        drain = re.findall(r"scheduler drained drain_us=(\d+)", log)
+        assert len(drain) <= 1
         for row in rows:
             tid = row["id"]
             for key in ("exit_ns", "queue_us"):
                 (value,) = re.findall(rf'task="?{tid}"? {key}=(\d+)', log)
                 row[key] = int(value)
+            waits = re.findall(rf'task="?{tid}"? overlay_wait_us=(\d+)', log)
+            if waits:
+                (wait,) = waits
+                row["overlay_wait_us"] = int(wait)
+            if drain and arm == SAVED:
+                if "workspace checkout stages" in log:
+                    pattern = " ".join(rf"{key}=(\d+)" for key in CHECKOUT_PHASES)
+                    (values,) = re.findall(rf'task="?{tid}"? {pattern}', log)
+                    row.update(zip(CHECKOUT_PHASES, map(int, values), strict=True))
+                ((remove, ack),) = re.findall(rf'task="?{tid}"? cleanup_us=(\d+) ack_us=(\d+)', log)
+                row.update(cleanup_us=int(remove), ack_us=int(ack))
+                saves = re.findall(rf'task="?{tid}"? save_us=(\d+) maintenance_wait_us=(\d+)', log)
+                if saves:
+                    ((save_us, wait_us),) = saves
+                    assert row["edit"]
+                    row.update(save_us=int(save_us), maintenance_wait_us=int(wait_us))
+                if phases:
+                    groups = (COMMIT_PHASES, SAVE_PHASES) if row["edit"] else (COMMIT_PHASES,)
+                    for fields in groups:
+                        pattern = " ".join(rf"{key}=(\d+)" for key in fields)
+                        (values,) = re.findall(rf'task="?{tid}"? {pattern}', log)
+                        row.update(zip(fields, map(int, values), strict=True))
+                    hints = re.findall(rf'task="?{tid}"? marker_us=\d+ .*?writeback_files=(\d+)', log)
+                    if hints:
+                        (submitted,) = hints
+                        assert row["edit"]
+                        row["writeback_files"] = int(submitted)
+                    if "workspace checkout stages" in log and row["edit"]:
+                        ((seen, helper),) = re.findall(
+                            rf'task="?{tid}"? marker_us=\d+ .*?scan_files=(\d+) helper_files=(\d+)', log)
+                        row.update(scan_files=int(seen), helper_files=int(helper))
             assert row["submitted_ns"] <= row["first_ns"] <= row["exit_ns"] <= row["terminal_ns"]
             assert row["terminal_ns"] <= row["before_persist_ns"] <= row["readable_ns"]
         retained = root / ("carry" if arm == CLIENT else "spaces")
         size = sum(p.stat().st_size for p in retained.rglob("*") if p.is_file())
         assert git("rev-parse", "HEAD") == base and not git("status", "--porcelain")
         return dict(arm=arm, seconds=elapsed, retained_bytes=size, tasks=rows,
-                    fixture=base, imports_ns=imports,
+                    fixture=base, imports_ns=imports, shutdown_s=end - shutdown,
+                    pending_cleanup=pending, drain_us=int(drain[0]) if drain else None,
+                    parallel_cleanups=log.count("workspace parallel cleanup"),
                     packed_blobs=list(map(int, re.findall(r"workspace packed blobs=(\d+)", log))),
                     packed_trees=list(map(int, re.findall(r"workspace packed blobs=\d+ trees=(\d+)", log))),
                     copied_entries=list(map(int, re.findall(r"workspace packed blobs=\d+ trees=\d+ copied=(\d+)", log))),
                     cloned_files=list(map(int, re.findall(r"workspace cloned cloned=(\d+)", log))),
                     reused_blobs=list(map(int, re.findall(r"workspace snapshot reused=(\d+)", log))),
+                    overlay_batches=[list(map(int, counts)) for counts in re.findall(
+                        r"workspace overlay batches single=(\d+) dual=(\d+) triple=(\d+) quad=(\d+)", log)],
+                    cache_hits=list(map(int, re.findall(r"workspace base cache hits=(\d+)", log))),
+                    cache_bytes=list(map(int, re.findall(r"workspace base cache hits=\d+ decoded=(\d+)", log))),
                     warnings=sum("WARN" in line for line in log.splitlines()))
 
 

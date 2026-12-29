@@ -31,6 +31,52 @@ impl SyncBatch {
         self.file(&File::open(path)?)
     }
 
+    /// Start writeback on a small group of loose objects before waiting on
+    /// any one of them. Always fsync the same descriptors, even on success.
+    pub(crate) fn objects(&self, paths: &[std::path::PathBuf]) -> io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        if paths.len() > 1 {
+            use nix::libc;
+            use std::os::fd::AsRawFd;
+            match paths.iter().map(File::open).collect::<io::Result<Vec<_>>>() {
+                Ok(files) => {
+                    let mut submitted = 0;
+                    for file in &files {
+                        // SAFETY: the descriptor is live, zero length means to EOF.
+                        let rc = unsafe {
+                            libc::sync_file_range(
+                                file.as_raw_fd(),
+                                0,
+                                0,
+                                libc::SYNC_FILE_RANGE_WRITE,
+                            )
+                        };
+                        if rc != 0 {
+                            let err = io::Error::last_os_error();
+                            match err.raw_os_error() {
+                                Some(
+                                    libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | libc::EPERM,
+                                ) => break,
+                                _ => return Err(err),
+                            }
+                        }
+                        submitted += 1;
+                    }
+                    for file in &files {
+                        self.file(file)?;
+                    }
+                    return Ok(submitted);
+                }
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => (),
+                Err(e) => return Err(e),
+            }
+        }
+        for path in paths {
+            self.path(path)?;
+        }
+        Ok(0)
+    }
+
     pub(crate) fn tree(&self, root: &Path) -> io::Result<()> {
         for entry in std::fs::read_dir(root)? {
             let entry = entry?;

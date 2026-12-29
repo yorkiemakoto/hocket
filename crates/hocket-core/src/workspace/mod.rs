@@ -3,6 +3,8 @@
 pub(crate) mod catalog;
 mod cow;
 mod objects;
+#[cfg(target_os = "linux")]
+mod retire;
 pub(crate) use objects::Baseline;
 
 use std::collections::BTreeMap;
@@ -87,6 +89,19 @@ pub(crate) type Charges = BTreeMap<gix::ObjectId, u64>;
 pub(crate) struct Staged {
     pub checkpoint: Checkpoint,
     pub added: Charges,
+    pub timing: SaveTiming,
+}
+
+pub(crate) struct SaveTiming {
+    pub marker: Duration,
+    pub scan: Duration,
+    pub preparation: Duration,
+    pub quota: Duration,
+    pub tree: Duration,
+    pub sync: Duration,
+    pub writeback_files: usize,
+    pub scan_files: usize,
+    pub helper_files: usize,
 }
 
 impl WorkspaceTask {
@@ -134,6 +149,35 @@ fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
+const MAINTENANCE_SLOTS: usize = 2;
+
+// A helper can still be removing its last subtree after a foreground
+// checkout starts. Keep it visible until it actually returns.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct OverlayPressure {
+    foreground: std::sync::atomic::AtomicUsize,
+    cleanup_helpers: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct OverlayActivity<'a>(&'a std::sync::atomic::AtomicUsize);
+
+#[cfg(any(target_os = "linux", test))]
+impl<'a> OverlayActivity<'a> {
+    fn new(count: &'a std::sync::atomic::AtomicUsize) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Drop for OverlayActivity<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub(crate) struct Store {
     config: WorkspaceConfig,
     token: String,
@@ -143,6 +187,10 @@ pub(crate) struct Store {
     tasks: PlainWorktreeBackend,
     checkout_fs: gix::fs::Capabilities,
     clone_checkouts: bool,
+    #[cfg(target_os = "linux")]
+    cache: objects::cache::Cache,
+    #[cfg(target_os = "linux")]
+    overlay_pressure: Option<OverlayPressure>,
     // Short catalog operations use SQLite. Only diff/creation/removal need
     // this extra fence across filesystem operations. Admitted tasks have SQL pins.
     lifecycle: RwLock<()>,
@@ -205,12 +253,21 @@ impl Store {
             token,
             _lock: guard,
             verifying: std::sync::Mutex::new(()),
+            #[cfg(target_os = "linux")]
+            cache: Default::default(),
+            #[cfg(target_os = "linux")]
+            overlay_pressure: {
+                use nix::sys::statfs::{statfs, OVERLAYFS_SUPER_MAGIC};
+                statfs(&scheduler.worktrees_root)
+                    .is_ok_and(|fs| fs.filesystem_type() == OVERLAYFS_SUPER_MAGIC)
+                    .then(Default::default)
+            },
             clone_checkouts: cow::supported(&root, &scheduler.worktrees_root)?,
             roots: PlainWorktreeBackend::new(root)?,
             tasks: PlainWorktreeBackend::new(&scheduler.worktrees_root)?,
             checkout_fs: gix::fs::Capabilities::probe_dir(&scheduler.worktrees_root),
             lifecycle: RwLock::new(()),
-            maintenance: Arc::new(tokio::sync::Semaphore::new(2)),
+            maintenance: Arc::new(tokio::sync::Semaphore::new(MAINTENANCE_SLOTS)),
         })
     }
 
@@ -233,19 +290,46 @@ impl Store {
         self.expire(db)?;
         let _guard = self.lifecycle.write().map_err(storage)?;
         db.check_count(self.config.max_workspaces)?;
+        let (source, commit) = objects::resolve(&repo, base_ref, &self.config.root)?;
+        self.create_locked(db, &source, commit, None)
+    }
+
+    pub(crate) fn fork(&self, db: &Database, id: &str, revision: &str) -> Result<Workspace> {
+        self.expire(db)?;
+        // Hold the same lifecycle guard as creation and retirement until the
+        // new base reference is committed. A writer may publish a newer head,
+        // but cannot mutate the selected tree.
+        let _guard = self.lifecycle.write().map_err(storage)?;
+        let (parent, tree) = db.revision(id, revision, false)?;
+        db.check_count(self.config.max_workspaces)?;
+        let (dir, _) = self.paths(db, &parent)?;
+        let source = objects::open_store(&dir.join("store.git"))?;
+        self.create_locked(db, &source, objects::oid(&parent.base)?, Some(&tree))
+    }
+
+    fn create_locked(
+        &self,
+        db: &Database,
+        source: &gix::Repository,
+        commit: gix::ObjectId,
+        selected: Option<&str>,
+    ) -> Result<Workspace> {
         let id = Uuid::new_v4().to_string();
-        let dir = self.roots.create(&repo, base_ref, &id)?;
+        let repo = source.git_dir();
+        let base_ref = commit.to_string();
+        let dir = self.roots.create(repo, &base_ref, &id)?;
         let mut provisional = None;
         let result = (|| {
-            let (source, commit) = objects::resolve(&repo, base_ref, &self.config.root)?;
-            let base = match db.shared_base(&commit.to_string())? {
+            let base = match db.shared_base(&base_ref)? {
                 Some(found) => found,
                 None => {
                     let key = Uuid::new_v4().to_string();
-                    let path = self.roots.create(&repo, base_ref, &key)?;
+                    let path = self.roots.create(repo, &base_ref, &key)?;
                     provisional = Some(path.clone());
+                    // This also upgrades a fork from a standalone v2 store
+                    // using its own pinned commit, without the original repo.
                     let base = objects::import(
-                        &source,
+                        source,
                         commit,
                         &path,
                         key,
@@ -260,17 +344,24 @@ impl Store {
                 return Err(Error::WorkspaceLimit("workspace base byte limit".into()));
             }
             let head = Uuid::new_v4().to_string();
-            objects::attach(&dir, &self.dir(&base.id)?, &base, &head)?;
+            let (tree, added) = objects::attach(
+                &dir,
+                &self.dir(&base.id)?,
+                &base,
+                &head,
+                selected.map(|tree| (source, tree)),
+                self.config.max_bytes,
+            )?;
             self.roots.sync_owned_tree(&dir)?;
             let ws = Workspace {
                 id,
                 base: base.commit.clone(),
                 head,
-                retained_bytes: base.bytes,
+                retained_bytes: base.bytes + added.values().sum::<u64>(),
                 expires_at_ms: (u128::from(now_ms()) + self.config.ttl.as_millis())
                     .min(i64::MAX as u128) as u64,
             };
-            db.create_workspace(&ws, &base)?;
+            db.create_workspace(&ws, &base, &tree, &added)?;
             Ok(ws)
         })();
         // A failed commit may have reached disk. Reconcile both roots at startup.
@@ -316,7 +407,10 @@ impl Store {
         }
         if let Some(base) = unused {
             check_id(&base)?;
-            self.roots.retire(&self.config.root.join(base))?;
+            let path = self.config.root.join(base);
+            #[cfg(target_os = "linux")]
+            self.cache.retire(&path);
+            self.roots.retire(&path)?;
         }
         Ok(())
     }
@@ -335,21 +429,19 @@ impl Store {
         task: &str,
         input: &Binding,
     ) -> Result<(PathBuf, Option<Baseline>)> {
+        let start = std::time::Instant::now();
         let (ws, tree) = db.revision(&input.id, &input.revision, true)?;
         let (dir, base) = self.paths(db, &ws)?;
         let checkout = self.tasks.create(&dir, &ws.base, task)?;
         let repo = checkout.join("repo");
-        match objects::checkout(
-            &dir,
-            &ws,
-            &tree,
-            &repo,
-            self.checkout_fs,
-            self.clone_checkouts
-                .then(|| base.as_deref().unwrap_or(&dir)),
-            input.save,
-        ) {
-            Ok(baseline) => Ok((repo, baseline)),
+        match objects::checkout(&dir, &ws, &tree, &repo, self, base.as_deref(), input.save) {
+            Ok(ready) => {
+                tracing::debug!(target:"hocket::timing", task = %task,
+                    checkout_us = ?start.elapsed().as_micros(), entries_us = ?ready.entries.as_micros(),
+                    materialize_us = ?ready.materialize.as_micros(), setup_us = ?ready.setup.as_micros(),
+                    "workspace checkout stages");
+                Ok((repo, ready.baseline))
+            }
             Err(e) => {
                 self.tasks.retire(&checkout)?;
                 Err(e)
@@ -360,24 +452,57 @@ impl Store {
     pub(crate) fn stage(
         &self,
         db: &Database,
+        task: &str,
         input: &Binding,
         path: &Path,
         baseline: Baseline,
     ) -> Result<Staged> {
+        #[cfg(target_os = "linux")]
+        let _save = self
+            .overlay_pressure
+            .as_ref()
+            .filter(|_| baseline.large())
+            .map(|pressure| OverlayActivity::new(&pressure.foreground));
         self.tasks
             .verify(path.parent().ok_or_else(|| invalid("invalid checkout"))?)?;
         let (ws, tree) = db.revision(&input.id, &input.revision, true)?;
         let (dir, base) = self.paths(db, &ws)?;
-        self.reconcile_save(db, &ws.id, &dir)?;
-        let quota = objects::Quota::new(db, &ws, self.config.max_bytes, base.as_deref())?;
-        objects::snapshot(&dir, &tree, path, &input.include_new, quota, baseline)
+        let (revision, abandoned) = db.reserved_save(task, input)?;
+        self.reconcile_save(db, &ws.id, &dir, abandoned.then_some(revision.as_str()))?;
+        let context = objects::SaveContext::new(db, &ws, self, base.as_deref())?;
+        objects::snapshot(
+            &dir,
+            &tree,
+            path,
+            &input.include_new,
+            context,
+            baseline,
+            revision,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn take_idle_cache(&self) -> Option<impl Send + 'static> {
+        self.cache.take_idle()
+    }
+
+    pub(crate) fn overlay_task_root(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.overlay_pressure.is_some();
+        #[cfg(not(target_os = "linux"))]
+        false
     }
 
     pub(crate) fn cleanup(&self, checkout: &Path) -> Result<()> {
-        self.tasks.retire(
-            checkout
-                .parent()
-                .ok_or_else(|| invalid("invalid checkout"))?,
-        )
+        let root = checkout
+            .parent()
+            .ok_or_else(|| invalid("invalid checkout"))?;
+        #[cfg(target_os = "linux")]
+        if let Some(pressure) = &self.overlay_pressure {
+            return self
+                .tasks
+                .retire_with(root, |dir| retire::prune(dir, pressure));
+        }
+        self.tasks.retire(root)
     }
 }

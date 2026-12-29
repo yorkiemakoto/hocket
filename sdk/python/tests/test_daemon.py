@@ -107,6 +107,7 @@ class WorkspaceTests(DaemonCase):
         self.assertIn(b"new file mode", output)
         self.assertIn(b"deleted file mode", output)
         self.assertIn(b"Verified revision", output)
+        self.assertIn(b"Forked workspace", output)
 
 
 class DaemonTests(DaemonCase):
