@@ -107,11 +107,16 @@ directory stay out of the snapshot.
 
 On Linux, a base with at least 1,024 distinct file blobs uses one
 self-contained Git pack for those blobs and their directory trees.
-Hocket reuses compressed entries that already contain a complete object.
-It expands deltas and compresses them independently so the new pack needs
-no external base. The importer checks the resulting index against the
-source IDs before publishing the base. Private snapshots still write loose objects. Existing workspaces
-need no conversion.
+Up to four workers prepare entries in parallel. They reuse complete
+compressed objects and expand deltas so the new pack needs no external
+base. A single writer records the offsets and checksums while streaming
+each entry to disk. This saves a separate pass to decompress the pack
+and find object boundaries.
+
+Before publishing the base, Hocket verifies the pack checksum, recomputes
+object IDs from the written data, checks the index against the requested
+IDs and rebuilds the root tree. Both pack files are read-only. Private
+snapshots still write loose objects. Existing workspaces need no conversion.
 
 When the storage and task roots support file cloning, Hocket can also build
 a shared, uncompressed copy of the imported tree. On APFS it clones that

@@ -961,6 +961,31 @@ async fn packed_linux_base_keeps_private_edits_and_rejects_missing_data() {
     git(root, &["add", "loose"]);
     git(root, &["commit", "-qm", "mixed packed and loose objects"]);
     let d = Daemon::with_flags(root, None, FLAGS).await;
+    // A valid zlib stream of the right size under the wrong object name
+    // must not publish a base. Retry the same commit after restoring it.
+    let loose_path = |id: String| src.join(".git/objects").join(&id[..2]).join(&id[2..]);
+    let original = loose_path(git(root, &["rev-parse", "HEAD:loose"]));
+    fs::write(src.join("other"), "fake imported\n").unwrap();
+    let wrong = loose_path(git(root, &["hash-object", "-w", "other"]));
+    let saved = root.join("original");
+    fs::rename(&original, &saved).unwrap();
+    fs::rename(wrong, &original).unwrap();
+    let failure = d
+        .request(
+            "",
+            Some(&json!({"repo":"source","base_ref":"HEAD"})),
+            "",
+            500,
+        )
+        .await;
+    assert!(
+        failure["detail"]
+            .as_str()
+            .unwrap()
+            .contains("damaged source object"),
+        "{failure}"
+    );
+    fs::rename(saved, original).unwrap();
     let (a, rev) = d.create().await;
     let (b, old) = d.create().await;
     let base = base_dir(root, &a);
@@ -975,6 +1000,9 @@ async fn packed_linux_base_keeps_private_edits_and_rejects_missing_data() {
         .map(|e| e.unwrap().path())
         .collect();
     assert_eq!(packs.len(), 2);
+    assert!(packs
+        .iter()
+        .all(|p| p.metadata().unwrap().permissions().readonly()));
     let index = packs
         .iter()
         .find(|p| p.extension().unwrap() == "idx")

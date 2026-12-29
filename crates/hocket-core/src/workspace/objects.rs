@@ -211,105 +211,10 @@ pub(super) fn resolve(
     Ok((src, base))
 }
 
-// A large Linux import otherwise has to create and fsync thousands of loose
-// objects. Stream each distinct blob and tree into a self-contained Git pack.
-// Only the original base is immutable. Snapshots keep using loose objects.
 #[cfg(target_os = "linux")]
-fn pack_base(
-    src: &Repository,
-    bare: &Path,
-    ids: &BTreeSet<ObjectId>,
-    trees: &BTreeSet<ObjectId>,
-) -> Result<Repository> {
-    use gix_pack::{self as pack, data::output, Find as _, FindExt as _};
-    use std::io::{BufReader, BufWriter};
-    use std::sync::atomic::AtomicBool;
-
-    let (read, write) = std::io::pipe()?;
-    let hash = src.object_hash();
-    let mut source = src.objects.clone().into_inner();
-    // Locations returned by find() must stay valid until the bytes are copied.
-    source.prevent_pack_unload();
-    let copied = std::thread::scope(|scope| -> Result<usize> {
-        // A pipe keeps the resident data bounded even for a large repository.
-        let writer =
-            std::thread::Builder::new().spawn_scoped(scope, move || -> Result<usize> {
-                let mut buf = Vec::new();
-                let mut copied = 0;
-                let blobs = ids.iter().map(|&id| (id, gix::objs::Kind::Blob));
-                let dirs = trees.iter().map(|&id| (id, gix::objs::Kind::Tree));
-                let entries = blobs.chain(dirs).map(|(id, kind)| {
-                    let (data, location) = source.find(&id, &mut buf)?;
-                    if data.kind != kind {
-                        gix::error::bail!("unexpected Git object kind for {id}");
-                    }
-                    let count = output::Count::from_data(id, location);
-                    // Copy only complete, independent entries. Passing no possible
-                    // bases forces deltas to take the same path as loose objects.
-                    let stored = count
-                        .entry_pack_location
-                        .as_ref()
-                        .and_then(|loc| source.entry_by_location(loc))
-                        .and_then(|raw| {
-                            output::Entry::from_pack_entry(
-                                raw,
-                                &count,
-                                &[],
-                                0,
-                                None::<fn(u32, u64) -> gix::Result<Option<ObjectId>>>,
-                                Default::default(),
-                            )
-                        });
-                    if let Some(entry) = stored {
-                        copied += 1;
-                        return entry.map(|e| vec![e]);
-                    }
-                    output::Entry::from_data(&count, &data, gix::zlib::Compression::BEST_SPEED)
-                        .map(|e| vec![e])
-                });
-                let pack = output::bytes::FromEntriesIter::new(
-                    entries,
-                    BufWriter::new(write),
-                    (ids.len() + trees.len()) as u32,
-                    Default::default(),
-                    hash,
-                );
-                for entry in pack {
-                    entry.map_err(git_error)?;
-                }
-                Ok(copied)
-            })?;
-        // Drop the reader before joining, including on index or disk errors.
-        let result = pack::Bundle::write_to_directory(
-            &mut BufReader::new(read),
-            Some(&bare.join("objects/pack")),
-            &mut gix::progress::Discard,
-            &AtomicBool::new(false),
-            None::<&gix::OdbHandle>,
-            hash,
-            pack::bundle::write::Options {
-                thread_limit: Some(2),
-                ..Default::default()
-            },
-        );
-        let copied = writer
-            .join()
-            .map_err(|_| git_error("workspace pack writer panicked"))??;
-        let bundle = result.map_err(git_error)?;
-        if let Some(keep) = bundle.keep_path {
-            fs::remove_file(keep)?;
-        }
-        Ok(copied)
-    })?;
-    // The index is computed from the bytes we received. An object read from
-    // a damaged source must not be published under its expected name.
-    let store = open_store(bare)?;
-    if ids.iter().chain(trees).any(|&id| !store.has_object(id)) {
-        return Err(git_error("damaged source object"));
-    }
-    tracing::debug!(target: "hocket::timing", blobs = ids.len(), trees = trees.len(), copied, "workspace packed");
-    Ok(store)
-}
+use pack::pack_base;
+#[cfg(target_os = "linux")]
+mod pack;
 
 // On Linux each reflink needs two opens and an ioctl. On trees with
 // many small files, read the blobs directly instead of retaining a second
