@@ -21,6 +21,18 @@ struct Args {
     /// Persist tasks and retry keys in this single-owner SQLite file.
     #[arg(long, value_name = "PATH")]
     database: Option<PathBuf>,
+    /// Enable persistent Git workspaces in a dedicated private directory.
+    #[arg(long, value_name = "PATH", requires = "database")]
+    workspaces_root: Option<PathBuf>,
+    /// Maximum number of retained workspaces.
+    #[arg(long, default_value_t = 128)]
+    max_workspaces: usize,
+    /// Limit on distinct blob bytes per workspace and logical bytes per revision.
+    #[arg(long, default_value_t = 1_073_741_824)]
+    workspace_max_bytes: u64,
+    /// Lifetime of a workspace, measured from creation.
+    #[arg(long, default_value_t = 86_400)]
+    workspace_ttl_secs: u64,
     /// Directory that holds one worktree per task.
     #[arg(long, default_value = ".hocket/worktrees")]
     worktrees_root: PathBuf,
@@ -96,8 +108,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let signal = shutdown_signal()?;
     let listener = tokio::net::TcpListener::bind(args.addr).await?;
     let addr = listener.local_addr()?;
+    let spaces = args
+        .workspaces_root
+        .map(|root| hocket_core::workspace::WorkspaceConfig {
+            root,
+            max_workspaces: args.max_workspaces,
+            max_bytes: args.workspace_max_bytes,
+            ttl: Duration::from_secs(args.workspace_ttl_secs),
+        });
     let scheduler = match args.database {
-        Some(path) => TaskScheduler::start_durable(config, backends, path).await?,
+        Some(path) => TaskScheduler::start_with_workspaces(config, backends, path, spaces).await?,
         None => TaskScheduler::start(config, backends),
     };
     let state = AppState::new(scheduler.clone()).with_mcp(args.enable_mcp);
@@ -230,6 +250,10 @@ mod tests {
         Args {
             addr: "127.0.0.1:8787".parse().expect("address"),
             database: None,
+            workspaces_root: None,
+            max_workspaces: 128,
+            workspace_max_bytes: 1024,
+            workspace_ttl_secs: 3600,
             worktrees_root: PathBuf::from("worktrees"),
             outputs_root: PathBuf::from("outputs"),
             cpu_slots: 1,

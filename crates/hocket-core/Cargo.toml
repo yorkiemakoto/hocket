@@ -16,7 +16,7 @@ http-llm = []
 async-trait = "0.1.92"
 futures-util = "0.3"
 gix = { version = "0.91", features = ["worktree-mutation", "sha256"] }
-nix = { version = "0.32.0", features = ["signal", "process"] }
+nix = { version = "0.32.0", features = ["signal", "process", "fs"] }
 regex = "1"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "fallible_uint"] }
 same-file = "1.0.6"

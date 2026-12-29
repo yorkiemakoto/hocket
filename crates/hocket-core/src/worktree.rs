@@ -156,7 +156,7 @@ fn invalid_revision(base_ref: &str) -> HocketError {
     HocketError::InvalidSpec(format!("base_ref {base_ref} must resolve to one commit"))
 }
 
-fn gix_options() -> gix::open::Options {
+pub(crate) fn gix_options() -> gix::open::Options {
     // The daemon can itself be launched from a Git hook. Open the requested
     // repository independently of that hook's worktree, index and namespace.
     let mut permissions = gix::open::Permissions::default();
@@ -469,7 +469,7 @@ impl GixBackend {
         })
     }
 
-    fn resolve(
+    pub(crate) fn resolve(
         repo: &Path,
         base_ref: &str,
         options: gix::open::Options,
@@ -900,6 +900,53 @@ pub struct PlainWorktreeBackend {
 }
 
 impl PlainWorktreeBackend {
+    // Move an owned checkout out of its live name before recursive removal.
+    // On restart a partially erased directory can have lost its marker.
+    // Preserve that residue rather than guessing, or blocking the daemon.
+    pub(crate) fn retire(&self, path: &Path) -> Result<()> {
+        let reservation = Reservation::acquire(&self.root, path)?;
+        let trash = path.with_extension("retiring");
+        validate_path(&self.root, &trash)?;
+        if path.try_exists()? {
+            if trash.try_exists()? {
+                return Err(HocketError::WorktreeOwnership(
+                    "retirement destination occupied".into(),
+                ));
+            }
+            let checkout = same_file::Handle::from_path(path)?;
+            reservation.verify(path, &checkout)?;
+            reservation.check_checkout(&checkout)?;
+            fs::rename(path, &trash)?;
+        }
+        if trash.try_exists()? {
+            let checkout = same_file::Handle::from_path(&trash)?;
+            reservation.verify(&trash, &checkout)?;
+            remove_directory(&self.root, &trash)?;
+        }
+        reservation.removed();
+        Ok(())
+    }
+
+    // A retained object store also needs both ownership records after a
+    // restart. Keep this durability cost off the disposable checkout path.
+    pub(crate) fn sync_owned_tree(&self, path: &Path) -> Result<()> {
+        self.verify(path)?;
+        let owners = self.root.join(STATE_DIR);
+        let batch = crate::durability::SyncBatch::new(&self.root)?;
+        batch.path(owners.join(path.file_name().expect("verified name")))?;
+        batch.path(owners)?;
+        batch.tree(path)?;
+        batch.finish()?;
+        Ok(())
+    }
+
+    pub(crate) fn verify(&self, path: &Path) -> Result<()> {
+        let reservation = Reservation::acquire(&self.root, path)?;
+        let checkout = same_file::Handle::from_path(path)?;
+        reservation.verify(path, &checkout)?;
+        reservation.check_checkout(&checkout)
+    }
+
     /// Create directories below the given root.
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
         Ok(Self {

@@ -7,6 +7,16 @@ HTTP and MCP share one trust domain and one retry-key namespace.
 
 ## Known limitations
 
+### Persistent workspaces
+
+[Workspace revisions](workspaces.md#what-survives) retain regular files on
+one trusted host. Use foreground commands only. A process that leaves its
+group can outlive the task and keep writing. The [byte limits](workspaces.md#storage-limits)
+exclude temporary files, caches and metadata. Budget disk space separately.
+Workspaces sharing a base also share its failure domain. Keep commands away
+from the daemon's files. Anyone with daemon access can inspect and delete
+retained workspaces.
+
 ### Host access
 
 - **No process isolation or resource limits.** The default `NoopBackend` does

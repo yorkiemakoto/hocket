@@ -237,6 +237,15 @@ The SDK includes a `py.typed` marker.
 | `await client.cancel_task(task_id)` | The cancelled task. Cancelling a terminal task returns HTTP 409. |
 | `async with client.stream_task_events(task_id) as events` | Iterate with `async for` to receive the current task and subsequent snapshots through `completed`, `failed` or `cancelled`. |
 | `await client.get_task_log(task_id, "stderr")` | Text from `stdout` (default), `stderr` or `llm`. Unavailable logs return HTTP 404. |
+| `await client.create_workspace(repo, base_ref="HEAD")` | `Workspace` with a pinned commit and initial head. |
+| `await client.get_workspace(workspace_id)` | Current head, expiry and retained bytes. |
+| `await client.create_workspace_task(workspace_id, spec, idempotency_key=key)` | Submit a `WorkspaceTask` with `revision` and `commands`. Optionally set `save` and `include_new`. |
+| `await client.get_workspace_diff(workspace_id, revision)` | Text diff against the imported commit. |
+| `await client.delete_workspace(workspace_id)` | Retire the workspace. In-use workspaces return HTTP 409. |
+
+Run the [workspace example](examples/workspace.py) with a [workspace-enabled daemon](../../docs/workspaces.md#try-it-locally).
+After a successful save, pass `task["workspace"]["saved"]["revision"]` to
+the next task to test exactly the files you reviewed.
 
 Keep the loop inside the stream's `async with` block. Exiting the block
 closes the response even after `break`, an exception or asyncio cancellation.

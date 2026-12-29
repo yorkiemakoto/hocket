@@ -1,0 +1,383 @@
+//! Durable, opt-in Git snapshots. The SQLite catalog owns visibility. A checkout
+//! is disposable and never points back to the user's working directory.
+pub(crate) mod catalog;
+mod cow;
+mod objects;
+pub(crate) use objects::Baseline;
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::database::{storage, Database};
+use crate::model::now_ms;
+use crate::{
+    HocketError as Error, PlainWorktreeBackend, Result, SchedulerConfig, TaskSpec, WorktreeBackend,
+};
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceConfig {
+    pub root: PathBuf,
+    pub max_workspaces: usize,
+    /// Maximum distinct blob bytes in one history and logical bytes in one checkout.
+    pub max_bytes: u64,
+    pub ttl: Duration,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Workspace {
+    pub id: String,
+    pub base: String,
+    pub head: String,
+    pub expires_at_ms: u64,
+    /// Distinct uncompressed blob bytes across this workspace’s retained history.
+    pub retained_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceTask {
+    pub revision: String,
+    pub commands: Vec<String>,
+    #[serde(default)]
+    pub save: bool,
+    #[serde(default)]
+    pub include_new: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Binding {
+    pub id: String,
+    pub revision: String,
+    pub save: bool,
+    pub include_new: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<Checkpoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub revision: String,
+    pub tree: String,
+    /// Full logical checkout size, independent of incremental quota charges.
+    pub bytes: u64,
+    pub omitted_files: usize,
+}
+
+// Immutable after import. Every workspace owns its own refs and writable
+// object directory. Only the pinned base and its disposable seed are shared.
+struct SharedBase {
+    id: String,
+    commit: String,
+    tree: String,
+    bytes: u64,
+    logical: u64,
+}
+
+pub(crate) type Charges = BTreeMap<gix::ObjectId, u64>;
+
+// Keep bookkeeping out of the public task record and its serialized form.
+pub(crate) struct Staged {
+    pub checkpoint: Checkpoint,
+    pub added: Charges,
+}
+
+impl WorkspaceTask {
+    pub(crate) fn into_task(self, id: &str) -> Result<(TaskSpec, Binding)> {
+        check_id(id)?;
+        check_id(&self.revision)?;
+        if !self.save && !self.include_new.is_empty() {
+            return Err(invalid("include_new requires save=true"));
+        }
+        if self.include_new.len() > 128 {
+            return Err(invalid("at most 128 additional files per save"));
+        }
+        for path in &self.include_new {
+            objects::check_path(path)?;
+        }
+        // Never expose the private backing store as a task source.
+        let mut spec = TaskSpec::new(format!("workspace:{id}"), &self.revision);
+        spec.commands = self.commands;
+        Ok((
+            spec,
+            Binding {
+                id: id.into(),
+                revision: self.revision,
+                save: self.save,
+                include_new: self.include_new,
+                saved: None,
+            },
+        ))
+    }
+}
+
+fn invalid(message: &str) -> Error {
+    Error::InvalidSpec(message.into())
+}
+
+fn check_id(id: &str) -> Result<()> {
+    if Uuid::parse_str(id).is_ok_and(|v| v.to_string() == id) {
+        Ok(())
+    } else {
+        Err(Error::MissingWorkspace)
+    }
+}
+
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+pub(crate) struct Store {
+    config: WorkspaceConfig,
+    token: String,
+    _lock: File,
+    verifying: std::sync::Mutex<()>,
+    roots: PlainWorktreeBackend,
+    tasks: PlainWorktreeBackend,
+    checkout_fs: gix::fs::Capabilities,
+    clone_checkouts: bool,
+    // Short catalog operations use SQLite. Only diff/creation/removal need
+    // this extra fence across filesystem operations. Admitted tasks have SQL pins.
+    lifecycle: RwLock<()>,
+    pub(crate) maintenance: Arc<tokio::sync::Semaphore>,
+}
+
+impl Store {
+    pub(crate) fn open(
+        mut config: WorkspaceConfig,
+        scheduler: &SchedulerConfig,
+        database: &Path,
+    ) -> Result<Self> {
+        if config.max_workspaces == 0 || config.max_bytes == 0 || config.ttl.is_zero() {
+            return Err(invalid("workspace limits must be positive"));
+        }
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&config.root)?;
+        let root = config.root.canonicalize()?;
+        let db = std::path::absolute(database)?;
+        let db_dir = db
+            .parent()
+            .ok_or_else(|| invalid("invalid database path"))?
+            .canonicalize()?;
+        if overlaps(&root, &scheduler.worktrees_root.canonicalize()?)
+            || overlaps(&root, &scheduler.outputs_root.canonicalize()?)
+            || db_dir.starts_with(&root)
+            || database.canonicalize().is_ok_and(|p| p.starts_with(&root))
+            || root.as_os_str().as_encoded_bytes().contains(&b'\n')
+            || root.to_str().is_none()
+            || fs::metadata(&root)?.permissions().mode() & 0o077 != 0
+        {
+            return Err(invalid("workspace root must be private (0700) and separate from outputs, worktrees and the database"));
+        }
+        let marker = root.join(".hocket-workspaces");
+        if !marker.try_exists()? {
+            if fs::read_dir(&root)?.next().is_some() {
+                return Err(invalid("a new workspace root must be empty"));
+            }
+            let mut f = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&marker)?;
+            f.write_all(Uuid::new_v4().to_string().as_bytes())?;
+            f.sync_all()?;
+            File::open(&root)?.sync_all()?;
+        }
+        if !marker.symlink_metadata()?.is_file() {
+            return Err(invalid("invalid workspace root marker"));
+        }
+        let guard = File::open(&marker)?;
+        guard.try_lock().map_err(storage)?;
+        let token = fs::read_to_string(marker)?;
+        check_id(&token)?;
+        config.root = root.clone();
+        Ok(Self {
+            config,
+            token,
+            _lock: guard,
+            verifying: std::sync::Mutex::new(()),
+            clone_checkouts: cow::supported(&root, &scheduler.worktrees_root)?,
+            roots: PlainWorktreeBackend::new(root)?,
+            tasks: PlainWorktreeBackend::new(&scheduler.worktrees_root)?,
+            checkout_fs: gix::fs::Capabilities::probe_dir(&scheduler.worktrees_root),
+            lifecycle: RwLock::new(()),
+            maintenance: Arc::new(tokio::sync::Semaphore::new(2)),
+        })
+    }
+
+    fn dir(&self, id: &str) -> Result<PathBuf> {
+        check_id(id)?;
+        let dir = self.config.root.join(id);
+        let _guard = crate::lock(&self.verifying);
+        self.roots.verify(&dir)?;
+        Ok(dir)
+    }
+
+    pub(crate) fn create(&self, db: &Database, repo: &Path, base_ref: &str) -> Result<Workspace> {
+        TaskSpec::new(repo, base_ref).validate()?;
+        let repo = repo
+            .canonicalize()
+            .map_err(|_| invalid("cannot open repository"))?;
+        if overlaps(&repo, &self.config.root) {
+            return Err(invalid("workspace root and repository must be disjoint"));
+        }
+        self.expire(db)?;
+        let _guard = self.lifecycle.write().map_err(storage)?;
+        db.check_count(self.config.max_workspaces)?;
+        let id = Uuid::new_v4().to_string();
+        let dir = self.roots.create(&repo, base_ref, &id)?;
+        let mut provisional = None;
+        let result = (|| {
+            let (source, commit) = objects::resolve(&repo, base_ref, &self.config.root)?;
+            let base = match db.shared_base(&commit.to_string())? {
+                Some(found) => found,
+                None => {
+                    let key = Uuid::new_v4().to_string();
+                    let path = self.roots.create(&repo, base_ref, &key)?;
+                    provisional = Some(path.clone());
+                    let base = objects::import(
+                        &source,
+                        commit,
+                        &path,
+                        key,
+                        self.config.max_bytes,
+                        self.clone_checkouts,
+                    )?;
+                    self.roots.sync_owned_tree(&path)?;
+                    base
+                }
+            };
+            if base.logical > self.config.max_bytes {
+                return Err(Error::WorkspaceLimit("workspace base byte limit".into()));
+            }
+            let head = Uuid::new_v4().to_string();
+            objects::attach(&dir, &self.dir(&base.id)?, &base, &head)?;
+            self.roots.sync_owned_tree(&dir)?;
+            let ws = Workspace {
+                id,
+                base: base.commit.clone(),
+                head,
+                retained_bytes: base.bytes,
+                expires_at_ms: (u128::from(now_ms()) + self.config.ttl.as_millis())
+                    .min(i64::MAX as u128) as u64,
+            };
+            db.create_workspace(&ws, &base)?;
+            Ok(ws)
+        })();
+        // A failed commit may have reached disk. Reconcile both roots at startup.
+        if result
+            .as_ref()
+            .is_err_and(|e| !matches!(e, Error::Storage(_)))
+        {
+            self.roots.retire(&dir)?;
+            if let Some(path) = provisional {
+                self.roots.retire(&path)?;
+            }
+        }
+        result
+    }
+
+    // A workspace admitted before schema v3 has a self-contained Git store.
+    fn paths(&self, db: &Database, ws: &Workspace) -> Result<(PathBuf, Option<PathBuf>)> {
+        let dir = self.dir(&ws.id)?;
+        let base = db.base_id(&ws.id)?.map(|id| self.dir(&id)).transpose()?;
+        if let Some(path) = &base {
+            objects::check_alternate(path, None)?;
+        }
+        objects::check_alternate(&dir, base.as_deref())?;
+        Ok((dir, base))
+    }
+
+    pub(crate) fn diff(&self, db: &Database, id: &str, revision: &str) -> Result<String> {
+        let _guard = self.lifecycle.read().map_err(storage)?;
+        let (ws, tree) = db.revision(id, revision, false)?;
+        let (dir, _) = self.paths(db, &ws)?;
+        objects::diff(&dir, &ws.base, &tree)
+    }
+
+    pub(crate) fn remove(&self, db: &Database, id: &str) -> Result<()> {
+        let _guard = self.lifecycle.write().map_err(storage)?;
+        self.retire(db, id, false)
+    }
+
+    fn retire(&self, db: &Database, id: &str, expiry: bool) -> Result<()> {
+        let (removed, unused) = db.retire(id, expiry)?;
+        if removed {
+            self.roots.retire(&self.config.root.join(id))?;
+        }
+        if let Some(base) = unused {
+            check_id(&base)?;
+            self.roots.retire(&self.config.root.join(base))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn expire(&self, db: &Database) -> Result<()> {
+        let _guard = self.lifecycle.write().map_err(storage)?;
+        for id in db.expired()? {
+            self.retire(db, &id, true)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore(
+        &self,
+        db: &Database,
+        task: &str,
+        input: &Binding,
+    ) -> Result<(PathBuf, Option<Baseline>)> {
+        let (ws, tree) = db.revision(&input.id, &input.revision, true)?;
+        let (dir, base) = self.paths(db, &ws)?;
+        let checkout = self.tasks.create(&dir, &ws.base, task)?;
+        let repo = checkout.join("repo");
+        match objects::checkout(
+            &dir,
+            &ws.base,
+            &tree,
+            &repo,
+            self.checkout_fs,
+            self.clone_checkouts
+                .then(|| base.as_deref().unwrap_or(&dir)),
+            input.save,
+        ) {
+            Ok(baseline) => Ok((repo, baseline)),
+            Err(e) => {
+                self.tasks.retire(&checkout)?;
+                Err(e)
+            }
+        }
+    }
+
+    pub(crate) fn stage(
+        &self,
+        db: &Database,
+        input: &Binding,
+        path: &Path,
+        baseline: Baseline,
+    ) -> Result<Staged> {
+        self.tasks
+            .verify(path.parent().ok_or_else(|| invalid("invalid checkout"))?)?;
+        let (ws, tree) = db.revision(&input.id, &input.revision, true)?;
+        let (dir, base) = self.paths(db, &ws)?;
+        self.reconcile_save(db, &ws.id, &dir)?;
+        let quota = objects::Quota::new(db, &ws, self.config.max_bytes, base.as_deref())?;
+        objects::snapshot(&dir, &tree, path, &input.include_new, quota, baseline)
+    }
+
+    pub(crate) fn cleanup(&self, checkout: &Path) -> Result<()> {
+        self.tasks.retire(
+            checkout
+                .parent()
+                .ok_or_else(|| invalid("invalid checkout"))?,
+        )
+    }
+}

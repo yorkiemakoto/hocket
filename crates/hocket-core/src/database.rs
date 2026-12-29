@@ -9,13 +9,14 @@ use std::time::Duration;
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 
 use crate::model::now_ms;
+use crate::workspace::{catalog, Charges, Store};
 use crate::{lock, HocketError, LeaseSummary, Result, Task, TaskState};
 
 // HTTP and MCP currently share one trusted domain. Only a future authenticated
 // principal may select another scope. Never derive it from request metadata.
 const SCOPE: &str = "local";
 
-pub(crate) struct Database(Mutex<Connection>);
+pub(crate) struct Database(pub(crate) Mutex<Connection>);
 
 pub(crate) struct Record {
     pub task: Task,
@@ -34,7 +35,12 @@ impl From<rusqlite::Error> for HocketError {
 }
 
 impl Database {
+    #[cfg(test)]
     pub fn open(path: &Path) -> Result<(Self, Vec<Record>)> {
+        Self::open_with(path, None)
+    }
+
+    pub fn open_with(path: &Path, store: Option<&Store>) -> Result<(Self, Vec<Record>)> {
         // No SQLite URI options, temporary databases or in-memory aliases.
         let mut db = Connection::open_with_flags(
             path,
@@ -77,7 +83,7 @@ impl Database {
                 )?;
                 tx.execute("INSERT INTO settings VALUES (?)", [cwd])?;
             }
-            1 => {
+            1..=3 => {
                 // Task specs and log paths may be relative to this directory.
                 let original: String =
                     tx.query_one("SELECT cwd FROM settings", [], |r| r.get(0))?;
@@ -92,6 +98,11 @@ impl Database {
                     "unsupported task database version {version}"
                 )))
             }
+        }
+        if let Some(store) = store {
+            store.migrate(&tx, version)?;
+        } else if version >= 2 {
+            return Err(storage("restart with --workspaces-root"));
         }
         let mut records = Vec::new();
         {
@@ -119,11 +130,16 @@ impl Database {
         }
         for record in &mut records {
             if record.reconcile(now_ms())? {
+                catalog::finish(&tx, &record.task, &Charges::new())?;
                 update(&tx, &record.task)?;
             }
         }
         tx.commit()?;
-        Ok((Self(Mutex::new(db)), records))
+        let db = Self(Mutex::new(db));
+        if let Some(store) = store {
+            store.reconcile(&db)?;
+        }
+        Ok((db, records))
     }
 
     pub fn admit(&self, task: &Task, key: Option<&str>, deadline_ms: Option<u64>) -> Result<()> {
@@ -137,12 +153,22 @@ impl Database {
         if changed != 1 {
             return Err(storage("task was not inserted"));
         }
+        catalog::reserve(&tx, task)?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn save(&self, task: &Task) -> Result<()> {
-        update(&lock(&self.0), task)
+    pub fn save(&self, task: &Task, added: &Charges) -> Result<()> {
+        let mut db = lock(&self.0);
+        if task.workspace.is_some() && task.state.is_terminal() {
+            let tx = db.transaction()?;
+            catalog::finish(&tx, task, added)?;
+            update(&tx, task)?;
+            tx.commit()?;
+            Ok(())
+        } else {
+            update(&db, task)
+        }
     }
 }
 
@@ -200,6 +226,97 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_full_rolls_back_revision_pin_and_task_together() {
+        use crate::workspace::{Checkpoint, Workspace, WorkspaceConfig, WorkspaceTask};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let config = crate::SchedulerConfig::new(dir.join("trees"), dir.join("out"));
+        std::fs::create_dir(&config.worktrees_root).unwrap();
+        std::fs::create_dir(&config.outputs_root).unwrap();
+        let path = dir.join("db");
+        let store = Store::open(
+            WorkspaceConfig {
+                root: dir.join("spaces"),
+                max_workspaces: 1,
+                max_bytes: 100,
+                ttl: Duration::from_secs(30),
+            },
+            &config,
+            &path,
+        )
+        .unwrap();
+        let (db, _) = Database::open_with(&path, Some(&store)).unwrap();
+        let uuid = || uuid::Uuid::new_v4().to_string();
+        let ws = Workspace {
+            id: uuid(),
+            base: "base".into(),
+            head: uuid(),
+            expires_at_ms: now_ms() + 30_000,
+            retained_bytes: 1,
+        };
+        let initial = Checkpoint {
+            revision: ws.head.clone(),
+            bytes: 1,
+            tree: "tree".into(),
+            omitted_files: 0,
+        };
+        lock(&db.0)
+            .execute(
+                "INSERT INTO workspaces(id,base,head,expires,bytes) VALUES (?,?,?,?,?)",
+                params![ws.id, ws.base, ws.head, ws.expires_at_ms, ws.retained_bytes],
+            )
+            .unwrap();
+        lock(&db.0)
+            .execute(
+                "INSERT INTO revisions VALUES (?,?,NULL,?)",
+                params![ws.id, ws.head, initial.tree],
+            )
+            .unwrap();
+        let (spec, binding) = WorkspaceTask {
+            revision: ws.head.clone(),
+            commands: vec![],
+            save: true,
+            include_new: vec![],
+        }
+        .into_task(&ws.id)
+        .unwrap();
+        let mut t = Task::new(uuid(), spec);
+        t.workspace = Some(binding);
+        db.admit(&t, Some("save"), None).unwrap();
+        // Force SQLITE_FULL during the last write without consuming host disk.
+        lock(&db.0)
+            .execute_batch(
+                "CREATE TABLE filler(x BLOB);
+             CREATE TRIGGER fill BEFORE UPDATE ON tasks BEGIN
+               INSERT INTO filler VALUES(zeroblob(1048576));
+             END;
+             PRAGMA max_page_count = 1;",
+            )
+            .unwrap();
+        t.workspace.as_mut().unwrap().saved = Some(Checkpoint {
+            revision: uuid(),
+            ..initial
+        });
+        t.state = TaskState::Completed;
+        let added = Charges::from([(gix::ObjectId::empty_blob(gix::hash::Kind::Sha1), 1)]);
+        let err = db.save(&t, &added).unwrap_err().to_string();
+        assert!(err.contains("full"), "{err}");
+        assert_eq!(db.workspace(&ws.id).unwrap().head, ws.head);
+        let conn = lock(&db.0);
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM workspace_blobs", [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            0
+        );
+        let counts: (i64,i64,i64,String) = conn.query_row(
+            "SELECT (SELECT count(*) FROM revisions), (SELECT count(*) FROM workspace_uses),
+                    (SELECT count(*) FROM workspace_cleanup), json_extract(snapshot, '$.state') FROM tasks",
+            [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?, r.get(3)?))).unwrap();
+        assert_eq!(counts, (1, 1, 0, "admitted".to_owned()));
+    }
+
+    #[test]
     fn only_pristine_unexpired_admissions_survive_in_fifo_order() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
@@ -220,7 +337,7 @@ mod tests {
             db.admit(&interrupted, None, None).unwrap();
             interrupted.state = state;
             interrupted.leases.io = true;
-            db.save(&interrupted).unwrap();
+            db.save(&interrupted, &Charges::new()).unwrap();
         }
         db.admit(&last, Some("last"), None).unwrap();
         drop(db);

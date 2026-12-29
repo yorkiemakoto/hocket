@@ -52,6 +52,11 @@ For typed clients, see the [Web SDK](../sdk/web/README.md) and [Python SDK](../s
 | `GET` | `/openapi.json` | `200` with this OpenAPI document |
 | `POST` | `/mcp` | stateless MCP JSON-RPC endpoint when `--enable-mcp` is set |
 
+With `--database` and `--workspaces-root`, the [workspace API](workspaces.md#client-contract)
+also accepts submissions at `POST /v1/workspaces/{id}/tasks`. Use the usual
+task ID for cancellation, events and logs. A workspace task resource adds
+a `workspace` field with its pinned input and any saved result.
+
 For retries, send the optional `Idempotency-Key` header with a nonempty
 ASCII value of up to 255 bytes.
 The daemon trims surrounding whitespace. A matching key and decoded spec
@@ -272,6 +277,10 @@ whether the transaction committed. See [the commit sequence](architecture.md#dur
 | --- | --- | --- |
 | `--addr` | `127.0.0.1:8787` | Listen address |
 | `--database PATH` | off | Persist task snapshots and retry keys in a single-owner SQLite file |
+| `--workspaces-root PATH` | off | Enable [persistent workspaces](workspaces.md) in a separate private directory. Requires `--database` and upgrades its schema. |
+| `--max-workspaces` | 128 | Maximum number of retained workspaces |
+| `--workspace-max-bytes` | 1073741824 | [Two limits](workspaces.md#storage-limits) with the same value. Distinct blob bytes per workspace and total file bytes per revision |
+| `--workspace-ttl-secs` | 86400 | Lifetime from creation in seconds |
 | `--worktrees-root` | `.hocket/worktrees` | One worktree per task |
 | `--outputs-root` | `.hocket/outputs` | One output directory per task |
 | `--cpu-slots` | `4` | CPU slots shared by all tasks |

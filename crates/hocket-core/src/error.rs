@@ -47,6 +47,14 @@ pub enum HocketError {
     /// The submitted task spec is invalid.
     #[error("invalid task spec: {0}")]
     InvalidSpec(String),
+    #[error("unknown or expired workspace or revision")]
+    MissingWorkspace,
+    #[error("workspace conflict: {0}")]
+    WorkspaceConflict(String),
+    #[error("workspace limit exceeded: {0}")]
+    WorkspaceLimit(String),
+    #[error("workspace checkout requires inspection: {0}")]
+    UncertainCheckout(String),
     /// A command could not be started, or exited with a failure.
     #[error("command error: {0}")]
     Command(String),

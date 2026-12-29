@@ -6,6 +6,7 @@
 //! so tests can inject in-memory, noop or gated doubles.
 
 mod database;
+mod durability;
 pub mod error;
 pub mod exec;
 #[cfg(feature = "http-llm")]
@@ -18,6 +19,7 @@ pub mod model;
 pub mod scheduler;
 pub mod singleflight;
 pub mod state;
+pub mod workspace;
 pub mod worktree;
 
 pub use error::{HocketError, Result};

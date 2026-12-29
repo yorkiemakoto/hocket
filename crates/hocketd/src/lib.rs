@@ -24,6 +24,7 @@ use serde_json::value::RawValue;
 pub mod dto;
 pub mod mcp;
 pub mod problem;
+mod workspaces;
 
 pub use dto::{
     CreateTaskResponse, HealthResponse, ResumeResponse, TaskListResponse, TaskResource, TaskStatus,
@@ -63,19 +64,7 @@ impl AppState {
         spec: TaskSpec,
         idempotency_key: Option<&str>,
     ) -> Result<(String, TaskState), ApiError> {
-        let key = idempotency_key.map(str::trim);
-        if key == Some("") {
-            return Err(ApiError::bad_request(
-                "invalid_idempotency_key",
-                "Idempotency-Key must not be empty",
-            ));
-        }
-        if key.is_some_and(|key| key.len() > 255) {
-            return Err(ApiError::bad_request(
-                "invalid_idempotency_key",
-                "Idempotency-Key must be at most 255 bytes",
-            ));
-        }
+        let key = validate_key(idempotency_key)?;
         let scheduler = self.scheduler.clone();
         let key = key.map(str::to_owned);
         let id = tokio::task::spawn_blocking(move || match key {
@@ -153,6 +142,16 @@ impl AppState {
 pub fn router(state: AppState) -> Router {
     let mcp_enabled = state.mcp_enabled;
     let mut routes = Router::new()
+        .route("/v1/workspaces", post(workspaces::create))
+        .route(
+            "/v1/workspaces/{id}",
+            get(workspaces::get).delete(workspaces::delete),
+        )
+        .route("/v1/workspaces/{id}/tasks", post(workspaces::submit))
+        .route(
+            "/v1/workspaces/{id}/revisions/{rev}/diff",
+            get(workspaces::diff),
+        )
         .route("/v1/tasks", post(create_task).get(list_tasks))
         .route("/v1/tasks/{id}", get(get_task))
         .route("/v1/tasks/{id}/cancel", post(cancel_task))
@@ -218,6 +217,29 @@ async fn create_task(
     // Check the whole document before a field/type error can stop decoding.
     // RawValue preserves duplicate keys for the subsequent TaskSpec check.
     let Json(TaskBody(spec)) = Json::from_bytes(payload?.get().as_bytes())?;
+    let idempotency_key = retry_header(&headers)?;
+    let (id, task_state) = state.submit_task(spec, idempotency_key.as_deref()).await?;
+    accepted(id, task_state)
+}
+
+fn validate_key(idempotency_key: Option<&str>) -> Result<Option<&str>, ApiError> {
+    let key = idempotency_key.map(str::trim);
+    if key == Some("") {
+        return Err(ApiError::bad_request(
+            "invalid_idempotency_key",
+            "Idempotency-Key must not be empty",
+        ));
+    }
+    if key.is_some_and(|key| key.len() > 255) {
+        return Err(ApiError::bad_request(
+            "invalid_idempotency_key",
+            "Idempotency-Key must be at most 255 bytes",
+        ));
+    }
+    Ok(key)
+}
+
+fn retry_header(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
     let idempotency_key = match headers.get("idempotency-key") {
         Some(value) => Some(
             value
@@ -232,7 +254,10 @@ async fn create_task(
         ),
         None => None,
     };
-    let (id, task_state) = state.submit_task(spec, idempotency_key.as_deref()).await?;
+    Ok(idempotency_key)
+}
+
+fn accepted(id: String, task_state: TaskState) -> Result<Response, ApiError> {
     let location = format!("/v1/tasks/{id}");
     let mut response = (
         StatusCode::ACCEPTED,
