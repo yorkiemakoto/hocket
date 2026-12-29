@@ -1,4 +1,4 @@
-//! Disposable local copies. The private Git store is always authoritative.
+//! Disposable local copies. The managed Git objects are always authoritative.
 //! Never use hard links between the template, a command and another task.
 use std::fs::{self, File};
 use std::io;
@@ -124,7 +124,7 @@ pub(super) fn prepare(
 }
 
 // APFS can clone a complete private hierarchy. Linux FICLONE operates on
-// regular files. An unsupported operation falls back to private Git data.
+// regular files. An unsupported operation falls back to managed Git data.
 pub(super) fn clone_into(src: &Path, dst: &Path) -> io::Result<bool> {
     match try_clone(src, dst) {
         Ok(()) => Ok(true),

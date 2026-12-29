@@ -1,4 +1,4 @@
-//! A shallow, private Git object store per workspace. Import and snapshot
+//! A shared immutable base and private workspace deltas. Import and snapshot
 //! operate on raw blobs, independent of user hooks, index and clean filters.
 use super::*;
 use crate::durability::SyncBatch;
@@ -189,18 +189,26 @@ fn file_chunks<T: Sync, U: Send>(
     })
 }
 
-pub(super) fn import(
+pub(super) fn resolve(
     source: &Path,
     base_ref: &str,
-    dir: &Path,
-    revision: String,
-    limit: u64,
-    clone_checkouts: bool,
-) -> Result<(String, Checkpoint)> {
+    root: &Path,
+) -> Result<(Repository, ObjectId)> {
     let (src, base) = GixBackend::resolve(source, base_ref, gix_options())?;
-    if overlaps(&src.git_dir().canonicalize()?, dir.parent().unwrap()) {
+    if overlaps(&src.git_dir().canonicalize()?, root) {
         return Err(invalid("workspace root and Git directory overlap"));
     }
+    Ok((src, base))
+}
+
+pub(super) fn import(
+    src: &Repository,
+    base: ObjectId,
+    dir: &Path,
+    id: String,
+    limit: u64,
+    clone_checkouts: bool,
+) -> Result<SharedBase> {
     let bare = dir.join("store.git");
     init_git(
         &bare,
@@ -212,19 +220,21 @@ pub(super) fn import(
     let dest = open_store(&bare)?;
     let commit = src.find_commit(base).map_err(git_error)?;
     let root = commit.tree_id().map_err(git_error)?.detach();
-    let files = entries(&src, root)?;
+    let files = entries(src, root)?;
     let mut bytes = 0;
+    let mut logical = 0;
+    let mut unique = BTreeSet::new();
     let seed = dir.join(cow::BASE);
     if clone_checkouts {
         fs::create_dir(&seed)?;
     }
     let mut paths = Vec::with_capacity(files.len());
     for (name, &(kind, id)) in &files {
-        charge(
-            &mut bytes,
-            src.find_header(id).map_err(git_error)?.size(),
-            limit,
-        )?;
+        let size = src.find_header(id).map_err(git_error)?.size();
+        charge(&mut logical, size, limit)?;
+        if unique.insert(id) {
+            bytes += size;
+        }
         paths.push((name.as_str(), kind, id));
     }
     let source = src.clone();
@@ -251,11 +261,79 @@ pub(super) fn import(
         return Err(git_error("source tree or commit failed validation"));
     }
     fs::write(bare.join("shallow"), format!("{base}\n"))?;
+    // Only import writes this repository. No task or workspace revision
+    // gets a writable ref, index or object directory in the shared base.
+    Ok(SharedBase {
+        id,
+        commit: base.to_string(),
+        tree: root.to_string(),
+        bytes,
+        logical,
+    })
+}
+
+fn alternate(dir: &Path) -> String {
+    format!("{}/store.git/objects\n", dir.display())
+}
+
+pub(super) fn attach(dir: &Path, shared: &Path, base: &SharedBase, revision: &str) -> Result<()> {
+    check_alternate(shared, None)?;
+    let commit = oid(&base.commit)?;
+    let tree = oid(&base.tree)?;
+    let bare = dir.join("store.git");
+    init_git(
+        &bare,
+        commit.kind(),
+        gix::fs::Capabilities::probe_dir(dir),
+        true,
+    )?;
+    fs::write(bare.join("HEAD"), format!("{commit}\n"))?;
+    fs::write(bare.join("shallow"), format!("{commit}\n"))?;
+    fs::write(bare.join("objects/info/alternates"), alternate(shared))?;
     fs::create_dir(bare.join("refs/hocket"))?;
-    // The caller syncs the entire imported tree, including this ref and
-    // both ownership records, before inserting the first catalog row.
-    let saved = pin(dir, revision, root, bytes, 0)?;
-    Ok((base.to_string(), saved))
+    let repo = open_store(&bare)?;
+    if repo
+        .find_commit(commit)
+        .map_err(git_error)?
+        .tree_id()
+        .map_err(git_error)?
+        .detach()
+        != tree
+        || !repo.has_object(tree)
+    {
+        return Err(git_error("incomplete workspace base"));
+    }
+    pin(dir, revision.into(), tree, base.logical, 0)?;
+    Ok(())
+}
+
+pub(super) fn check_alternate(dir: &Path, shared: Option<&Path>) -> Result<()> {
+    let info = dir.join("store.git/objects/info/alternates");
+    match shared {
+        Some(path)
+            if info.symlink_metadata()?.is_file()
+                && fs::read_to_string(&info)? == alternate(path) =>
+        {
+            Ok(())
+        }
+        None if matches!(info.symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound) => {
+            Ok(())
+        }
+        _ => Err(git_error("unexpected workspace alternate")),
+    }
+}
+
+pub(super) fn history(dir: &Path, trees: &[String]) -> Result<Charges> {
+    let repo = open_store(&dir.join("store.git"))?;
+    let mut blobs = Charges::new();
+    for tree in trees {
+        for (_, id) in entries(&repo, oid(tree)?)?.into_values() {
+            if let std::collections::btree_map::Entry::Vacant(slot) = blobs.entry(id) {
+                slot.insert(repo.find_header(id).map_err(git_error)?.size());
+            }
+        }
+    }
+    Ok(blobs)
 }
 
 fn write_file(root: &Path, name: &str, kind: EntryKind, data: &[u8]) -> Result<()> {
@@ -368,9 +446,12 @@ fn restore_files(
     base: ObjectId,
     target: &Files,
 ) -> Result<()> {
-    let original = entries(src, base)?;
-    if cow::prepare(dir, |dest| materialize(src, dest, &original))?
-        && clone_files(src, &dir.join(cow::BASE), path, &original, target)?
+    // Rebuild and verify a shared template from the immutable owner only.
+    // This also avoids probing every workspace delta directory per base file.
+    let owner = open_store(&dir.join("store.git"))?;
+    let original = entries(&owner, base)?;
+    if cow::prepare(dir, |dest| materialize(&owner, dest, &original))?
+        && clone_files(&owner, &dir.join(cow::BASE), path, &original, target)?
     {
         let mut cloned = 0;
         for (name, &(kind, id)) in target {
@@ -445,7 +526,7 @@ pub(super) fn checkout(
     tree: &str,
     path: &Path,
     caps: gix::fs::Capabilities,
-    cow: bool,
+    seed: Option<&Path>,
     save: bool,
 ) -> Result<Option<Baseline>> {
     let bare = dir.join("store.git");
@@ -458,8 +539,8 @@ pub(super) fn checkout(
         .tree_id()
         .map_err(git_error)?;
     let files = entries(&src, oid(tree)?)?;
-    if cow {
-        restore_files(&src, dir, path, base_tree.detach(), &files)?;
+    if let Some(seed) = seed {
+        restore_files(&src, seed, path, base_tree.detach(), &files)?;
     } else {
         fs::create_dir(path)?;
         materialize(&src, path, &files)?;
@@ -485,14 +566,56 @@ pub(super) fn checkout(
         .transpose()
 }
 
+// The immutable base's object set and the SQL ledger of published deltas
+// determine membership. Loose files alone can include failed saves.
+pub(super) struct Quota<'a> {
+    db: &'a Database,
+    workspace: &'a str,
+    shared: Option<Repository>,
+    limit: u64,
+    retained: u64,
+    added: Charges,
+}
+
+impl<'a> Quota<'a> {
+    pub(super) fn new(
+        db: &'a Database,
+        ws: &'a Workspace,
+        limit: u64,
+        shared: Option<&Path>,
+    ) -> Result<Self> {
+        Ok(Self {
+            db,
+            workspace: &ws.id,
+            shared: shared
+                .map(|p| open_store(&p.join("store.git")))
+                .transpose()?,
+            limit,
+            retained: ws.retained_bytes,
+            added: Charges::new(),
+        })
+    }
+
+    fn account(&mut self, id: ObjectId, size: u64) -> Result<()> {
+        if !self.added.contains_key(&id)
+            && !self.shared.as_ref().is_some_and(|base| base.has_object(id))
+            && !self.db.charged(self.workspace, id)?
+        {
+            charge(&mut self.retained, size, self.limit)?;
+            self.added.insert(id, size);
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn snapshot(
     dir: &Path,
     tree: &str,
     path: &Path,
     include: &[String],
-    budget: u64,
+    mut quota: Quota<'_>,
     baseline: Baseline,
-) -> Result<Checkpoint> {
+) -> Result<Staged> {
     let repo = open_store(&dir.join("store.git"))?;
     let Baseline {
         files: mut previous,
@@ -563,8 +686,8 @@ pub(super) fn snapshot(
             if !meta.is_file() || meta.nlink() != 1 {
                 return Err(invalid("workspace files must be private regular files"));
             }
-            // Charge the entire logical snapshot, including reused blobs.
-            charge(&mut bytes, meta.len(), budget)?;
+            // Also bound a single materialized tree, even with duplicate paths.
+            charge(&mut bytes, meta.len(), quota.limit)?;
             let stamp = Stamp::new(&meta);
             if original.is_some() && stamps.get(name) == Some(&stamp) {
                 reused += 1;
@@ -589,8 +712,13 @@ pub(super) fn snapshot(
             } else {
                 EntryKind::BlobExecutable
             };
-            let id = repo.write_blob(&data).map_err(git_error)?.detach();
+            let id = gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, &data)
+                .map_err(git_error)?;
             if original != Some((kind, id)) {
+                quota.account(id, meta.len())?;
+                if !repo.has_object(id) {
+                    repo.write_blob(&data).map_err(git_error)?;
+                }
                 changes.insert(name.to_owned(), (kind, id));
             }
         }
@@ -617,18 +745,27 @@ pub(super) fn snapshot(
         edit.write().map_err(git_error)?.detach()
     };
     let saved = pin(dir, revision, root, bytes, omitted)?;
-    sync_delta(&batch, &repo, old, root)?;
+    sync_delta(&batch, &repo, quota.shared.as_ref(), old, root)?;
     let refs = dir.join("store.git/refs/hocket");
     batch.path(refs.join(&saved.revision))?;
     batch.path(refs)?;
     batch.finish()?;
-    Ok(saved)
+    Ok(Staged {
+        checkpoint: saved,
+        added: quota.added,
+    })
 }
 
 // The managed store writes only loose objects. A published input has
 // already been synced. Flush only the newly reachable blobs and trees,
 // including the directories that link their names, before exposing a pin.
-fn sync_delta(batch: &SyncBatch, repo: &Repository, old: ObjectId, new: ObjectId) -> Result<()> {
+fn sync_delta(
+    batch: &SyncBatch,
+    repo: &Repository,
+    shared: Option<&Repository>,
+    old: ObjectId,
+    new: ObjectId,
+) -> Result<()> {
     if old == new {
         return Ok(());
     }
@@ -661,7 +798,13 @@ fn sync_delta(batch: &SyncBatch, repo: &Repository, old: ObjectId, new: ObjectId
         }
         let hex = id.to_string();
         let dir = root.join(&hex[..2]);
-        batch.path(dir.join(&hex[2..]))?;
+        let file = dir.join(&hex[2..]);
+        // A revert can point back to a blob or subtree that lives only
+        // in the already durable base. Never ignore a missing delta.
+        if !file.try_exists()? && shared.is_some_and(|base| base.has_object(id)) {
+            continue;
+        }
+        batch.path(file)?;
         dirs.insert(dir);
     }
     for dir in dirs {

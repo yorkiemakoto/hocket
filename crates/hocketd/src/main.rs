@@ -27,7 +27,7 @@ struct Args {
     /// Maximum number of retained workspaces.
     #[arg(long, default_value_t = 128)]
     max_workspaces: usize,
-    /// Maximum cumulative logical bytes of all revisions in one workspace.
+    /// Limit on distinct blob bytes per workspace and logical bytes per revision.
     #[arg(long, default_value_t = 1_073_741_824)]
     workspace_max_bytes: u64,
     /// Lifetime of a workspace, measured from creation.

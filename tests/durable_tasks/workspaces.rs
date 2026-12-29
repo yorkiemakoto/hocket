@@ -34,6 +34,18 @@ fn fixture() -> tempfile::TempDir {
     root
 }
 
+fn base_dir(root: &Path, path: &str) -> std::path::PathBuf {
+    let private = root.join("spaces").join(&path[1..]);
+    let file = private.join("store.git/objects/info/alternates");
+    let objects = fs::read_to_string(file).unwrap();
+    Path::new(objects.trim_end())
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
 impl Daemon {
     async fn request(&self, suffix: &str, data: Option<&Value>, key: &str, code: u16) -> Value {
         let url = format!("{}/v1/workspaces{suffix}", self.base);
@@ -433,12 +445,11 @@ async fn retention_count_and_byte_budgets() {
     let id = d
         .job(&path, &json!({"revision":r0,"commands":[],"save":true}), "")
         .await;
-    let failed = d.wait(&id, "failed").await;
-    assert!(failed["status"]["error"]
-        .as_str()
-        .unwrap()
-        .contains("byte limit"));
-    assert_eq!(d.request(&path, None, "", 200).await["head"], r0);
+    let saved = d.wait(&id, "completed").await;
+    let info = d.request(&path, None, "", 200).await;
+    assert_eq!(info["head"], saved["workspace"]["saved"]["revision"]);
+    assert_eq!(info["retained_bytes"], 19);
+    assert_eq!(saved["workspace"]["saved"]["bytes"], 19);
     d.delete(&path, 204).await;
     d.create().await;
     d.stop().await;
@@ -575,10 +586,7 @@ async fn last_file_deletion_and_missing_objects_never_fall_back_to_source() {
     d.stop().await;
 
     let blob = git(root, &["rev-parse", "HEAD:limit"]);
-    let objects = root
-        .join("spaces")
-        .join(&path[1..])
-        .join("store.git/objects");
+    let objects = base_dir(root, &path).join("store.git/objects");
     fs::remove_file(objects.join(&blob[..2]).join(&blob[2..])).unwrap();
     let d = Daemon::with_flags(root, None, FLAGS).await;
     let id = d
@@ -699,7 +707,7 @@ async fn stale_and_partial_templates_are_disposable_and_missing_objects_are_erro
     let d = Daemon::with_flags(root, None, FLAGS).await;
     let (path, r0) = d.create().await;
     d.stop().await;
-    let dir = root.join("spaces").join(&path[1..]);
+    let dir = base_dir(root, &path);
     for name in ["checkout-base", "checkout-base.tmp"] {
         fs::create_dir_all(dir.join(name)).unwrap();
         fs::write(dir.join(name).join("limit"), "poison\n").unwrap();
@@ -715,5 +723,217 @@ async fn stale_and_partial_templates_are_disposable_and_missing_objects_are_erro
     fs::remove_file(dir.join("store.git/objects").join(&id[..2]).join(&id[2..])).unwrap();
     let read = d.job(&path, &body, "").await;
     d.wait(&read, "failed").await;
+    d.stop().await;
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn published_blobs_count_once_even_at_quota_across_restarts() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let flags = &["--workspaces-root", "spaces", "--workspace-max-bytes", "23"];
+    let d = Daemon::with_flags(root, None, flags).await;
+    let (path, initial) = d.create().await;
+    // Two changed paths, one new blob. The checkout is 14 bytes, history is 19 + 4.
+    let write = "printf test >limit && cp limit old";
+    let save = |rev: &Value, cmd: &str| json!({"revision":rev,"commands":[cmd],"save":true});
+    let id = d.job(&path, &save(&json!(initial), write), "").await;
+    let t = d.wait(&id, "completed").await;
+    let saved = &t["workspace"]["saved"];
+    assert_eq!(saved["bytes"], 14);
+    let head = &saved["revision"];
+    for body in [
+        save(head, "printf x >limit"),
+        // Existing content cannot be multiplied beyond the single-checkout cap.
+        json!({"revision":head, "commands":["cp limit a && cp limit b && cp limit c"],
+              "include_new":["a","b","c"],"save":true}),
+    ] {
+        let id = d.job(&path, &body, "").await;
+        d.wait(&id, "failed").await;
+        let info = d.request(&path, None, "", 200).await;
+        assert_eq!(&info["head"], head);
+        assert_eq!(info["retained_bytes"], 23);
+    }
+    d.stop().await;
+    let d = Daemon::with_flags(root, None, flags).await;
+    let mut rev = head.clone();
+    for cmd in ["git restore limit old", "chmod +x old", write] {
+        let id = d.job(&path, &save(&rev, cmd), "").await;
+        let t = d.wait(&id, "completed").await;
+        rev = t["workspace"]["saved"]["revision"].clone();
+        let info = d.request(&path, None, "", 200).await;
+        assert_eq!(info["head"], rev);
+        assert_eq!(info["retained_bytes"], 23);
+    }
+    d.stop().await;
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn siblings_share_only_the_pinned_base_until_the_last_delete() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let ((a, a0), (b, b0)) = tokio::join!(d.create(), d.create());
+    let base = base_dir(root, &a);
+    assert_eq!(base, base_dir(root, &b));
+    assert_ne!(a0, b0);
+    let blob = git(root, &["rev-parse", "HEAD:limit"]);
+    let loose = format!("store.git/objects/{}/{}", &blob[..2], &blob[2..]);
+    assert!(base.join(&loose).is_file());
+    for path in [&a, &b] {
+        assert!(!root.join("spaces").join(&path[1..]).join(&loose).exists());
+    }
+
+    let id = d
+        .job(
+            &a,
+            &json!({"revision":a0,"save":true,"commands":["printf mine >limit"]}),
+            "",
+        )
+        .await;
+    let t = d.wait(&id, "completed").await;
+    let other_tree = t["workspace"]["saved"]["tree"].as_str().unwrap();
+    let check = format!(
+        "test \"$(cat limit)\" = broken && ! git cat-file -e {other_tree} && printf yours >limit"
+    );
+    let id = d
+        .job(
+            &b,
+            &json!({"revision":b0,"save":true,"commands":[check]}),
+            "",
+        )
+        .await;
+    let saved = d.wait(&id, "completed").await;
+    let b1 = &saved["workspace"]["saved"]["revision"];
+    assert_eq!(d.request(&a, None, "", 200).await["retained_bytes"], 23);
+    assert_eq!(d.request(&b, None, "", 200).await["retained_bytes"], 24);
+    git(
+        root,
+        &["commit", "--allow-empty", "-qm", "same tree, new commit"],
+    );
+    let (c, _) = d.create().await;
+    assert_ne!(base, base_dir(root, &c));
+    d.delete(&c, 204).await;
+    d.delete(&a, 204).await;
+    assert!(base.is_dir());
+    d.stop().await;
+
+    fs::remove_dir_all(root.join("source")).unwrap();
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    for (rev, contents) in [(json!(b0), "broken"), (b1.clone(), "yours")] {
+        let check = format!(
+            "test \"$(cat limit)\" = {contents} && test \"$(git show HEAD:limit)\" = broken"
+        );
+        let id = d
+            .job(&b, &json!({"revision":rev,"commands":[check]}), "")
+            .await;
+        d.wait(&id, "completed").await;
+    }
+    d.delete(&b, 204).await;
+    assert!(!base.exists());
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn upgrade_counts_published_v2_blobs_and_keeps_legacy_pins() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (path, r0) = d.create().await;
+    let id = d
+        .job(&path, &json!({"revision":r0,"commands":[],"save":true}), "")
+        .await;
+    let t = d.wait(&id, "completed").await;
+    let head = &t["workspace"]["saved"]["revision"];
+    d.stop().await;
+
+    // Recreate a v2 standalone store with a second pin of the same tree.
+    let base = base_dir(root, &path);
+    let private = root.join("spaces").join(&path[1..]).join("store.git");
+    fs::remove_dir_all(private.join("objects")).unwrap();
+    fs::rename(base.join("store.git/objects"), private.join("objects")).unwrap();
+    fs::write(root.join("source/unpublished"), "failed save").unwrap();
+    git(
+        root,
+        &[
+            "--git-dir",
+            private.to_str().unwrap(),
+            "hash-object",
+            "-w",
+            "unpublished",
+        ],
+    );
+    Connection::open(root.join("tasks.db"))
+        .unwrap()
+        .execute_batch(
+            "DROP INDEX workspace_base_users;
+         ALTER TABLE workspaces DROP COLUMN base_id;
+         DROP TABLE workspace_bases;
+         DROP TABLE workspace_blobs;
+         UPDATE workspaces SET bytes=38;
+         PRAGMA user_version=2;",
+        )
+        .unwrap();
+    let oid = git(root, &["rev-parse", "HEAD:limit"]);
+    fs::remove_dir_all(root.join("source")).unwrap();
+    // A failed history walk must roll back the schema change as well.
+    let blob = private.join("objects").join(&oid[..2]).join(&oid[2..]);
+    let away = root.join("held");
+    fs::rename(&blob, &away).unwrap();
+    assert_failed(
+        spawn_args(root, None, FLAGS),
+        "workspace Git operation failed",
+    )
+    .await;
+    let db = Connection::open(root.join("tasks.db")).unwrap();
+    let version: i64 = db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+    drop(db);
+    fs::rename(away, blob).unwrap();
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let ws = d.request(&path, None, "", 200).await;
+    assert_eq!(&ws["head"], head);
+    assert_eq!(ws["retained_bytes"], 19);
+    let id = d
+        .job(
+            &path,
+            &json!({"revision":head,"commands":[],"save":true}),
+            "",
+        )
+        .await;
+    d.wait(&id, "completed").await;
+    assert_eq!(d.request(&path, None, "", 200).await["retained_bytes"], 19);
+    assert!(!base.exists());
+    d.delete(&path, 204).await;
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn reject_a_private_store_redirected_to_another_workspaces_objects() {
+    let temp = fixture();
+    let root = temp.path();
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (a, a0) = d.create().await;
+    let (b, b0) = d.create().await;
+    let private = |path: &str| {
+        root.join("spaces")
+            .join(&path[1..])
+            .join("store.git/objects")
+    };
+    let alt = private(&a).join("info/alternates");
+    // B would resolve the requested commit through the same base.
+    fs::write(alt, format!("{}\n", private(&b).display())).unwrap();
+    let id = d.job(&a, &json!({"revision":a0,"commands":[]}), "").await;
+    let failure = d.wait(&id, "failed").await;
+    assert!(failure["status"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("unexpected workspace alternate"));
+    d.delete(&a, 204).await;
+    let id = d.job(&b, &json!({"revision":b0,"commands":[]}), "").await;
+    d.wait(&id, "completed").await;
     d.stop().await;
 }

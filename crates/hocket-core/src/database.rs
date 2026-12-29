@@ -9,7 +9,7 @@ use std::time::Duration;
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 
 use crate::model::now_ms;
-use crate::workspace::{catalog, Store};
+use crate::workspace::{catalog, Charges, Store};
 use crate::{lock, HocketError, LeaseSummary, Result, Task, TaskState};
 
 // HTTP and MCP currently share one trusted domain. Only a future authenticated
@@ -83,7 +83,7 @@ impl Database {
                 )?;
                 tx.execute("INSERT INTO settings VALUES (?)", [cwd])?;
             }
-            1 | 2 => {
+            1..=3 => {
                 // Task specs and log paths may be relative to this directory.
                 let original: String =
                     tx.query_one("SELECT cwd FROM settings", [], |r| r.get(0))?;
@@ -101,7 +101,7 @@ impl Database {
         }
         if let Some(store) = store {
             store.migrate(&tx, version)?;
-        } else if version == 2 {
+        } else if version >= 2 {
             return Err(storage("restart with --workspaces-root"));
         }
         let mut records = Vec::new();
@@ -130,7 +130,7 @@ impl Database {
         }
         for record in &mut records {
             if record.reconcile(now_ms())? {
-                catalog::finish(&tx, &record.task)?;
+                catalog::finish(&tx, &record.task, &Charges::new())?;
                 update(&tx, &record.task)?;
             }
         }
@@ -158,11 +158,11 @@ impl Database {
         Ok(())
     }
 
-    pub fn save(&self, task: &Task) -> Result<()> {
+    pub fn save(&self, task: &Task, added: &Charges) -> Result<()> {
         let mut db = lock(&self.0);
         if task.workspace.is_some() && task.state.is_terminal() {
             let tx = db.transaction()?;
-            catalog::finish(&tx, task)?;
+            catalog::finish(&tx, task, added)?;
             update(&tx, task)?;
             tx.commit()?;
             Ok(())
@@ -260,7 +260,18 @@ mod tests {
             tree: "tree".into(),
             omitted_files: 0,
         };
-        db.create_workspace(&ws, &initial).unwrap();
+        lock(&db.0)
+            .execute(
+                "INSERT INTO workspaces(id,base,head,expires,bytes) VALUES (?,?,?,?,?)",
+                params![ws.id, ws.base, ws.head, ws.expires_at_ms, ws.retained_bytes],
+            )
+            .unwrap();
+        lock(&db.0)
+            .execute(
+                "INSERT INTO revisions VALUES (?,?,NULL,?)",
+                params![ws.id, ws.head, initial.tree],
+            )
+            .unwrap();
         let (spec, binding) = WorkspaceTask {
             revision: ws.head.clone(),
             commands: vec![],
@@ -287,10 +298,17 @@ mod tests {
             ..initial
         });
         t.state = TaskState::Completed;
-        let err = db.save(&t).unwrap_err().to_string();
+        let added = Charges::from([(gix::ObjectId::empty_blob(gix::hash::Kind::Sha1), 1)]);
+        let err = db.save(&t, &added).unwrap_err().to_string();
         assert!(err.contains("full"), "{err}");
         assert_eq!(db.workspace(&ws.id).unwrap().head, ws.head);
         let conn = lock(&db.0);
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM workspace_blobs", [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            0
+        );
         let counts: (i64,i64,i64,String) = conn.query_row(
             "SELECT (SELECT count(*) FROM revisions), (SELECT count(*) FROM workspace_uses),
                     (SELECT count(*) FROM workspace_cleanup), json_extract(snapshot, '$.state') FROM tasks",
@@ -319,7 +337,7 @@ mod tests {
             db.admit(&interrupted, None, None).unwrap();
             interrupted.state = state;
             interrupted.leases.io = true;
-            db.save(&interrupted).unwrap();
+            db.save(&interrupted, &Charges::new()).unwrap();
         }
         db.admit(&last, Some("last"), None).unwrap();
         drop(db);

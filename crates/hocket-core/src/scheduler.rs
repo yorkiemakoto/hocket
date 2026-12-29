@@ -20,7 +20,7 @@ use crate::model::{now_ms, LeaseSummary, Task, TaskId, TaskSpec, TaskState};
 use crate::singleflight::{self, Singleflight};
 use crate::state::TaskStore;
 use crate::workspace::{
-    Baseline, Binding, Checkpoint, Store, Workspace, WorkspaceConfig, WorkspaceTask,
+    Baseline, Binding, Staged, Store, Workspace, WorkspaceConfig, WorkspaceTask,
 };
 use crate::worktree::WorktreeBackend;
 
@@ -1216,7 +1216,7 @@ impl TaskScheduler {
         id: &str,
         state: TaskState,
         error: Option<String>,
-        saved: Option<Checkpoint>,
+        saved: Option<Staged>,
     ) {
         if let Some(reason) = &error {
             tracing::warn!(task = id, %state, reason, "task did not complete");
@@ -1245,15 +1245,19 @@ impl TaskScheduler {
         state: TaskState,
         leases: LeaseSummary,
         error: Option<String>,
-        saved: Option<Checkpoint>,
+        saved: Option<Staged>,
     ) -> Result<()> {
         let mut task = self
             .task(id)
             .ok_or_else(|| HocketError::UnknownTask(id.into()))?;
         task.state = task.state.transition(state)?;
         task.leases = leases;
+        let mut added = Default::default();
         if let Some(binding) = task.workspace.as_mut() {
-            binding.saved = saved;
+            binding.saved = saved.map(|staged| {
+                added = staged.added;
+                staged.checkpoint
+            });
         }
         task.error = error;
         task.updated_at = now_ms();
@@ -1263,7 +1267,7 @@ impl TaskScheduler {
         if let Some(db) = &self.inner.database {
             self.check_storage()?;
             let db = db.clone();
-            task = tokio::task::spawn_blocking(move || db.save(&task).map(|()| task))
+            task = tokio::task::spawn_blocking(move || db.save(&task, &added).map(|()| task))
                 .await
                 .map_err(storage)
                 .and_then(|result| result)

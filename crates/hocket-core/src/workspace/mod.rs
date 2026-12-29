@@ -5,6 +5,7 @@ mod cow;
 mod objects;
 pub(crate) use objects::Baseline;
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -25,7 +26,7 @@ use crate::{
 pub struct WorkspaceConfig {
     pub root: PathBuf,
     pub max_workspaces: usize,
-    /// Cumulative logical file bytes across all retained versions of one workspace.
+    /// Maximum distinct blob bytes in one history and logical bytes in one checkout.
     pub max_bytes: u64,
     pub ttl: Duration,
 }
@@ -36,6 +37,7 @@ pub struct Workspace {
     pub base: String,
     pub head: String,
     pub expires_at_ms: u64,
+    /// Distinct uncompressed blob bytes across this workspace’s retained history.
     pub retained_bytes: u64,
 }
 
@@ -64,8 +66,27 @@ pub struct Binding {
 pub struct Checkpoint {
     pub revision: String,
     pub tree: String,
+    /// Full logical checkout size, independent of incremental quota charges.
     pub bytes: u64,
     pub omitted_files: usize,
+}
+
+// Immutable after import. Every workspace owns its own refs and writable
+// object directory. Only the pinned base and its disposable seed are shared.
+struct SharedBase {
+    id: String,
+    commit: String,
+    tree: String,
+    bytes: u64,
+    logical: u64,
+}
+
+pub(crate) type Charges = BTreeMap<gix::ObjectId, u64>;
+
+// Keep bookkeeping out of the public task record and its serialized form.
+pub(crate) struct Staged {
+    pub checkpoint: Checkpoint,
+    pub added: Charges,
 }
 
 impl WorkspaceTask {
@@ -214,56 +235,96 @@ impl Store {
         db.check_count(self.config.max_workspaces)?;
         let id = Uuid::new_v4().to_string();
         let dir = self.roots.create(&repo, base_ref, &id)?;
-        let head = Uuid::new_v4().to_string();
+        let mut provisional = None;
         let result = (|| {
-            let (base, snapshot) = objects::import(
-                &repo,
-                base_ref,
-                &dir,
-                head,
-                self.config.max_bytes,
-                self.clone_checkouts,
-            )?;
+            let (source, commit) = objects::resolve(&repo, base_ref, &self.config.root)?;
+            let base = match db.shared_base(&commit.to_string())? {
+                Some(found) => found,
+                None => {
+                    let key = Uuid::new_v4().to_string();
+                    let path = self.roots.create(&repo, base_ref, &key)?;
+                    provisional = Some(path.clone());
+                    let base = objects::import(
+                        &source,
+                        commit,
+                        &path,
+                        key,
+                        self.config.max_bytes,
+                        self.clone_checkouts,
+                    )?;
+                    self.roots.sync_owned_tree(&path)?;
+                    base
+                }
+            };
+            if base.logical > self.config.max_bytes {
+                return Err(Error::WorkspaceLimit("workspace base byte limit".into()));
+            }
+            let head = Uuid::new_v4().to_string();
+            objects::attach(&dir, &self.dir(&base.id)?, &base, &head)?;
             self.roots.sync_owned_tree(&dir)?;
             let ws = Workspace {
                 id,
-                base,
-                head: snapshot.revision.clone(),
-                retained_bytes: snapshot.bytes,
+                base: base.commit.clone(),
+                head,
+                retained_bytes: base.bytes,
                 expires_at_ms: (u128::from(now_ms()) + self.config.ttl.as_millis())
                     .min(i64::MAX as u128) as u64,
             };
-            db.create_workspace(&ws, &snapshot)?;
+            db.create_workspace(&ws, &base)?;
             Ok(ws)
         })();
-        // A failed commit may have reached disk. Recovery reconciles such roots.
+        // A failed commit may have reached disk. Reconcile both roots at startup.
         if result
             .as_ref()
             .is_err_and(|e| !matches!(e, Error::Storage(_)))
         {
             self.roots.retire(&dir)?;
+            if let Some(path) = provisional {
+                self.roots.retire(&path)?;
+            }
         }
         result
+    }
+
+    // A workspace admitted before schema v3 has a self-contained Git store.
+    fn paths(&self, db: &Database, ws: &Workspace) -> Result<(PathBuf, Option<PathBuf>)> {
+        let dir = self.dir(&ws.id)?;
+        let base = db.base_id(&ws.id)?.map(|id| self.dir(&id)).transpose()?;
+        if let Some(path) = &base {
+            objects::check_alternate(path, None)?;
+        }
+        objects::check_alternate(&dir, base.as_deref())?;
+        Ok((dir, base))
     }
 
     pub(crate) fn diff(&self, db: &Database, id: &str, revision: &str) -> Result<String> {
         let _guard = self.lifecycle.read().map_err(storage)?;
         let (ws, tree) = db.revision(id, revision, false)?;
-        objects::diff(&self.dir(id)?, &ws.base, &tree)
+        let (dir, _) = self.paths(db, &ws)?;
+        objects::diff(&dir, &ws.base, &tree)
     }
 
     pub(crate) fn remove(&self, db: &Database, id: &str) -> Result<()> {
         let _guard = self.lifecycle.write().map_err(storage)?;
-        db.retire(id, false)?;
-        self.roots.retire(&self.config.root.join(id))
+        self.retire(db, id, false)
+    }
+
+    fn retire(&self, db: &Database, id: &str, expiry: bool) -> Result<()> {
+        let (removed, unused) = db.retire(id, expiry)?;
+        if removed {
+            self.roots.retire(&self.config.root.join(id))?;
+        }
+        if let Some(base) = unused {
+            check_id(&base)?;
+            self.roots.retire(&self.config.root.join(base))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn expire(&self, db: &Database) -> Result<()> {
         let _guard = self.lifecycle.write().map_err(storage)?;
         for id in db.expired()? {
-            if db.retire(&id, true)? {
-                self.roots.retire(&self.config.root.join(id))?;
-            }
+            self.retire(db, &id, true)?;
         }
         Ok(())
     }
@@ -275,7 +336,7 @@ impl Store {
         input: &Binding,
     ) -> Result<(PathBuf, Option<Baseline>)> {
         let (ws, tree) = db.revision(&input.id, &input.revision, true)?;
-        let dir = self.dir(&ws.id)?;
+        let (dir, base) = self.paths(db, &ws)?;
         let checkout = self.tasks.create(&dir, &ws.base, task)?;
         let repo = checkout.join("repo");
         match objects::checkout(
@@ -284,7 +345,8 @@ impl Store {
             &tree,
             &repo,
             self.checkout_fs,
-            self.clone_checkouts,
+            self.clone_checkouts
+                .then(|| base.as_deref().unwrap_or(&dir)),
             input.save,
         ) {
             Ok(baseline) => Ok((repo, baseline)),
@@ -301,14 +363,14 @@ impl Store {
         input: &Binding,
         path: &Path,
         baseline: Baseline,
-    ) -> Result<Checkpoint> {
+    ) -> Result<Staged> {
         self.tasks
             .verify(path.parent().ok_or_else(|| invalid("invalid checkout"))?)?;
         let (ws, tree) = db.revision(&input.id, &input.revision, true)?;
-        let dir = self.dir(&ws.id)?;
+        let (dir, base) = self.paths(db, &ws)?;
         self.reconcile_save(db, &ws.id, &dir)?;
-        let budget = self.config.max_bytes.saturating_sub(ws.retained_bytes);
-        objects::snapshot(&dir, &tree, path, &input.include_new, budget, baseline)
+        let quota = objects::Quota::new(db, &ws, self.config.max_bytes, base.as_deref())?;
+        objects::snapshot(&dir, &tree, path, &input.include_new, quota, baseline)
     }
 
     pub(crate) fn cleanup(&self, checkout: &Path) -> Result<()> {

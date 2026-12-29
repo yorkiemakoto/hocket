@@ -50,6 +50,44 @@ impl Store {
         if !matches {
             return Err(storage("restart with the original workspace root"));
         }
+        if version < 3 {
+            tx.execute_batch(
+                "CREATE TABLE workspace_bases(
+                    id TEXT PRIMARY KEY, commit_id TEXT UNIQUE NOT NULL,
+                    tree TEXT NOT NULL, bytes INTEGER NOT NULL, logical INTEGER NOT NULL
+                 ) STRICT;
+                 ALTER TABLE workspaces ADD COLUMN base_id TEXT REFERENCES workspace_bases(id);
+                 CREATE INDEX workspace_base_users ON workspaces(base_id);
+                 CREATE TABLE workspace_blobs(
+                    workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                    oid BLOB NOT NULL, bytes INTEGER NOT NULL,
+                    PRIMARY KEY(workspace,oid)
+                 ) STRICT, WITHOUT ROWID;
+                 PRAGMA user_version = 3;",
+            )?;
+            // A v2 root may contain abandoned objects after a failed save.
+            // Reprice only trees committed in SQL. Keep old checkouts standalone.
+            if version == 2 {
+                let mut ids = tx.prepare("SELECT id FROM workspaces")?;
+                let ids = ids
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for id in ids {
+                    let dir = self.dir(&id)?;
+                    objects::check_alternate(&dir, None)?;
+                    let mut stmt = tx.prepare("SELECT tree FROM revisions WHERE workspace=?")?;
+                    let trees = stmt
+                        .query_map([&id], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    let blobs = objects::history(&dir, &trees)?;
+                    let bytes = record_blobs(tx, &id, &blobs)?;
+                    tx.execute(
+                        "UPDATE workspaces SET bytes=? WHERE id=?",
+                        params![bytes, id],
+                    )?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -71,14 +109,20 @@ impl Store {
             else {
                 continue;
             };
-            if !db.exists(id)? {
+            if db.is_base(id)? {
+                cow::reset(&self.dir(id)?)?;
+            } else if !db.exists(id)? {
                 if let Err(error) = self.roots.retire(&self.config.root.join(id)) {
                     tracing::warn!(%id, %error,"preserving unverified workspace residue");
                 }
             } else {
                 let dir = self.dir(id)?;
                 cow::reset(&dir)?;
-                self.reconcile_save(db, id, &dir)?;
+                if dir.join("pending").try_exists()? {
+                    let shared = db.base_id(id)?.map(|key| self.dir(&key)).transpose()?;
+                    objects::check_alternate(&dir, shared.as_deref())?;
+                    self.reconcile_save(db, id, &dir)?;
+                }
             }
         }
         let pending = {
@@ -149,16 +193,67 @@ impl Database {
         )?)
     }
 
-    pub(crate) fn create_workspace(&self, ws: &Workspace, snapshot: &Checkpoint) -> Result<()> {
+    fn is_base(&self, id: &str) -> Result<bool> {
+        Ok(lock(&self.0).query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspace_bases WHERE id=?)",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(super) fn shared_base(&self, commit: &str) -> Result<Option<SharedBase>> {
+        Ok(lock(&self.0)
+            .query_row(
+                "SELECT id,tree,bytes,logical FROM workspace_bases WHERE commit_id=?",
+                [commit],
+                |r| {
+                    Ok(SharedBase {
+                        id: r.get(0)?,
+                        commit: commit.into(),
+                        tree: r.get(1)?,
+                        bytes: r.get(2)?,
+                        logical: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub(super) fn base_id(&self, id: &str) -> Result<Option<String>> {
+        Ok(
+            lock(&self.0).query_row("SELECT base_id FROM workspaces WHERE id=?", [id], |r| {
+                r.get(0)
+            })?,
+        )
+    }
+
+    pub(super) fn charged(&self, id: &str, blob: gix::ObjectId) -> Result<bool> {
+        Ok(lock(&self.0)
+            .prepare("SELECT EXISTS(SELECT 1 FROM workspace_blobs WHERE workspace=? AND oid=?)")?
+            .query_row(params![id, blob.as_slice()], |r| r.get(0))?)
+    }
+
+    pub(super) fn create_workspace(&self, ws: &Workspace, base: &SharedBase) -> Result<()> {
         let mut db = lock(&self.0);
         let tx = db.transaction()?;
         tx.execute(
-            "INSERT INTO workspaces VALUES (?,?,?,?,?)",
-            params![ws.id, ws.base, ws.head, ws.expires_at_ms, ws.retained_bytes],
+            "INSERT INTO workspace_bases VALUES (?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+            params![base.id, base.commit, base.tree, base.bytes, base.logical],
+        )?;
+        tx.execute(
+            "INSERT INTO workspaces(id,base,head,expires,bytes,base_id) VALUES (?,?,?,?,?,?)",
+            params![
+                ws.id,
+                ws.base,
+                ws.head,
+                ws.expires_at_ms,
+                ws.retained_bytes,
+                base.id
+            ],
         )?;
         tx.execute(
             "INSERT INTO revisions VALUES (?,?,NULL,?)",
-            params![ws.id, ws.head, snapshot.tree],
+            params![ws.id, ws.head, base.tree],
         )?;
         tx.commit()?;
         Ok(())
@@ -194,20 +289,47 @@ impl Database {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(crate) fn retire(&self, id: &str, expiry: bool) -> Result<bool> {
+    pub(super) fn retire(&self, id: &str, expiry: bool) -> Result<(bool, Option<String>)> {
         check_id(id)?;
-        let db = lock(&self.0);
-        let changed = db.execute(
-            "DELETE FROM workspaces WHERE id=?1 AND NOT EXISTS(
-               SELECT 1 FROM workspace_uses WHERE workspace=?1)",
-            [id],
-        )?;
-        if changed == 0 && !expiry {
-            workspace(&db, id, false)?;
+        let mut db = lock(&self.0);
+        let tx = db.transaction()?;
+        let removed: Option<Option<String>> = tx
+            .query_row(
+                "DELETE FROM workspaces WHERE id=?1 AND NOT EXISTS(
+               SELECT 1 FROM workspace_uses WHERE workspace=?1) RETURNING base_id",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if removed.is_none() && !expiry {
+            workspace(&tx, id, false)?;
             return Err(Error::WorkspaceConflict("workspace is in use".into()));
         }
-        Ok(changed != 0)
+        let changed = removed.is_some();
+        let mut unused = None;
+        if let Some(Some(base)) = removed {
+            if tx.execute(
+                "DELETE FROM workspace_bases WHERE id=?1 AND NOT EXISTS(
+                    SELECT 1 FROM workspaces WHERE base_id=?1)",
+                [&base],
+            )? == 1
+            {
+                unused = Some(base);
+            }
+        }
+        tx.commit()?;
+        Ok((changed, unused))
     }
+}
+
+fn record_blobs(tx: &Transaction<'_>, id: &str, added: &Charges) -> Result<u64> {
+    let mut insert = tx.prepare("INSERT INTO workspace_blobs VALUES (?,?,?)")?;
+    let mut bytes = 0;
+    for (blob, size) in added {
+        insert.execute(params![id, blob.as_slice(), size])?;
+        bytes += size;
+    }
+    Ok(bytes)
 }
 
 fn workspace(db: &Connection, id: &str, pinned: bool) -> Result<Workspace> {
@@ -263,7 +385,7 @@ pub(crate) fn reserve(tx: &Transaction<'_>, task: &Task) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn finish(tx: &Transaction<'_>, task: &Task) -> Result<()> {
+pub(crate) fn finish(tx: &Transaction<'_>, task: &Task, added: &Charges) -> Result<()> {
     let Some(input) = &task.workspace else {
         return Ok(());
     };
@@ -279,9 +401,10 @@ pub(crate) fn finish(tx: &Transaction<'_>, task: &Task) -> Result<()> {
             "INSERT INTO revisions VALUES (?,?,?,?)",
             params![input.id, saved.revision, input.revision, saved.tree],
         )?;
+        let bytes = record_blobs(tx, &input.id, added)?;
         if tx.execute(
             "UPDATE workspaces SET head=?, bytes=bytes+? WHERE id=? AND head=?",
-            params![saved.revision, saved.bytes, input.id, input.revision],
+            params![saved.revision, bytes, input.id, input.revision],
         )? != 1
         {
             return Err(storage("workspace head changed under reserved writer"));
