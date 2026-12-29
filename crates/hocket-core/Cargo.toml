@@ -27,6 +27,9 @@ tokio = { version = "1.53.4", features = ["full"] }
 tracing = "0.1.45"
 uuid = { version = "1.20.0", features = ["v4", "serde"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+gix-pack = { version = "0.78", default-features = false, features = ["streaming-input"] }
+
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1"
 

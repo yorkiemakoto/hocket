@@ -1,0 +1,116 @@
+"""Run or replay a paired Linux regression with the workspace benchmark."""
+import argparse
+import json
+import math
+import platform
+from pathlib import Path
+
+from workspaces import CLIENT, SAVED, TURNS, leg
+
+# For each binary the original order remains CWWC, WCCW. Swap which
+# binary goes first in each arm and again at the start of block two.
+ORDER = [(CLIENT, SAVED, SAVED, CLIENT), (SAVED, CLIENT, CLIENT, SAVED)]
+BUILDS = ("base", "head")
+SESSIONS = 2
+
+
+def plan():
+    for block, arms in enumerate(ORDER):
+        for i, arm in enumerate(arms):
+            for build in (BUILDS if (block + i) % 2 == 0 else BUILDS[::-1]):
+                yield build, arm
+
+
+def collect(args):
+    args.results.mkdir(parents=True, exist_ok=True)
+    for i, (build, arm) in enumerate(plan(), 1):
+        path = args.results / f"{i:02d}.json"
+        if path.exists():
+            raise ValueError(f"refusing to overwrite {path}")
+        print(f"{i:02d} {build} {arm}", flush=True)
+        row = leg(arm, SESSIONS, args.go.resolve(), daemon_path=getattr(args, build).resolve())
+        path.write_text(json.dumps(dict(build=build, **row)) + "\n")
+        print(f"    {row['seconds']:.3f} s, {len(row['cloned_files'])} clones", flush=True)
+
+
+def load(results):
+    expected = {(s, t, edit) for s in range(SESSIONS) for t in range(TURNS) for edit in (True, False)}
+    rows = []
+    ids = set()
+    for i, (build, arm) in enumerate(plan(), 1):
+        row = json.loads((results / f"{i:02d}.json").read_text())
+        assert (row["build"], row["arm"]) == (build, arm)
+        assert row["seconds"] > 0 and (not rows or row["fixture"] == rows[0]["fixture"])
+        assert len(row["imports_ns"]) == (SESSIONS if arm == SAVED else 0)
+        tasks = row["tasks"]
+        assert len(tasks) == len(expected)
+        assert {(t["session"], t["turn"], t["edit"]) for t in tasks} == expected
+        for t in tasks:
+            assert t["id"] not in ids
+            ids.add(t["id"])
+            assert t["submitted_ns"] <= t["first_ns"] <= t["exit_ns"] <= t["terminal_ns"] <= t["readable_ns"]
+        if arm == SAVED:
+            if build == "head":
+                (packed,) = row["packed_blobs"]
+                assert packed >= 1024
+            assert len(row["reused_blobs"]) == SESSIONS * TURNS
+        rows.append(row)
+    return rows
+
+
+def report(rows):
+    def per_fix(group, arm):
+        legs = [r for r in group if r["arm"] == arm]
+        return sum(r["seconds"] for r in legs) / (len(legs) * SESSIONS * TURNS)
+
+    def overhead(group):
+        return per_fix(group, SAVED) / per_fix(group, CLIENT) - 1
+
+    lines = [
+        "## Go 1.23.4 on Linux",
+        "",
+        "| Build | Client s/fix | Workspace s/fix | Overhead | Block 1 | Block 2 | Import s/fix | Read p95 ms | Cloned checkouts |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    times = []
+    for build in BUILDS:
+        group = [r for r in rows if r["build"] == build]
+        saved = [r for r in group if r["arm"] == SAVED]
+        tasks = [t for r in saved for t in r["tasks"]]
+        read = sorted((t["first_ns"] - t["submitted_ns"]) / 1e6 for t in tasks)
+        p95 = read[math.ceil(.95 * len(read)) - 1]
+        clones = sum(len(r["cloned_files"]) for r in saved)
+        imports = sum(sum(r["imports_ns"]) for r in saved) / 1e9 / (len(tasks) // 2)
+        times.append(per_fix(group, SAVED))
+        lines.append(f"| {build} | {per_fix(group, CLIENT):.4f} | {times[-1]:.4f} | {overhead(group):+.2%} "
+                     f"| {overhead(group[:4]):+.2%} | {overhead(group[4:]):+.2%} | {imports:.4f} "
+                     f"| {p95:.1f} | {clones}/{len(tasks)} |")
+    target = "met" if overhead([r for r in rows if r["build"] == "head"]) <= .05 else "missed"
+    lines += [
+        "",
+        f"The head build **{target}** the 5% mean overhead target against its client control.",
+        "",
+        f"Workspace time per verified fix changed by **{times[1] / times[0] - 1:+.2%}** from base to head.",
+        "",
+        "Each path completed 40 fixes per build in two sessions. Time includes startup, imports and shutdown. "
+        "Read p95 includes queueing and covers all workspace tasks. The workload changes a small Python file "
+        "in a full Go checkout. No Go compilation or model calls. Timing is descriptive on shared runners.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("results", type=Path)
+    for name in ("go", "base", "head"):
+        parser.add_argument("--" + name, type=Path)
+    args = parser.parse_args()
+    if not __debug__:
+        parser.error("run with assertions enabled")
+    if any((args.go, args.base, args.head)):
+        if platform.system() != "Linux" or not all((args.go, args.base, args.head)):
+            parser.error("measurement requires Linux, --go, --base and --head")
+        collect(args)
+    summary = report(load(args.results))
+    print(summary, end="")
+    (args.results / "report.md").write_text(summary)

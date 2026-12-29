@@ -937,3 +937,117 @@ async fn reject_a_private_store_redirected_to_another_workspaces_objects() {
     d.wait(&id, "completed").await;
     d.stop().await;
 }
+
+#[cfg(all(target_os = "linux", not(feature = "cgroup")))]
+#[tokio::test]
+async fn packed_linux_base_keeps_private_edits_and_rejects_missing_data() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let src = root.join("source");
+    for i in 0..1024 {
+        fs::write(src.join(format!("file-{i}")), format!("test-{i}\n")).unwrap();
+    }
+    fs::create_dir(src.join("sub")).unwrap();
+    fs::copy(src.join("file-0"), src.join("sub/duplicate")).unwrap();
+    fs::write(src.join("empty"), "").unwrap();
+    let common = "shared input\n".repeat(1024);
+    for suffix in ["one", "two"] {
+        fs::write(src.join(suffix), format!("{common}{suffix}\n")).unwrap();
+    }
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "large base"]);
+    git(root, &["repack", "-adf"]);
+    fs::write(src.join("loose"), "also imported\n").unwrap();
+    git(root, &["add", "loose"]);
+    git(root, &["commit", "-qm", "mixed packed and loose objects"]);
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    // A valid zlib stream of the right size under the wrong object name
+    // must not publish a base. Retry the same commit after restoring it.
+    let loose_path = |id: String| src.join(".git/objects").join(&id[..2]).join(&id[2..]);
+    let original = loose_path(git(root, &["rev-parse", "HEAD:loose"]));
+    fs::write(src.join("other"), "fake imported\n").unwrap();
+    let wrong = loose_path(git(root, &["hash-object", "-w", "other"]));
+    let saved = root.join("original");
+    fs::rename(&original, &saved).unwrap();
+    fs::rename(wrong, &original).unwrap();
+    let failure = d
+        .request(
+            "",
+            Some(&json!({"repo":"source","base_ref":"HEAD"})),
+            "",
+            500,
+        )
+        .await;
+    assert!(
+        failure["detail"]
+            .as_str()
+            .unwrap()
+            .contains("damaged source object"),
+        "{failure}"
+    );
+    fs::rename(saved, original).unwrap();
+    let (a, rev) = d.create().await;
+    let (b, old) = d.create().await;
+    let base = base_dir(root, &a);
+    assert_eq!(base, base_dir(root, &b));
+    let objects = base.join("store.git/objects");
+    for object in ["HEAD:file-0", "HEAD^{tree}", "HEAD:sub"] {
+        let oid = git(root, &["rev-parse", object]);
+        assert!(!objects.join(&oid[..2]).join(&oid[2..]).exists());
+    }
+    let packs: Vec<_> = fs::read_dir(objects.join("pack"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(packs.len(), 2);
+    assert!(packs
+        .iter()
+        .all(|p| p.metadata().unwrap().permissions().readonly()));
+    let index = packs
+        .iter()
+        .find(|p| p.extension().unwrap() == "idx")
+        .unwrap();
+    let listing = git(root, &["verify-pack", "-v", index.to_str().unwrap()]);
+    // Each blob must stand on its own. Delta entries have two extra columns.
+    assert!(listing
+        .lines()
+        .filter(|line| line.contains(" blob "))
+        .all(|line| line.split_whitespace().count() == 5));
+    let count = d.request(&a, None, "", 200).await["retained_bytes"]
+        .as_u64()
+        .unwrap();
+    let edit = json!({
+        "revision": rev,
+        "commands": ["echo changed >file-0 && rm file-1023"],
+        "save": true,
+    });
+    let task = d.job(&a, &edit, "").await;
+    let head = d.wait(&task, "completed").await["workspace"]["saved"]["revision"].clone();
+    assert_eq!(
+        d.request(&a, None, "", 200).await["retained_bytes"],
+        count + 8
+    );
+    d.stop().await;
+    fs::remove_dir_all(src).unwrap();
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let verify = concat!(
+        "grep -qx changed file-0 && grep -qx test-0 sub/duplicate && ",
+        "test ! -s empty && test ! -e file-1023 && ",
+        "grep -qx 'also imported' loose && grep -qx one one && grep -qx two two && ",
+        "git diff --cached --quiet",
+    );
+    let task = d
+        .job(&a, &json!({"revision":head,"commands":[verify]}), "")
+        .await;
+    d.wait(&task, "completed").await;
+    let body = json!({"revision":old,"commands":["grep -qx test-0 file-0 && grep -qx test-1023 file-1023"]});
+    let task = d.job(&b, &body, "").await;
+    d.wait(&task, "completed").await;
+    // Neither import nor restore should need an uncompressed seed here.
+    assert!(!base.join("checkout-base").exists());
+    // An absent pack must fail even after a successful restore.
+    fs::remove_file(index.with_extension("pack")).unwrap();
+    let task = d.job(&b, &body, "").await;
+    d.wait(&task, "failed").await;
+    d.stop().await;
+}
