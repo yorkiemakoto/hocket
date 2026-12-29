@@ -186,17 +186,18 @@ Retiring the last workspace on that base releases the cache. Linux uses
 up to four writers for large direct checkouts. Each occupied maintenance
 slot reduces that limit by one to leave room for saves and cleanup.
 
-At startup on Linux the daemon checks the filesystem of the task root
-(`--worktrees-root`). On OverlayFS a large direct checkout starts writing
-even when both maintenance slots are busy. Writers take batches of up
-to 512 paths. Between batches they check maintenance activity and the
-number of large direct checkouts on this root. They divide the remaining
-CPU capacity among checkouts, keeping at least one writer per checkout.
-The same writers continue while pressure is steady. When the budget
-changes, they finish their batches and resize the group. The checkout
-restores file order before pairing paths with their metadata.
-The two-slot limit on background maintenance still applies at handoff.
-Other filesystems keep the same writer count throughout each checkout.
+For direct Linux task checkouts of at least 1,024 files, each writer
+takes up to 256 paths at a time. The planner targets 2 MiB of already
+decoded content per batch. Larger cached files get their own batch.
+Uncached files count toward the path limit only, so planning needs no
+extra disk reads. Writers can claim more work as soon as they finish a
+batch. A slow batch leaves the others free to progress.
+
+Writers check maintenance activity between batches and resize the group
+when the budget changes. On OverlayFS the daemon also shares remaining
+CPU capacity among large direct checkouts and saves on the task root
+(`--worktrees-root`). Each checkout keeps at least one writer even when
+both maintenance slots are busy. The two-slot limit still applies at handoff.
 
 A writer records file identity, size, mode, mtime and ctime before commands
 start. The parallel Linux path takes these readings from the open file
@@ -287,6 +288,8 @@ On an OverlayFS task root with at least four CPUs, a cleanup slot may use
 one helper to remove independent subdirectories of a retired checkout.
 This requires procfs and at least 16 eligible subdirectories. The helper
 stops claiming work when it sees a large direct checkout or save in progress.
+While it finishes a subtree, checkouts count the helper against their
+writer budget in addition to the primary cleanup worker.
 Hocket pins the parent directories, checks ownership again after pruning
 and runs the normal recursive removal before acknowledging cleanup in
 SQLite. A missing helper or an incomplete pass leaves the remaining work
@@ -298,7 +301,7 @@ their share between batches, with at least one writer per checkout.
 The share returns when staging finishes, including on error. The main
 cleanup thread keeps removing files throughout.
 
-The OverlayFS checkout divides sorted batches into four contiguous ranges
+The large Linux checkout divides sorted batches into four contiguous ranges
 and takes one batch from each range in turn. This spreads concurrent file
 creation across the tree when a single directory spans many batches.
 The order stays fixed even if the number of writers changes. Metadata
@@ -508,13 +511,13 @@ artifact directory to `python scripts/bench/workspaces_linux.py`.
 Open [Actions → Benchmark](https://github.com/yorkiemakoto/hocket/actions/workflows/benchmark.yml),
 choose **Run workflow**, select the revision to test and set **mode** to
 `overlayfs`. The default `workspace_base` is `f78e5dd`, just before the
-OverlayFS change. To isolate the checkout and scan changes, compare
-with `ad45dcf` and set `ref` to the branch under test.
+OverlayFS change. To isolate the changes to file writing and cleanup
+contention, compare with `e232d35` and set `ref` to the branch under test.
 
 ```bash
 ref=main
 gh workflow run benchmark.yml --repo yorkiemakoto/hocket --ref "$ref" \
-  -f mode=overlayfs -f workspace_base=ad45dcfdba60c74ed8c143b6d9b9c291271ea378
+  -f mode=overlayfs -f workspace_base=e232d358ccaa15b5ee294c9458df395bc4ed9093
 ```
 
 Both release binaries run in the same offline Ubuntu container (4 CPUs,
@@ -538,8 +541,11 @@ Use **both** head blocks to judge the +5% target against the head's own
 client. The base-to-head change compares only the two workspace paths.
 Check first-read p95, peak pending cleanup at handoff and shutdown time
 together. Moving work into checkout or shutdown still costs wall time.
-The summary counts batches at each writer count and checkouts that changed
-parallelism. The raw `overlay_batches` arrays hold counts for one through
+When both builds report checkout stages and cleanup, compare file writing
+and removal within each 40-checkout block. Their durations can overlap.
+Batch counts depend on cache contents and the batch size used by each
+build. Use time per checkout for cross-build comparisons.
+The raw `overlay_batches` arrays hold counts for one through
 four writers in that order, one array per large direct checkout. Older
 recordings can still report time spent waiting before checkout. The
 separate fork test verifies revision isolation and recovery.

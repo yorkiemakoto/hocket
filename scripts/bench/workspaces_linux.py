@@ -215,6 +215,21 @@ def report(rows):
             lines.append("| " + " | ".join(row) + " |")
         lines += ["", "Times are independent p95s in ms. Queue time is removed per task before ranking. "
                   "The save scan covers edits only. A helper counts when it processed at least one file."]
+        saved = [r for r in rows if r["arm"] == SAVED]
+        if all({"materialize_us", "cleanup_us", "ack_us"} <= t.keys() for r in saved for t in r["tasks"]):
+            lines += ["", "| Workspace | Block | Write median ms | Write p95 ms | Removal p95 ms | Ack p95 ms |",
+                      "| --- | ---: | ---: | ---: | ---: | ---: |"]
+            for build in BUILDS:
+                legs = [r for r in saved if r["build"] == build]
+                for i, block in enumerate((legs[:2], legs[2:]), 1):
+                    tasks = [t for r in block for t in r["tasks"]]
+                    writes = [t["materialize_us"] / 1e3 for t in tasks]
+                    removal = p95(t["cleanup_us"] / 1e3 for t in tasks)
+                    ack = p95(t["ack_us"] / 1e3 for t in tasks)
+                    lines.append(f"| {build} | {i} | {statistics.median(writes):.1f} | {p95(writes):.1f} | "
+                                 f"{removal:.1f} | {ack:.1f} |")
+            lines += ["", "Each block covers 40 checkouts. Removal and its database acknowledgement can overlap "
+                      "later checkouts. These times cannot be added to estimate wall time."]
         head_reads = sorted((t for r in head for t in r["tasks"]), key=lambda t: t["first_ns"] - t["submitted_ns"])
         tail = head_reads[math.ceil(.95 * len(head_reads)) - 1]
         if "checkout_us" in tail:

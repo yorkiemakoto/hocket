@@ -17,8 +17,19 @@ pub(in crate::workspace) struct Base {
     pack: [Stamp; 2],
     tree: ObjectId,
     pub(super) index: Option<Box<[u8]>>,
-    blobs: HashMap<ObjectId, OnceLock<Box<[u8]>>>,
+    blobs: HashMap<ObjectId, Blob>,
     remaining: AtomicUsize,
+}
+
+// A checkout can reuse the same lookup when budgeting and writing. A
+// concurrent writer may populate the cell between those two operations.
+#[derive(Default)]
+pub(super) struct Blob(OnceLock<Box<[u8]>>);
+
+impl Blob {
+    pub(super) fn read(&self) -> Option<&[u8]> {
+        self.0.get().map(AsRef::as_ref)
+    }
 }
 
 fn identity(dir: &Path) -> Option<[Stamp; 2]> {
@@ -74,7 +85,7 @@ impl Cache {
         let capacity = MAX_BYTES - index.as_ref().map_or(0, |i| i.len());
         let blobs = files
             .into_values()
-            .map(|(_, id)| (id, OnceLock::new()))
+            .map(|(_, id)| (id, Blob::default()))
             .collect();
         let base = Arc::new(Base {
             dir: dir.into(),
@@ -109,12 +120,17 @@ impl Base {
         MAX_BYTES - self.remaining.load(Ordering::Relaxed)
     }
 
-    pub(super) fn read(&self, id: ObjectId) -> Option<&[u8]> {
-        self.blobs.get(&id)?.get().map(AsRef::as_ref)
+    pub(super) fn blob(&self, id: ObjectId) -> Option<&Blob> {
+        self.blobs.get(&id)
+    }
+
+    #[cfg(test)]
+    fn read(&self, id: ObjectId) -> Option<&[u8]> {
+        self.blob(id)?.read()
     }
 
     pub(super) fn remember(&self, id: ObjectId, data: &[u8]) -> Result<()> {
-        let Some(cell) = self.blobs.get(&id) else {
+        let Some(Blob(cell)) = self.blob(id) else {
             return Ok(());
         };
         if cell.get().is_some() || self.remaining.load(Ordering::Relaxed) < data.len() {
@@ -211,6 +227,7 @@ mod tests {
         base.remaining.store(7, Ordering::Relaxed);
         base.remember(blob, b"reviewed").unwrap();
         assert_eq!(base.read(blob), None);
+        let planned = base.blob(blob).unwrap();
         base.remaining.store(32, Ordering::Relaxed);
         std::thread::scope(|s| {
             for _ in 0..4 {
@@ -218,6 +235,7 @@ mod tests {
             }
         });
         let hit = cache.get(tmp.path(), tree).unwrap();
+        assert_eq!(planned.read(), Some(b"reviewed".as_slice()));
         assert_eq!(hit.read(blob), Some(b"reviewed".as_slice()));
         assert_eq!(hit.remaining.load(Ordering::Relaxed), 24);
         drop((base, hit));

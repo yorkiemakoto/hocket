@@ -151,8 +151,15 @@ fn overlaps(a: &Path, b: &Path) -> bool {
 
 const MAINTENANCE_SLOTS: usize = 2;
 
-// An in-flight save is also foreground I/O. Share the available workers
-// with it, and let optional cleanup helpers yield between subtrees.
+// A helper can still be removing its last subtree after a foreground
+// checkout starts. Keep it visible until it actually returns.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct OverlayPressure {
+    foreground: std::sync::atomic::AtomicUsize,
+    cleanup_helpers: std::sync::atomic::AtomicUsize,
+}
+
 #[cfg(any(target_os = "linux", test))]
 struct OverlayActivity<'a>(&'a std::sync::atomic::AtomicUsize);
 
@@ -183,8 +190,7 @@ pub(crate) struct Store {
     #[cfg(target_os = "linux")]
     cache: objects::cache::Cache,
     #[cfg(target_os = "linux")]
-    // Large direct checkouts and saves on an OverlayFS task root.
-    overlay_activity: Option<std::sync::atomic::AtomicUsize>,
+    overlay_pressure: Option<OverlayPressure>,
     // Short catalog operations use SQLite. Only diff/creation/removal need
     // this extra fence across filesystem operations. Admitted tasks have SQL pins.
     lifecycle: RwLock<()>,
@@ -250,7 +256,7 @@ impl Store {
             #[cfg(target_os = "linux")]
             cache: Default::default(),
             #[cfg(target_os = "linux")]
-            overlay_activity: {
+            overlay_pressure: {
                 use nix::sys::statfs::{statfs, OVERLAYFS_SUPER_MAGIC};
                 statfs(&scheduler.worktrees_root)
                     .is_ok_and(|fs| fs.filesystem_type() == OVERLAYFS_SUPER_MAGIC)
@@ -453,10 +459,10 @@ impl Store {
     ) -> Result<Staged> {
         #[cfg(target_os = "linux")]
         let _save = self
-            .overlay_activity
+            .overlay_pressure
             .as_ref()
             .filter(|_| baseline.large())
-            .map(OverlayActivity::new);
+            .map(|pressure| OverlayActivity::new(&pressure.foreground));
         self.tasks
             .verify(path.parent().ok_or_else(|| invalid("invalid checkout"))?)?;
         let (ws, tree) = db.revision(&input.id, &input.revision, true)?;
@@ -482,7 +488,7 @@ impl Store {
 
     pub(crate) fn overlay_task_root(&self) -> bool {
         #[cfg(target_os = "linux")]
-        return self.overlay_activity.is_some();
+        return self.overlay_pressure.is_some();
         #[cfg(not(target_os = "linux"))]
         false
     }
@@ -492,10 +498,10 @@ impl Store {
             .parent()
             .ok_or_else(|| invalid("invalid checkout"))?;
         #[cfg(target_os = "linux")]
-        if let Some(active) = &self.overlay_activity {
+        if let Some(pressure) = &self.overlay_pressure {
             return self
                 .tasks
-                .retire_with(root, |dir| retire::prune(dir, active));
+                .retire_with(root, |dir| retire::prune(dir, pressure));
         }
         self.tasks.retire(root)
     }

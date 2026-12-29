@@ -11,7 +11,7 @@ use std::thread;
 use nix::libc;
 use nix::sys::statfs::{statfs, PROC_SUPER_MAGIC};
 
-use super::MAINTENANCE_SLOTS;
+use super::{OverlayActivity, OverlayPressure, MAINTENANCE_SLOTS};
 
 // Limit planning even if a command left an unusually wide directory tree.
 const MAX_PARENTS: usize = 32;
@@ -65,10 +65,10 @@ impl Plan {
         Ok(plan)
     }
 
-    fn remove(&self, active: &AtomicUsize) -> io::Result<()> {
+    fn remove(&self, pressure: &OverlayPressure) -> io::Result<()> {
         let next = AtomicUsize::new(0);
         let run = |helper: bool| -> io::Result<()> {
-            while !helper || active.load(Relaxed) == 0 {
+            while !helper || pressure.foreground.load(Relaxed) == 0 {
                 let Some(path) = self.paths.get(next.fetch_add(1, Relaxed)) else {
                     break;
                 };
@@ -77,7 +77,10 @@ impl Plan {
             Ok(())
         };
         thread::scope(|scope| {
-            let helper = thread::Builder::new().spawn_scoped(scope, || run(true))?;
+            let helper = thread::Builder::new().spawn_scoped(scope, || {
+                let _helper = OverlayActivity::new(&pressure.cleanup_helpers);
+                run(true)
+            })?;
             let primary = run(false);
             let secondary = helper
                 .join()
@@ -87,18 +90,18 @@ impl Plan {
     }
 }
 
-pub(super) fn prune(checkout: &File, active: &AtomicUsize) -> bool {
+pub(super) fn prune(checkout: &File, pressure: &OverlayPressure) -> bool {
     // At most one helper per maintenance permit. No waiting for CPU or
     // another checkout. A large checkout or save stops further helper claims.
-    if active.load(Relaxed) != 0
+    if pressure.foreground.load(Relaxed) != 0
         || thread::available_parallelism().map_or(1, usize::from) < 2 * MAINTENANCE_SLOTS
         || !statfs("/proc/self/fd").is_ok_and(|s| s.filesystem_type() == PROC_SUPER_MAGIC)
     {
         return false;
     }
     if let Ok(plan) = Plan::collect(checkout) {
-        if plan.paths.len() >= MIN_SUBTREES && active.load(Relaxed) == 0 {
-            let removed = plan.remove(active);
+        if plan.paths.len() >= MIN_SUBTREES && pressure.foreground.load(Relaxed) == 0 {
+            let removed = plan.remove(pressure);
             tracing::debug!(target: "hocket::timing", subtrees = plan.paths.len(),
                 complete = removed.is_ok(), "workspace parallel cleanup");
             return true;
@@ -131,7 +134,9 @@ mod tests {
         let original = checkout.join("repo/old");
         fs::rename(&parent, &original).unwrap();
         symlink(&other, &parent).unwrap();
-        plan.remove(&AtomicUsize::new(0)).unwrap();
+        let pressure = OverlayPressure::default();
+        plan.remove(&pressure).unwrap();
+        assert_eq!(pressure.cleanup_helpers.load(Relaxed), 0);
         assert_eq!(fs::read_dir(original).unwrap().count(), 0);
         assert_eq!(fs::read(other.join("lib/keep")).unwrap(), b"other");
     }
@@ -141,7 +146,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = File::open(temp.path()).unwrap();
         symlink(temp.path(), temp.path().join("repo")).unwrap();
-        assert!(!prune(&dir, &AtomicUsize::new(1)));
+        let pressure = OverlayPressure::default();
+        let _writer = OverlayActivity::new(&pressure.foreground);
+        assert!(!prune(&dir, &pressure));
         assert!(Plan::collect(&dir).is_err());
     }
 }
