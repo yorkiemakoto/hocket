@@ -1,0 +1,33 @@
+{
+  "name": "dsh-hocket",
+  "version": "0.1.0",
+  "description": "Try and review alternative fixes in Hocket workspaces from DeepSeek Harness",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yorkiemakoto/hocket.git",
+    "directory": "plugins/dsh"
+  },
+  "type": "module",
+  "main": "./src/index.js",
+  "files": [
+    "src",
+    "cordis.patch.yml"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "test:integration": "node --test test/integration.js",
+    "test:profile": "node --test test/profile.js"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
+  }
+}

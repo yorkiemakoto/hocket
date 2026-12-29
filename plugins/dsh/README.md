@@ -1,0 +1,160 @@
+# Hocket for DeepSeek Harness
+
+Try two fixes to the same bug while keeping your current edits. Start in
+a local Git repository, let [DSH](https://github.com/deepseek-ai/deepseek-harness)
+work in named Hocket trials, then review and bring back one patch. The trials
+share a starting snapshot and keep independent revision histories. Your
+conversation stays in DSH.
+
+> **Use only on a trusted local machine.** A Hocket checkout separates files.
+> Commands run **outside the DSH sandbox** as the daemon user. An absolute
+> path, network request or background process can affect the host. Inspect
+> each approval request, including any scripts the command runs. Keep the
+> unauthenticated daemon on loopback. Use one trust domain per daemon.
+
+## Install from source
+
+Use Linux or macOS with Git, stable Rust, a C compiler, Node.js, pnpm and
+the [DSH CLI](https://github.com/deepseek-ai/deepseek-harness#readme).
+The native profile test covers DSH `0.4.0-rc.2` on Node 26.13.1.
+The plugin needs a workspace-enabled `hocketd` on the same machine.
+
+From the Hocket repository root, build the daemon and link the plugin
+into your Web profile. Dumping the Web configuration first initializes the
+profile from DSH's Web template on first use.
+
+```sh
+cargo build --locked -p hocketd
+npm ci --ignore-scripts --prefix plugins/dsh
+dsh web --dump-config > /dev/null
+dsh plugin --profile web add ./plugins/dsh
+dsh web --dump-config | grep dsh-hocket
+```
+
+Start the daemon with a private data directory outside your project.
+Keep that directory and reuse it across restarts.
+
+```sh
+umask 077
+data="$HOME/.local/share/hocket-dsh"
+mkdir -p "$data"
+./target/debug/hocketd --addr 127.0.0.1:8787 \
+  --database "$data/tasks.db" --workspaces-root "$data/spaces" \
+  --worktrees-root "$data/trees" --outputs-root "$data/outputs"
+```
+
+If another service uses 8787, change the port in `--addr` and set
+`HOCKET_DSH_PORT` to the same number when launching DSH. Restart DSH after
+linking. To uninstall, run `dsh plugin --profile web remove dsh-hocket`.
+
+## Try two fixes
+
+In another terminal, run `dsh web` from the root of the project you want to
+edit. Open a local session there with workspace writes and approval prompts
+enabled. Enter the following as a slash command.
+
+```text
+/hocket start minimal refactor
+```
+
+Then send the agent a normal message. For example, in a Python project
+with a failing boundary test, try this prompt.
+
+> Use only the Hocket tools for this experiment. In minimal, fix the
+> off-by-one in queue_limit.py with the smallest change. In refactor,
+> extract the capacity check into a helper. Use hocket_run with save=true
+> for edits, then run python3 -m unittest with save=false in each trial.
+> Show me both diffs and test results. Leave the original checkout alone.
+
+Inspect the command and approve each call you want to run. DSH's normal
+shell and file tools still point at your original checkout. The plugin
+does not replace those tools or start extra model sessions.
+
+```text
+/hocket diff minimal
+/hocket diff refactor
+```
+
+Copy the `/hocket apply` line from the end of the diff you prefer. It
+contains the full reviewed revision ID. A new save requires a fresh review.
+Check `git diff` and `git status`, then remove the trials when done.
+
+```text
+/hocket drop all
+```
+
+## Commands
+
+| In DSH | Effect |
+| --- | --- |
+| `/hocket start a b` | Capture the current tracked files once and fork independent trials. Choose one to eight names such as `a` or `fix-2`. |
+| `/hocket list` | Show trial names, recorded revisions and omitted file counts for this session. |
+| `/hocket fork a c` | Start `c` from the saved files in `a`. Later saves in either trial stay separate. |
+| `/hocket diff a` | Show the cumulative Git diff from the starting snapshot. |
+| `/hocket apply a REVISION` | Check the exact reviewed patch and apply it to your working tree. The real index and branch stay unchanged. |
+| `/hocket drop a` or `/hocket drop all` | Delete the selected workspace or the group and forget its session bindings. Task records and logs remain. |
+
+## What the agent can do
+
+- `hocket_list({})` returns trial names and revision IDs.
+- `hocket_run({ trial: "a", command: "python3 -m unittest" })` runs a
+  foreground command in a fresh checkout of the recorded revision. Check
+  `state`, `stdout`, `stderr` and `error`. The result also includes the task
+  ID, current revision and omitted file count. The plugin keeps the last
+  16,384 characters per log. Daemon output limits still apply.
+- `hocket_run({ trial: "a", command: "echo ready > check.txt", save: true, include_new: ["check.txt"] })`
+  saves changes on success. Declare each new file to keep. Other new files
+  count toward `omitted`. Failed commands and tests with `save: false` leave
+  the recorded revision intact.
+- `hocket_diff({ trial: "a" })` returns the saved patch. Only a human
+  `/hocket diff` command enables the matching `/hocket apply` command.
+
+Each command requires a fresh `allowed-once` decision from DSH. Read-only
+mode, missing approval UI and automatic refusal policies block execution.
+Commands get a minimal environment with `PATH=/usr/bin:/bin` and a private
+home. Use absolute tool paths for other installations. Keep secrets out of
+commands and logs. Hocket persists both, and DSH may send tool results to
+your configured model.
+
+## Snapshot and recovery limits
+
+- Run from a Git root with a commit. The plugin uses the paths in the
+  index and their **current on-disk contents**, including staged additions
+  and unstaged edits. Untracked files, ignored build output and Git history
+  are excluded. Capture reads the tracked files into a temporary Git
+  database. Allow space for that import. Pause other writers during capture
+  and apply. Resolve merge conflicts first. Sparse entries, symlinks and
+  submodules are unsupported.
+- The plugin checks the original HEAD and tracked tree, reconstructs the
+  candidate tree in a private index and checks the patch against local
+  files before writing. A conflicting untracked file or incomplete binary
+  diff blocks apply. The daemon caps the diff at 1 MiB. A filesystem failure
+  during the final Git write may need manual recovery.
+- The DSH storage domain remembers bindings by session ID. Resume the
+  same session in the same project with the same daemon data. Workspace
+  lifetime defaults to 24 hours from creation. Use `/hocket drop all` to
+  clear expired bindings. The plugin never automatically retries creation
+  or a command. A lost response can leave a workspace until expiry. If
+  cancellation races with a save, inspect the reported task before
+  continuing. Fork the last recorded revision to continue from known files.
+
+See [workspace storage and quotas](https://github.com/yorkiemakoto/hocket/blob/main/docs/workspaces.md)
+and the [command environment](https://github.com/yorkiemakoto/hocket/blob/main/docs/reference.md#command-environment).
+
+## Test locally
+
+From the Hocket repository root, after building the daemon and installing
+dependencies, run the same checks as the plugin workflow.
+
+```sh
+cd plugins/dsh
+npm test
+npm run test:integration
+npm run test:profile
+npm pack --dry-run
+```
+
+The profile test needs `dsh` and `pnpm` on `PATH`. It uses a temporary
+profile, real command and tool registries, a scripted approval for one
+fixture edit and a private daemon on an ephemeral port. It makes no
+model requests.
