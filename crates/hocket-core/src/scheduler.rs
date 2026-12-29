@@ -19,7 +19,9 @@ use crate::metrics::{Metrics, MetricsSnapshot};
 use crate::model::{now_ms, LeaseSummary, Task, TaskId, TaskSpec, TaskState};
 use crate::singleflight::{self, Singleflight};
 use crate::state::TaskStore;
-use crate::workspace::{Binding, Checkpoint, Store, Workspace, WorkspaceConfig, WorkspaceTask};
+use crate::workspace::{
+    Baseline, Binding, Checkpoint, Store, Workspace, WorkspaceConfig, WorkspaceTask,
+};
 use crate::worktree::WorktreeBackend;
 
 /// Scheduler sizing and paths.
@@ -847,10 +849,12 @@ impl TaskScheduler {
         let spec = task.spec;
         // Keep the leases and cancellation receiver outside the backend
         // future so a panicking plugin still goes through terminal publication.
+        let mut baseline = None;
         let execution = self.execute(
             &queued,
             &spec,
             task.workspace.as_ref(),
+            &mut baseline,
             &mut leases,
             &mut cancel,
         );
@@ -862,7 +866,7 @@ impl TaskScheduler {
             )),
         };
         if let Some(input) = task.workspace {
-            self.finish_workspace(&queued, input, &cancel, failure, leases)
+            self.finish_workspace(&queued, input, baseline, &cancel, failure, leases)
                 .await;
             lock(&self.inner.lifecycle).running.remove(id);
             return;
@@ -912,6 +916,7 @@ impl TaskScheduler {
         &self,
         queued: &QueuedTask,
         input: Binding,
+        baseline: Option<Baseline>,
         cancel: &watch::Receiver<bool>,
         mut failure: Option<HocketError>,
         mut leases: TaskLeases,
@@ -936,7 +941,8 @@ impl TaskScheduler {
                 let _permit = permit;
                 let (store, db) = scheduler.workspace_store()?;
                 let path = path.ok_or_else(|| storage("missing workspace checkout"))?;
-                store.stage(db, &input, &path)
+                let baseline = baseline.ok_or_else(|| storage("missing workspace baseline"))?;
+                store.stage(db, &input, &path, baseline)
             })
             .await
             .map_err(|e| HocketError::UncertainCheckout(e.to_string()))
@@ -987,6 +993,7 @@ impl TaskScheduler {
         queued: &QueuedTask,
         spec: &TaskSpec,
         workspace: Option<&Binding>,
+        baseline: &mut Option<Baseline>,
         leases: &mut TaskLeases,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<()> {
@@ -1006,12 +1013,14 @@ impl TaskScheduler {
             let scheduler = self.clone();
             let input = ws.clone();
             let id = id.clone();
-            tokio::task::spawn_blocking(move || {
+            let (path, initial) = tokio::task::spawn_blocking(move || {
                 let (store, db) = scheduler.workspace_store()?;
                 store.restore(db, &id, &input)
             })
             .await
-            .map_err(storage)??
+            .map_err(storage)??;
+            *baseline = initial;
+            path
         } else {
             self.create_worktree(spec, id).await?
         };

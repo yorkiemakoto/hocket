@@ -93,10 +93,36 @@ and the input revision as its synthetic `spec.repo` and `spec.base_ref`.
 
 Hocket imports only the pinned commit and its file tree into a private shallow
 Git repository. Each task gets a detached checkout with the index at the
-base. Saved changes appear as ordinary working directory edits. A save reads
+base. Saved changes appear as ordinary working directory edits. A save captures
 the final files, including executable bits and deletions. Git staging, local
 commits, hooks, filters, empty directories, task logs and the task's home
 directory stay out of the snapshot.
+
+### Checkout and save costs
+
+When the storage and task roots support file cloning, Hocket also builds a
+private, uncompressed copy of the imported tree. On APFS it clones that
+directory with `clonefile`, then removes paths that changed or disappeared.
+On Linux it issues [FICLONE](https://man7.org/linux/man-pages/man2/ioctl_ficlone.2.html)
+for each unchanged regular file. The daemon checks the actual roots at startup.
+Unsupported clones and cross-device checkouts use ordinary private Git reads.
+Neither path hard-links writable files. The daemon creates a new Git index
+at the base commit for every task.
+
+The cache holds only the original tree. Hocket reads changed paths from
+the requested revision and checks that cloned blobs still exist in Git.
+Restart discards complete and partial caches and rebuilds on demand. Allow
+space for one extra working copy per cached workspace, plus any data the
+task changes. Large imports and Linux file cloning can use up to four
+threads per operation, including the calling thread.
+
+A writer records file identity, size, mode, mtime and ctime before commands
+start. It scans the checkout again on save. A match can reuse the prior
+blob only when its ctime is strictly earlier than the final index write
+on the same device. Ambiguous timestamps, replacements and metadata changes force a
+reread. The scan still checks file types, link counts, new paths, deletions
+and the full logical byte budget. Only changed tree paths need editing.
+Treat the daemon's private files as off limits to commands and other writers.
 
 Small UTF-8 text edits use an in-process unified diff with full object IDs.
 Changes involving attributes, additions, deletions, mode changes, quoted
@@ -152,7 +178,7 @@ daemon's files directly are outside the trust model. Check for surviving
 writers after a crash. These workspaces provide no sandbox, remote replication,
 process restore or fork operation.
 
-## Small local comparison
+## Measure persistence overhead
 
 The [driver](../scripts/bench/workspaces.py) runs two concurrent sessions
 against a release daemon with SQLite, one CPU slot and one I/O slot. Each
@@ -173,6 +199,71 @@ python scripts/bench/workspaces.py "$results"
 
 ### Measured overhead
 
+#### Go source tree
+
+Two sessions used a full checkout of [Go 1.23.4](https://github.com/golang/go/tree/194de8fbfaf4c3ed54e1a3c1b14fc67a830b8d95)
+with 13,244 upstream files (121,823,525 bytes) and a 225-byte `rules.py`
+fixture. Each edit changed one comparison in the fixture. A fresh task
+tested the accumulated fixes. An untimed check repaired a deliberately
+broken bound in `src/runtime/runtime-gdb.py`, restarted the daemon with the
+source unavailable, checked five indices and reproduced the upstream Git
+tree. No Go build or external model ran.
+
+| Host and build | Client s/fix | Workspace s/fix | Overhead | Two block results |
+| --- | ---: | ---: | ---: | ---: |
+| APFS, `dfbfb2c` | 2.0379 | 4.5655 | +124.03% | +129.94%, +118.11% |
+| APFS, copy-on-write | 2.0781 | 1.7779 | **−14.44%** | −13.57%, −15.34% |
+| Linux, `dfbfb2c` | 0.4480 | 1.3842 | +208.99% | +188.12%, +232.08% |
+| Linux, copy-on-write | 0.4501 | 0.6588 | **+46.36%** | +19.61%, +80.25% |
+
+The first block ran client, workspace, workspace, client. The second
+block swapped the arms. Each leg used a fresh release daemon with SQLite,
+one CPU slot and one I/O slot. Each path completed 40 verified fixes (80 tasks
+per path). The ratio compares total wall time per verified fix, including startup,
+two imports per workspace leg, diff retrieval or client persistence and
+shutdown with cleanup drained. This benchmark charges a complete private
+history to each session. The client still needs its source repository.
+
+APFS met the 5% target in both blocks. Linux missed it in both. Initial
+imports accounted for 0.1299 of the 0.2087 extra seconds per fix on Linux.
+Subtracting just the import intervals leaves **+17.51%**. For Linux verification
+tasks, p95 time from submission to first read after subtracting queue time
+was 334 ms for workspaces and 162 ms for the client. Per-file cloning still
+creates every entry in the checkout.
+
+In a separate check on each host all 20 workspace checkouts used cloning.
+Each of the ten saves reused 13,244 unchanged blobs. Across filesystems
+on Linux, all ten edits and checks passed using Git without cloning.
+
+The cache trades space for time. At the end of a two-session leg, the
+workspace roots held 332.0 MB of logical file lengths, up from 88.4 MB.
+These sums do not measure allocated blocks or account for shared extents.
+At handoff up to three completed checkouts awaited cleanup on the Mac and
+two on Linux. Shutdown drained them all.
+
+The Mac ran macOS 27.0 on Apple silicon with APFS. Linux 7.2.11 ran
+in a local arm64 VM with an
+XFS-backed OverlayFS, a four-CPU container quota and a 2,900 MiB memory limit.
+Compare the two paths within each row. The two blocks describe run-to-run
+variation and give no guarantee about other hosts, filesystems, larger
+edits or sustained load.
+
+With the same release build and SDK, provide a local shallow clone. Keep
+6 GiB free next to the clone. The driver checks the pinned commit and tree,
+then builds each disposable fixture without changing the upstream repository.
+
+```bash
+work=$(mktemp -d)
+git clone --no-checkout --depth=1 --no-tags --single-branch --branch go1.23.4 \
+  https://github.com/golang/go.git "$work/go"
+python scripts/bench/workspaces.py --go "$work/go" > "$work/results.json"
+python scripts/bench/workspaces.py "$work/results.json"
+```
+
+#### One-file control before copy-on-write
+
+These historical measurements compare `ce288a3` and `7fb66e8`.
+
 On this two-session workload, retaining a revision added **1.21%** to
 machine time per verified fix (118.70 ms vs 117.28 ms). The eight blocks
 ranged from −1.81% to +2.70%. All finished under the 5% target for this
@@ -183,7 +274,7 @@ macOS 27.0, Git 2.54.0 and Python 3.12.16 driving Python 3.9.6 tasks.
 Each column includes 160 verified repairs across 320 tasks. Latencies are
 nearest-rank p50 / p95 across all tasks.
 
-| Metric | Original client | Original workspace | Current client | Current workspace |
+| Metric | Original client | Original workspace | `7fb66e8` client | `7fb66e8` workspace |
 | --- | ---: | ---: | ---: | ---: |
 | Machine-seconds per verified fix | 0.11804 | 0.15734 | 0.11728 | 0.11870 |
 | Submission to first file read (ms) | 98.906 / 121.205 | 72.315 / 138.825 | 78.279 / 118.544 | 67.763 / 113.009 |
@@ -198,13 +289,12 @@ waiting for a specific edit still pays for the save and diff. Across the
 for the client.
 
 A separate **single-session** check removed the opportunity to overlap a
-save with another session's command. The current build took 0.1268 vs
+save with another session's command. The `7fb66e8` build took 0.1268 vs
 0.1246 machine-seconds per fix (**+1.78%**, 80 fixes per path). Three of
 eight blocks exceeded 5%, with a high of 6.04%. These are small-sample
-averages. Large repositories, other devices and sustained traffic remain
-unmeasured.
+averages. They do not establish sustained capacity.
 
-### Repeat the measurement
+### Repeat the one-file measurement
 
 Each block used both release binaries. The older build was
 [`ce288a3`](https://github.com/yorkiemakoto/hocket/commit/ce288a316f83b0f7876efd0137f0716c2ec0bea5).
@@ -216,7 +306,8 @@ run (+13.43%) included an unusually slow first client startup. An interim
 build that overlapped only the last flush measured +5.31% over eight blocks.
 
 To run the same order, provide the path to the older release binary in
-`OLD_HOCKETD` and build the current binary as above.
+`OLD_HOCKETD` and build the comparison binary as above. Use `7fb66e8` to
+repeat the historical test.
 
 ```bash
 python - <<'PY'

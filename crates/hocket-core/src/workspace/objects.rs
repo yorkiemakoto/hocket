@@ -7,6 +7,7 @@ use gix::objs::{tree::EntryKind, Write as _};
 use gix::{ObjectId, Repository};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::process::{Command, Stdio};
 
 const MAX_FILES: usize = 100_000;
@@ -158,12 +159,43 @@ fn init_git(
     Ok(())
 }
 
+// Both raw import and Linux reflink creation do per-file I/O. Use at
+// most three helpers, inline small jobs and join before using the tree.
+fn file_chunks<T: Sync, U: Send>(
+    files: &[T],
+    work: impl Fn(&[T]) -> Result<U> + Send + Clone,
+) -> Result<Vec<U>> {
+    if files.len() < 1024 {
+        return Ok(vec![work(files)?]);
+    }
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    std::thread::scope(|scope| {
+        let mut chunks = files.chunks(files.len().div_ceil(workers));
+        let first = chunks.next().unwrap();
+        let mut handles = Vec::new();
+        for chunk in chunks {
+            let work = work.clone();
+            handles.push(std::thread::Builder::new().spawn_scoped(scope, move || work(chunk))?);
+        }
+        let mut values = vec![work(first)?];
+        for handle in handles {
+            values.push(
+                handle
+                    .join()
+                    .map_err(|_| git_error("workspace I/O thread panicked"))??,
+            );
+        }
+        Ok(values)
+    })
+}
+
 pub(super) fn import(
     source: &Path,
     base_ref: &str,
     dir: &Path,
     revision: String,
     limit: u64,
+    clone_checkouts: bool,
 ) -> Result<(String, Checkpoint)> {
     let (src, base) = GixBackend::resolve(source, base_ref, gix_options())?;
     if overlaps(&src.git_dir().canonicalize()?, dir.parent().unwrap()) {
@@ -182,17 +214,33 @@ pub(super) fn import(
     let root = commit.tree_id().map_err(git_error)?.detach();
     let files = entries(&src, root)?;
     let mut bytes = 0;
-    for (_, id) in files.values() {
+    let seed = dir.join(cow::BASE);
+    if clone_checkouts {
+        fs::create_dir(&seed)?;
+    }
+    let mut paths = Vec::with_capacity(files.len());
+    for (name, &(kind, id)) in &files {
         charge(
             &mut bytes,
-            src.find_header(*id).map_err(git_error)?.size(),
+            src.find_header(id).map_err(git_error)?.size(),
             limit,
         )?;
-        let blob = src.find_blob(*id).map_err(git_error)?;
-        if dest.write_blob(&blob.data).map_err(git_error)?.detach() != *id {
-            return Err(git_error("damaged source blob"));
-        }
+        paths.push((name.as_str(), kind, id));
     }
+    let source = src.clone();
+    let store = dest.clone();
+    file_chunks(&paths, move |chunk| {
+        for &(name, kind, id) in chunk {
+            let blob = source.find_blob(id).map_err(git_error)?;
+            if store.write_blob(&blob.data).map_err(git_error)?.detach() != id {
+                return Err(git_error("damaged source blob"));
+            }
+            if clone_checkouts {
+                write_file(&seed, name, kind, &blob.data)?;
+            }
+        }
+        Ok(())
+    })?;
     if build_tree(&dest, files)? != root
         || dest
             .objects
@@ -210,16 +258,212 @@ pub(super) fn import(
     Ok((base.to_string(), saved))
 }
 
+fn write_file(root: &Path, name: &str, kind: EntryKind, data: &[u8]) -> Result<()> {
+    let target = root.join(name);
+    fs::create_dir_all(target.parent().unwrap())?;
+    let mut file = File::create_new(target)?;
+    file.write_all(data)?;
+    if kind == EntryKind::BlobExecutable {
+        file.set_permissions(fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+fn materialize(src: &Repository, root: &Path, files: &Files) -> Result<()> {
+    for (name, &(kind, id)) in files {
+        let blob = src.find_blob(id).map_err(git_error)?;
+        write_file(root, name, kind, &blob.data)?;
+    }
+    Ok(())
+}
+
+// The cache must never mask a missing authoritative blob.
+fn check_blob(src: &Repository, id: ObjectId) -> Result<()> {
+    if !src.has_object(id) {
+        return Err(git_error("missing workspace object"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn clone_files(
+    src: &Repository,
+    seed: &Path,
+    path: &Path,
+    base: &Files,
+    target: &Files,
+) -> Result<bool> {
+    if !cow::clone_into(seed, path)? {
+        // A failed directory clone may leave a partial hierarchy.
+        if path.try_exists()? {
+            fs::remove_dir_all(path)?;
+        }
+        return Ok(false);
+    }
+    // Apply the base-to-revision delta to the new copy only. Remove before
+    // adding, including empty ancestors for directory-to-file transitions.
+    for (name, value) in base {
+        if target.get(name) == Some(value) {
+            check_blob(src, value.1)?;
+            continue;
+        }
+        let file = path.join(name);
+        fs::remove_file(&file)?;
+        for parent in file.ancestors().skip(1).take_while(|p| *p != path) {
+            match fs::remove_dir(parent) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clone_files(
+    src: &Repository,
+    seed: &Path,
+    path: &Path,
+    base: &Files,
+    target: &Files,
+) -> Result<bool> {
+    fs::create_dir(path)?;
+    let files: Vec<_> = target
+        .iter()
+        .filter(|(name, value)| base.get(*name) == Some(*value))
+        .map(|(name, value)| (name, *value))
+        .collect();
+    let store = src.clone();
+    let results = file_chunks(&files, move |chunk| {
+        let mut last = PathBuf::new();
+        for &(name, (kind, id)) in chunk {
+            check_blob(&store, id)?;
+            let file = path.join(name);
+            let parent = file.parent().unwrap();
+            if parent != last {
+                fs::create_dir_all(parent)?;
+                last = parent.to_owned();
+            }
+            if !cow::clone_into(&seed.join(name), &file)? {
+                return Ok(false);
+            }
+            if kind == EntryKind::BlobExecutable {
+                fs::set_permissions(file, fs::Permissions::from_mode(0o755))?;
+            }
+        }
+        Ok(true)
+    })?;
+    let done = results.into_iter().all(|cloned| cloned);
+    if !done {
+        fs::remove_dir_all(path)?;
+    }
+    Ok(done)
+}
+
+fn restore_files(
+    src: &Repository,
+    dir: &Path,
+    path: &Path,
+    base: ObjectId,
+    target: &Files,
+) -> Result<()> {
+    let original = entries(src, base)?;
+    if cow::prepare(dir, |dest| materialize(src, dest, &original))?
+        && clone_files(src, &dir.join(cow::BASE), path, &original, target)?
+    {
+        let mut cloned = 0;
+        for (name, &(kind, id)) in target {
+            if original.get(name) == Some(&(kind, id)) {
+                cloned += 1;
+            } else {
+                let blob = src.find_blob(id).map_err(git_error)?;
+                write_file(path, name, kind, &blob.data)?;
+            }
+        }
+        tracing::debug!(target: "hocket::timing", cloned, "workspace cloned");
+        Ok(())
+    } else {
+        fs::create_dir(path)?;
+        materialize(src, path, target)
+    }
+}
+
+// Capture this outside the task's writable .git directory. A command can
+// change or replace its own index, reset mtime or stage an arbitrary tree.
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    dev: u64,
+    inode: u64,
+    len: u64,
+    mode: u32,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl Stamp {
+    fn new(m: &fs::Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            inode: m.ino(),
+            len: m.len(),
+            mode: m.mode(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+        }
+    }
+}
+
+pub(crate) struct Baseline {
+    files: Files,
+    stamps: BTreeMap<String, Stamp>,
+}
+
+impl Baseline {
+    fn capture(root: &Path, files: Files, fence: &fs::Metadata) -> Result<Self> {
+        let mut stamps = BTreeMap::new();
+        let boundary = (fence.ctime(), fence.ctime_nsec());
+        for name in files.keys() {
+            let meta = root.join(name).symlink_metadata()?;
+            if !meta.is_file() || meta.nlink() != 1 {
+                return Err(invalid("invalid workspace checkout"));
+            }
+            let stamp = Stamp::new(&meta);
+            // Files in the same timestamp tick as the end of checkout may
+            // have indistinguishable writes. Re-read those and coarse clocks.
+            if stamp.dev == fence.dev() && stamp.ctime.1 != 0 && stamp.ctime < boundary {
+                stamps.insert(name.clone(), stamp);
+            }
+        }
+        Ok(Self { files, stamps })
+    }
+}
+
 pub(super) fn checkout(
     dir: &Path,
     base: &str,
     tree: &str,
     path: &Path,
     caps: gix::fs::Capabilities,
-) -> Result<()> {
+    cow: bool,
+    save: bool,
+) -> Result<Option<Baseline>> {
     let bare = dir.join("store.git");
-    let src = open_store(&bare)?;
-    fs::create_dir(path)?;
+    let mut src = open_store(&bare)?;
+    // The revision, original tree and base index share most subtrees.
+    src.object_cache_size_if_unset(4 * 1024 * 1024);
+    let base_tree = src
+        .find_commit(oid(base)?)
+        .map_err(git_error)?
+        .tree_id()
+        .map_err(git_error)?;
+    let files = entries(&src, oid(tree)?)?;
+    if cow {
+        restore_files(&src, dir, path, base_tree.detach(), &files)?;
+    } else {
+        fs::create_dir(path)?;
+        materialize(&src, path, &files)?;
+    }
     let admin = path.join(".git");
     init_git(&admin, src.object_hash(), caps, false)?;
     fs::write(admin.join("HEAD"), format!("{base}\n"))?;
@@ -230,26 +474,15 @@ pub(super) fn checkout(
     )?;
     // A fresh index always describes the base. Even a checkpoint from a
     // task that ran git add/commit restores as ordinary uncommitted edits.
-    let base_tree = src
-        .find_commit(oid(base)?)
-        .map_err(git_error)?
-        .tree_id()
-        .map_err(git_error)?;
     let index = src.index_from_tree(&base_tree).map_err(git_error)?;
+    let index_file = File::create_new(admin.join("index"))?;
+    let mut file = std::io::BufWriter::new(&index_file);
     index
-        .write_to(File::create_new(admin.join("index"))?, Default::default())
+        .write_to(&mut file, Default::default())
         .map_err(git_error)?;
-    for (name, (kind, id)) in entries(&src, oid(tree)?)? {
-        let target = path.join(name);
-        fs::create_dir_all(target.parent().unwrap())?;
-        let mut file = File::create_new(target)?;
-        let blob = src.find_blob(id).map_err(git_error)?;
-        file.write_all(&blob.data)?;
-        if kind == EntryKind::BlobExecutable {
-            file.set_permissions(fs::Permissions::from_mode(0o755))?;
-        }
-    }
-    Ok(())
+    file.flush()?;
+    save.then(|| Baseline::capture(path, files, &index_file.metadata()?))
+        .transpose()
 }
 
 pub(super) fn snapshot(
@@ -258,10 +491,14 @@ pub(super) fn snapshot(
     path: &Path,
     include: &[String],
     budget: u64,
+    baseline: Baseline,
 ) -> Result<Checkpoint> {
-    use std::os::unix::fs::MetadataExt;
     let repo = open_store(&dir.join("store.git"))?;
-    let previous = entries(&repo, oid(tree)?)?;
+    let Baseline {
+        files: mut previous,
+        stamps,
+    } = baseline;
+    let original_count = previous.len();
     let mut requested: BTreeSet<_> = include.iter().cloned().collect();
     if !path.symlink_metadata()?.is_dir() {
         return Err(Error::UncertainCheckout("replaced checkout".into()));
@@ -273,7 +510,8 @@ pub(super) fn snapshot(
     pending.write_all(revision.as_bytes())?;
     let batch = SyncBatch::new(dir)?;
     batch.order_marker(&pending)?;
-    let mut files = Files::new();
+    let mut changes = Files::new();
+    let mut reused = 0;
     let mut bytes = 0;
     let mut omitted = 0;
     let mut dirs = vec![path.to_owned()];
@@ -304,7 +542,8 @@ pub(super) fn snapshot(
                 return Err(invalid("symlinks and special files cannot be saved"));
             }
             let explicit = requested.remove(name);
-            if !previous.contains_key(name) {
+            let original = previous.remove(name);
+            if original.is_none() {
                 if !explicit {
                     omitted += 1;
                     continue;
@@ -320,20 +559,29 @@ pub(super) fn snapshot(
                     _ => return Err(git_error(status)),
                 }
             }
+            let meta = full.symlink_metadata()?;
+            if !meta.is_file() || meta.nlink() != 1 {
+                return Err(invalid("workspace files must be private regular files"));
+            }
+            // Charge the entire logical snapshot, including reused blobs.
+            charge(&mut bytes, meta.len(), budget)?;
+            let stamp = Stamp::new(&meta);
+            if original.is_some() && stamps.get(name) == Some(&stamp) {
+                reused += 1;
+                continue;
+            }
             let mut file = OpenOptions::new()
                 .read(true)
                 .custom_flags(nix::libc::O_NOFOLLOW)
                 .open(&full)?;
-            let meta = file.metadata()?;
-            if !meta.is_file() || meta.nlink() != 1 {
-                return Err(invalid("workspace files must be private regular files"));
+            if Stamp::new(&file.metadata()?) != stamp {
+                return Err(Error::UncertainCheckout("file replaced during save".into()));
             }
-            charge(&mut bytes, meta.len(), budget)?;
             let mut data = Vec::new();
             Read::by_ref(&mut file)
                 .take(meta.len() + 1)
                 .read_to_end(&mut data)?;
-            if data.len() as u64 != meta.len() || meta.modified()? != file.metadata()?.modified()? {
+            if data.len() as u64 != meta.len() || Stamp::new(&file.metadata()?) != stamp {
                 return Err(Error::UncertainCheckout("file changed during save".into()));
             }
             let kind = if meta.mode() & 0o100 == 0 {
@@ -342,15 +590,34 @@ pub(super) fn snapshot(
                 EntryKind::BlobExecutable
             };
             let id = repo.write_blob(&data).map_err(git_error)?.detach();
-            files.insert(name.to_owned(), (kind, id));
+            if original != Some((kind, id)) {
+                changes.insert(name.to_owned(), (kind, id));
+            }
         }
     }
     if !requested.is_empty() {
         return Err(invalid("include_new must name existing regular files"));
     }
-    let root = build_tree(&repo, files)?;
+    // Remaining input paths are deletions. Remove them first so that
+    // swapping files and directories works in both directions.
+    tracing::debug!(target:"hocket::timing", reused, changed=changes.len(), deleted=previous.len(), "workspace snapshot");
+    let old = oid(tree)?;
+    let root = if previous.is_empty() && changes.is_empty() {
+        old
+    } else if previous.len() == original_count && changes.is_empty() {
+        build_tree(&repo, Files::new())?
+    } else {
+        let mut edit = repo.edit_tree(old).map_err(git_error)?;
+        for name in previous.keys() {
+            edit.remove(name.as_str()).map_err(git_error)?;
+        }
+        for (name, (kind, id)) in changes {
+            edit.upsert(name, kind, id).map_err(git_error)?;
+        }
+        edit.write().map_err(git_error)?.detach()
+    };
     let saved = pin(dir, revision, root, bytes, omitted)?;
-    sync_delta(&batch, &repo, oid(tree)?, root)?;
+    sync_delta(&batch, &repo, old, root)?;
     let refs = dir.join("store.git/refs/hocket");
     batch.path(refs.join(&saved.revision))?;
     batch.path(refs)?;
@@ -365,28 +632,31 @@ fn sync_delta(batch: &SyncBatch, repo: &Repository, old: ObjectId, new: ObjectId
     if old == new {
         return Ok(());
     }
-    let mut durable = BTreeSet::new();
-    let mut pending = vec![old];
-    while let Some(id) = pending.pop() {
-        durable.insert(id);
-        for entry in repo.find_tree(id).map_err(git_error)?.iter() {
-            let entry = entry.map_err(git_error)?;
-            if durable.insert(entry.object_id()) && entry.kind() == EntryKind::Tree {
-                pending.push(entry.object_id());
-            }
-        }
-    }
     let root = repo.git_dir().join("objects");
     let mut dirs = BTreeSet::new();
-    let mut stack = vec![(new, EntryKind::Tree)];
-    while let Some((id, kind)) = stack.pop() {
-        if !durable.insert(id) {
+    let mut synced = BTreeSet::new();
+    let mut stack = vec![(new, EntryKind::Tree, Some(old))];
+    while let Some((id, kind, prior)) = stack.pop() {
+        if prior == Some(id) || !synced.insert(id) {
             continue;
         }
+        // Compare just the touched branches. Matching tree IDs mean the
+        // whole subtree was flushed before the previous pin was published.
         if kind == EntryKind::Tree {
+            let mut children = BTreeMap::new();
+            if let Some(before) = prior {
+                for child in repo.find_tree(before).map_err(git_error)?.iter() {
+                    let child = child.map_err(git_error)?;
+                    children.insert(child.filename().to_vec(), (child.kind(), child.object_id()));
+                }
+            }
             for entry in repo.find_tree(id).map_err(git_error)?.iter() {
                 let entry = entry.map_err(git_error)?;
-                stack.push((entry.object_id(), entry.kind()));
+                let previous = children
+                    .get::<[u8]>(entry.filename())
+                    .filter(|(kind, _)| *kind == entry.kind())
+                    .map(|(_, id)| *id);
+                stack.push((entry.object_id(), entry.kind(), previous));
             }
         }
         let hex = id.to_string();

@@ -113,11 +113,18 @@ Admission pins that revision and, for a save, reserves the sole writer in
 the task transaction. A detached checkout uses the private object store,
 with the index at the imported commit. Commands run in the foreground.
 
-After the foreground group exits successfully, a writer stages the files
-under a private Git ref and syncs the objects. Saves can share the two
-background permits used by checkout cleanup. A save that takes a permit
-returns its CPU and I/O slots immediately. When both permits are busy, the
-worker keeps its slots and saves inline. Readers still see only committed
+A disposable base copy accelerates fresh checkouts on APFS and Linux
+filesystems with reflinks. Restores apply the requested revision's changes
+and build a clean index. Unsupported filesystems materialize Git blobs directly.
+The private store remains authoritative across cache loss and restarts.
+
+After the foreground group exits successfully, a writer compares the scan
+against metadata held outside the task. It rereads changed or uncertain
+files, updates affected Git tree paths and syncs the objects and
+private ref. Saves can share the two background permits used by checkout
+cleanup. A save that takes a permit returns its CPU and I/O slots immediately.
+When both permits are busy, the worker keeps its slots and saves inline.
+Readers still see only committed
 revisions, and the writer stays reserved in both cases.
 
 The terminal SQLite transaction links the revision to its parent, advances

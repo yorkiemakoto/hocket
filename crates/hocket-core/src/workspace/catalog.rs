@@ -76,7 +76,9 @@ impl Store {
                     tracing::warn!(%id, %error,"preserving unverified workspace residue");
                 }
             } else {
-                self.reconcile_save(db, id, &self.dir(id)?)?;
+                let dir = self.dir(id)?;
+                cow::reset(&dir)?;
+                self.reconcile_save(db, id, &dir)?;
             }
         }
         let pending = {

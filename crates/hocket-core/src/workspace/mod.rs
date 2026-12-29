@@ -1,7 +1,9 @@
 //! Durable, opt-in Git snapshots. The SQLite catalog owns visibility. A checkout
 //! is disposable and never points back to the user's working directory.
 pub(crate) mod catalog;
+mod cow;
 mod objects;
+pub(crate) use objects::Baseline;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -119,6 +121,7 @@ pub(crate) struct Store {
     roots: PlainWorktreeBackend,
     tasks: PlainWorktreeBackend,
     checkout_fs: gix::fs::Capabilities,
+    clone_checkouts: bool,
     // Short catalog operations use SQLite. Only diff/creation/removal need
     // this extra fence across filesystem operations. Admitted tasks have SQL pins.
     lifecycle: RwLock<()>,
@@ -181,6 +184,7 @@ impl Store {
             token,
             _lock: guard,
             verifying: std::sync::Mutex::new(()),
+            clone_checkouts: cow::supported(&root, &scheduler.worktrees_root)?,
             roots: PlainWorktreeBackend::new(root)?,
             tasks: PlainWorktreeBackend::new(&scheduler.worktrees_root)?,
             checkout_fs: gix::fs::Capabilities::probe_dir(&scheduler.worktrees_root),
@@ -212,8 +216,14 @@ impl Store {
         let dir = self.roots.create(&repo, base_ref, &id)?;
         let head = Uuid::new_v4().to_string();
         let result = (|| {
-            let (base, snapshot) =
-                objects::import(&repo, base_ref, &dir, head, self.config.max_bytes)?;
+            let (base, snapshot) = objects::import(
+                &repo,
+                base_ref,
+                &dir,
+                head,
+                self.config.max_bytes,
+                self.clone_checkouts,
+            )?;
             self.roots.sync_owned_tree(&dir)?;
             let ws = Workspace {
                 id,
@@ -258,26 +268,47 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn restore(&self, db: &Database, task: &str, input: &Binding) -> Result<PathBuf> {
+    pub(crate) fn restore(
+        &self,
+        db: &Database,
+        task: &str,
+        input: &Binding,
+    ) -> Result<(PathBuf, Option<Baseline>)> {
         let (ws, tree) = db.revision(&input.id, &input.revision, true)?;
         let dir = self.dir(&ws.id)?;
         let checkout = self.tasks.create(&dir, &ws.base, task)?;
         let repo = checkout.join("repo");
-        if let Err(e) = objects::checkout(&dir, &ws.base, &tree, &repo, self.checkout_fs) {
-            self.tasks.retire(&checkout)?;
-            return Err(e);
+        match objects::checkout(
+            &dir,
+            &ws.base,
+            &tree,
+            &repo,
+            self.checkout_fs,
+            self.clone_checkouts,
+            input.save,
+        ) {
+            Ok(baseline) => Ok((repo, baseline)),
+            Err(e) => {
+                self.tasks.retire(&checkout)?;
+                Err(e)
+            }
         }
-        Ok(repo)
     }
 
-    pub(crate) fn stage(&self, db: &Database, input: &Binding, path: &Path) -> Result<Checkpoint> {
+    pub(crate) fn stage(
+        &self,
+        db: &Database,
+        input: &Binding,
+        path: &Path,
+        baseline: Baseline,
+    ) -> Result<Checkpoint> {
         self.tasks
             .verify(path.parent().ok_or_else(|| invalid("invalid checkout"))?)?;
         let (ws, tree) = db.revision(&input.id, &input.revision, true)?;
         let dir = self.dir(&ws.id)?;
         self.reconcile_save(db, &ws.id, &dir)?;
         let budget = self.config.max_bytes.saturating_sub(ws.retained_bytes);
-        objects::snapshot(&dir, &tree, path, &input.include_new, budget)
+        objects::snapshot(&dir, &tree, path, &input.include_new, budget, baseline)
     }
 
     pub(crate) fn cleanup(&self, checkout: &Path) -> Result<()> {

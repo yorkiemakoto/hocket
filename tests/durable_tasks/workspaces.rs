@@ -625,3 +625,95 @@ async fn cancelling_a_queued_writer_releases_the_reservation_and_diff_is_bounded
     assert_eq!(d.request(&path, None, "", 200).await["head"], head);
     d.stop().await;
 }
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn incremental_snapshots_keep_replacements_modes_and_directory_transitions() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let src = root.join("source");
+    fs::create_dir_all(src.join("d/sub")).unwrap();
+    fs::write(src.join("d/sub/a"), "one\n").unwrap();
+    fs::write(src.join("script"), "echo ok\n").unwrap();
+    fs::write(src.join("replace"), "abc\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "paths"]);
+
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (path, r0) = d.create().await;
+    let edit = r#"set -e
+        touch -r limit ref
+        echo repair >limit
+        touch -r ref limit
+        echo xyz >tmp
+        touch -r replace tmp
+        mv tmp replace
+        chmod +x script
+        rm old
+        mkdir old
+        echo created >old/child
+        rm -r d
+        echo leaf >d
+        git add -A
+    "#;
+    let task = d
+        .job(
+            &path,
+            &json!({"revision":r0,"commands":[edit],"save":true,
+        "include_new":["old/child","d"]}),
+            "",
+        )
+        .await;
+    let result = d.wait(&task, "completed").await;
+    let saved = &result["workspace"]["saved"];
+    let head = &saved["revision"];
+    assert_eq!(saved["omitted_files"], 1);
+    let check = r#"git diff --cached --quiet && test ! -e ref && test -x script &&
+        test "$(cat limit)" = repair && test "$(cat replace)" = xyz &&
+        test "$(cat old/child)" = created && test "$(cat d)" = leaf"#;
+    let task = d
+        .job(
+            &path,
+            &json!({"revision":head,"commands":[check],"save":true}),
+            "",
+        )
+        .await;
+    let again = d.wait(&task, "completed").await;
+    assert_eq!(again["workspace"]["saved"]["tree"], saved["tree"]);
+    assert_eq!(again["workspace"]["saved"]["bytes"], saved["bytes"]);
+
+    let check = r#"test "$(cat old)" = stale && test "$(cat d/sub/a)" = one &&
+        test ! -x script && test "$(cat limit)" = broken && test "$(cat replace)" = abc"#;
+    let task = d
+        .job(&path, &json!({"revision":r0,"commands":[check]}), "")
+        .await;
+    d.wait(&task, "completed").await;
+    d.stop().await;
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn stale_and_partial_templates_are_disposable_and_missing_objects_are_errors() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (path, r0) = d.create().await;
+    d.stop().await;
+    let dir = root.join("spaces").join(&path[1..]);
+    for name in ["checkout-base", "checkout-base.tmp"] {
+        fs::create_dir_all(dir.join(name)).unwrap();
+        fs::write(dir.join(name).join("limit"), "poison\n").unwrap();
+    }
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let body = json!({"revision":r0,"commands":["test \"$(cat limit)\" = broken"]});
+    let read = d.job(&path, &body, "").await;
+    d.wait(&read, "completed").await;
+    assert!(!dir.join("checkout-base.tmp").exists());
+
+    // Removing a blob while the seed is warm must still fail.
+    let id = git(root, &["rev-parse", "HEAD:limit"]);
+    fs::remove_file(dir.join("store.git/objects").join(&id[..2]).join(&id[2..])).unwrap();
+    let read = d.job(&path, &body, "").await;
+    d.wait(&read, "failed").await;
+    d.stop().await;
+}
