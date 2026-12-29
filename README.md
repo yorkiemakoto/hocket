@@ -5,20 +5,21 @@
 [![Web SDK status on main](https://github.com/yorkiemakoto/hocket/actions/workflows/sdk-web.yml/badge.svg?branch=main)](https://github.com/yorkiemakoto/hocket/actions/workflows/sdk-web.yml)
 [![Apache License 2.0](https://img.shields.io/badge/license-Apache%202.0-23607e)](LICENSE)
 
-**Hocket runs tasks for trusted coding agents on one host.** It queues
-shell commands, limits how many run at once and keeps logs after cleanup.
-Each task gets its own Git worktree by default. Submit work from the CLI,
-Python, a browser or HTTP.
+**Hocket runs tasks for trusted coding agents on one host.** A Rust daemon
+queues commands, limits concurrent work and keeps logs after cleanup.
+Each task gets a fresh Git worktree by default. Enable persistent workspaces
+to save a fix, review it after a restart and try alternatives from the
+exact files you approved.
 
-[Website](https://yorkiemakoto.github.io/hocket/) · [Quickstart](#quickstart) · [Python](sdk/python/README.md) · [Web](sdk/web/README.md) · [HTTP API](docs/reference.md#http-api) · [CLI](docs/reference.md#cli) · [Session results](#short-git-checks-under-load) · [Compare runtimes](docs/comparison.md)
+[Website](https://yorkiemakoto.github.io/hocket/) · [Quickstart](#quickstart) · [Workspaces](#fork-a-reviewed-fix) · [Python](sdk/python/README.md) · [Web](sdk/web/README.md) · [HTTP API](docs/reference.md#http-api) · [CLI](docs/reference.md#cli) · [Benchmarks](#how-it-compares)
 
-**Can a short Git check finish while agents are busy?** In a
-[10-second offline replay](docs/repair-sessions.md) on one Mac, a
-[candidate build](docs/repair-sessions.md#builds-and-workload) completed
-**256 repairs across 64 simulated sessions** and **25 short Git checks**.
-All 64 sessions finished a repair in every 2.5-second interval.
-With six CPU and six I/O slots, steady Git checks finished in **123 ms
-at p95**. Model answers and waits were replayed.
+- **Between tasks**, a saved revision holds no execution slots. Forking a
+  reviewed edit in the 13,244-file Go repository took **9.41 ms median**
+  on Linux ext4 (20 calls, before checkout). [Fork timings and storage](docs/workspaces.md#fork-cost-on-linux)
+- **Under load**, 64 simulated sessions completed **256 repairs** and
+  **25 short Git checks** in a 10-second Mac replay of the [#39 build](https://github.com/yorkiemakoto/hocket/pull/39).
+  Steady Git checks took **123 ms at p95** with six slot pairs.
+  [Workload and controls](#short-git-checks-under-load)
 
 ## Quickstart
 
@@ -64,6 +65,31 @@ A complete. Stop the daemon with Ctrl-C.
 to see a failing check, a replayed response and a verified patch. This
 eight-repair example runs locally without a benchmark archive.
 
+## Fork a reviewed fix
+
+Suppose a reviewer approved revision `r1` and the original agent has already
+saved `r2`. A test can still read `r1`. To try another fix, fork `r1` and
+save in the child. The original workspace stays at `r2`.
+
+![The parent advances from the reviewed r1 to r2. A fork of r1 starts a separate history with the same files at f0, then saves f1. Both use one read-only base.](docs/images/workspace-fork.svg)
+
+With the [Python SDK](sdk/python/README.md) and a
+[workspace-enabled daemon](docs/workspaces.md#try-it-locally), keep the
+revision ID from the completed save alongside the review.
+
+```python
+reviewed = task["workspace"]["saved"]["revision"]
+patch = await client.get_workspace_diff(parent_id, reviewed)
+# After review, use the same ID even if the parent has moved.
+child = await client.fork_workspace(parent_id, reviewed)
+```
+
+Use `child["id"]` and `child["head"]` for the next task. A fork shares the
+read-only Git base and keeps a private history. The next command gets its
+own checkout. Forks preserve files only, so your client keeps the conversation.
+
+[Run the complete example](docs/workspaces.md#try-it-locally) · [Choose a revision](docs/workspaces.md#fork-a-retained-revision) · [Upgrade an existing store](docs/workspaces.md#upgrades-and-recovery)
+
 ## How it works
 
 ![The CLI and SDKs submit tasks and check status. Hocket runs commands in a Git worktree and optionally waits on a mock stream. Fetch logs over HTTP or through either SDK.](docs/images/architecture.svg)
@@ -81,17 +107,31 @@ uses the daemon's built-in mock step to show the same slot handoff.
 - **Commands** start with a [minimal environment](docs/reference.md#command-environment)
   and a task-local `HOME`. Keep [worktrees and outputs](docs/reference.md#task-files)
   in separate directories.
-- **Review across tasks.** [Persistent workspaces](docs/workspaces.md)
-  let you save a fix, review its diff and test it after a restart.
-  [Fork a revision](docs/workspaces.md#fork-a-retained-revision) to try
-  two fixes independently. Both workspaces share a read-only base and
-  release execution slots between tasks.
 - **Restarts** discard in-memory history and retry keys by default.
   [`--database`](docs/reference.md#durable-tasks) retains them in SQLite.
   After a crash, Hocket requeues only unstarted tasks whose deadlines have
   not passed. Check interrupted work for external effects before retrying.
 
 ## How it compares
+
+### Saving a fix across tasks
+
+Two sessions edited a small Python file in a full Go 1.23.4 checkout.
+Each fix had to pass a test in a fresh task. The client either saved the
+file and sent it back or asked Hocket to retain a revision.
+
+| Linux runner | Client ms/fix | Workspace ms/fix | Change |
+| --- | ---: | ---: | ---: |
+| [ext4](https://github.com/yorkiemakoto/hocket/actions/runs/52589050792) | 509.7 | 367.6 | −27.87% |
+| [OverlayFS](https://github.com/yorkiemakoto/hocket/actions/runs/52589060008) | 1,098.4 | 1,023.2 | −6.85% |
+
+Times are means over 40 verified fixes per path and include startup, import
+and shutdown. Compare within a row. The runners differed and neither workload
+compiled Go or called a model.
+
+In a separate comparison with the previous build on OverlayFS, checkout
+p95 fell 22.2% while disk sync p95 rose 47.1%.
+[See the latency chart, trade-offs and data](docs/comparison.md#saving-fixes-across-tasks).
 
 ### Short Git checks under load
 
@@ -138,6 +178,7 @@ differs. [See timing boundaries and ten-command results](docs/comparison.md#meas
 
 | I want to… | Start here |
 | --- | --- |
+| Save, test or fork a reviewed change | [Workspace guide](docs/workspaces.md) · [Python example](sdk/python/examples/workspace.py) · [Storage limits](docs/workspaces.md#storage-limits) |
 | Size execution slots and monitor backlog | [Tuning guide](docs/repair-sessions.md#choose-a-slot-count) · [Metrics](docs/reference.md#metrics) |
 | Watch or cancel a task in the browser | [Web example](sdk/web/README.md#run-the-browser-example) |
 | Check a commit from an async script | [Install and run the Python example](sdk/python/README.md) |

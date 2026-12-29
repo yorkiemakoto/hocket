@@ -1,16 +1,22 @@
 # Benchmarks
 
-[Waiting for a model](#waiting-for-a-model) · [Worktree latency](#worktree-latency) · [Other scenarios](#other-scenarios) · [Reproduce](#reproduce)
+[Persistent workspaces](workspaces.md#measured-overhead) · [Waiting for a model](#waiting-for-a-model) · [Worktree latency](#worktree-latency) · [Other scenarios](#other-scenarios) · [Reproduce](#reproduce)
 
 For end-to-end behavior with real Git commands and replayed answers,
 see [64 concurrent sessions](repair-sessions.md) and the
 [1,024-repair batch](repair-w4.md). The former checks progress every
 2.5 seconds. The latter times short Git checks in a shared client queue.
 
-For [workspace persistence on OverlayFS](workspaces.md#run-on-overlayfs),
-choose `overlayfs` in the **Benchmark** workflow. This mode compares two
-daemon builds on a full Go checkout, then checks fork isolation and restart.
-It runs separately from the quick, full and scheduled suites.
+For persistent workspaces, choose the measurement that matches your question.
+
+| Question | Measurement | Reproduce |
+| --- | --- | --- |
+| How long until a second agent has its own revision? | [Fork latency and private storage](workspaces.md#fork-cost-on-linux) | [Time the loopback API](workspaces.md#measure-fork-latency-and-private-storage) |
+| What does a saved and verified fix cost? | [Client vs workspace](workspaces.md#go-source-tree) | [Compare two Linux builds](workspaces.md#compare-two-linux-builds) |
+| Where does a slow checkout or save spend time? | [OverlayFS latency chart](comparison.md#where-the-time-went-on-overlayfs) | [Run Benchmark in OverlayFS mode](workspaces.md#run-on-overlayfs) |
+
+These tests use a release daemon with SQLite and HTTP. They run separately
+from the quick, full and scheduled suites.
 
 The measurements below come from one [full release run](https://github.com/yorkiemakoto/hocket/actions/runs/51965956543)
 of `hocket-bench` on a GitHub-hosted runner. The suite calls the in-memory
@@ -104,8 +110,8 @@ A repository with many files or hooks can behave differently.
 - **Command cost (`run`).** Across 60 samples each, p50 / p95 times were
   0.95 / 1.00 ms for one `true` command, 0.84 / 0.92 ms for a singleflight
   key in a shared Git checkout and 0.04 / 0.04 ms for a key in a plain directory.
-- **Workspace reuse (`run`).** Ten `true` commands in one task versus ten
-  fresh tasks took 18 vs 44 ms with gix and 12 vs 16 ms with plain directories.
+- **Worktree reuse within a task (`run`).** Ten `true` commands in one task
+  versus ten fresh tasks took 18 vs 44 ms with gix and 12 vs 16 ms with plain directories.
   Each layout ran once on one CPU slot and one I/O slot.
 - **Lease operations (`suspend`).** Across 2,000 uncontended ledger cycles,
   the timings were 0.2 µs p50, 0.2 µs p95 and 22.7 µs max.

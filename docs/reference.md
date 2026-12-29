@@ -58,8 +58,11 @@ task ID for cancellation, events and logs. A workspace task resource adds
 a `workspace` field with its pinned input and any saved result.
 Use `POST /v1/workspaces/{id}/fork` to start an independent workspace
 from a [retained revision](workspaces.md#fork-a-retained-revision).
+Pass `{"revision":"<saved revision ID>"}`. A successful `201` response
+contains the child's `id` and `head`. Creation and fork requests have
+no retry key. Repeating a successful fork creates another child.
 
-For retries, send the optional `Idempotency-Key` header with a nonempty
+For task submission retries, send the optional `Idempotency-Key` header with a nonempty
 ASCII value of up to 255 bytes.
 The daemon trims surrounding whitespace. A matching key and decoded spec
 return the original task ID and **current** state without revalidating
@@ -279,7 +282,7 @@ whether the transaction committed. See [the commit sequence](architecture.md#dur
 | --- | --- | --- |
 | `--addr` | `127.0.0.1:8787` | Listen address |
 | `--database PATH` | off | Persist task snapshots and retry keys in a single-owner SQLite file |
-| `--workspaces-root PATH` | off | Enable [persistent workspaces](workspaces.md) in a separate private directory. Requires `--database` and upgrades its schema. |
+| `--workspaces-root PATH` | off | Enable [persistent workspaces](workspaces.md) in a separate private directory. Requires `--database` and [upgrades it to schema 4](workspaces.md#upgrades-and-recovery). |
 | `--max-workspaces` | 128 | Maximum number of retained workspaces |
 | `--workspace-max-bytes` | 1073741824 | [Two limits](workspaces.md#storage-limits) with the same value. Distinct blob bytes per workspace and total file bytes per revision |
 | `--workspace-ttl-secs` | 86400 | Lifetime from creation in seconds |

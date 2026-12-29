@@ -244,9 +244,13 @@ The SDK includes a `py.typed` marker.
 | `await client.get_workspace_diff(workspace_id, revision)` | Text diff against the imported commit. |
 | `await client.delete_workspace(workspace_id)` | Retire the workspace. In-use workspaces return HTTP 409. |
 
-Run the [workspace example](examples/workspace.py) with a [workspace-enabled daemon](../../docs/workspaces.md#try-it-locally).
-After a successful save, pass `task["workspace"]["saved"]["revision"]` to
-the next task to test exactly the files you reviewed.
+Run the [workspace example](examples/workspace.py) with a
+[workspace-enabled daemon](../../docs/workspaces.md#try-it-locally).
+After a successful save, keep `task["workspace"]["saved"]["revision"]`
+with the workspace ID. Pass the same revision to a test task with
+`"save": False` in its spec, or [fork the reviewed files](../../docs/workspaces.md#fork-a-retained-revision)
+to save a different fix. The child gets its own ID and head. Every
+successful `fork_workspace` call creates a child, so avoid automatic retries.
 
 Keep the loop inside the stream's `async with` block. Exiting the block
 closes the response even after `break`, an exception or asyncio cancellation.

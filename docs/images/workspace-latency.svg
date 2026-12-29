@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="420" viewBox="0 0 760 420"
+     role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, sans-serif"
+     font-size="21" fill="#172f48" text-anchor="end">
+  <title id="title">OverlayFS latency before and after the checkout update</title>
+  <desc id="desc">P95 milliseconds on one Linux host. File writes, full checkout,
+    first read, diff handoff and removal were faster. Save and sync were slower.
+    The bars show percentage change from e232d35 to 5809d60.</desc>
+  <rect x="1" y="1" width="758" height="418" rx="18" fill="#f5f8fc" stroke="#c2cfdd" stroke-width="2"/>
+  <text x="23" y="40" font-size="26" text-anchor="start" font-weight="bold">OverlayFS · p95 latency</text>
+  <text x="736" y="39" font-size="19" fill="#395570">Go 1.23.4 · two sessions</text>
+  <g font-size="19" fill="#395570" font-weight="bold">
+    <text x="23" y="78" text-anchor="start">Stage (ms)</text>
+    <text x="270" y="78">e232d35</text>
+    <text x="374" y="78">5809d60</text>
+    <text x="492" y="78" fill="#006e61">Faster</text>
+    <text x="518" y="78" text-anchor="start" fill="#ac4325">Slower</text>
+    <text x="736" y="78">Change</text>
+  </g>
+  <path d="M22 91H738 M22 291H738 M22 375H738" stroke="#c2cfdd" stroke-width="1.6"/>
+  <!-- workspace-linux.jsonl, OverlayFS. x = 505 + 2.8 * percent change from unrounded times. -->
+  <path d="M505 92V374" stroke="#708396" stroke-width="2"/>
+  <g transform="translate(0 119)">
+    <text x="23" text-anchor="start">Write files</text>
+    <text x="270">494.5</text><text x="374">373.9</text>
+    <rect x="436.74" y="-16" width="68.26" height="18" fill="#006e61"/>
+    <text x="736" font-weight="bold" fill="#006e61">−24.4%</text>
+  </g>
+  <g transform="translate(0 159)">
+    <text x="23" text-anchor="start">Full checkout</text>
+    <text x="270">514.0</text><text x="374">399.9</text>
+    <rect x="442.82" y="-16" width="62.18" height="18" fill="#006e61"/>
+    <text x="736" font-weight="bold" fill="#006e61">−22.2%</text>
+  </g>
+  <g transform="translate(0 199)">
+    <text x="23" text-anchor="start">First read</text>
+    <text x="270">1,108.0</text><text x="374">1,035.0</text>
+    <rect x="486.56" y="-16" width="18.44" height="18" fill="#006e61"/>
+    <text x="736" font-weight="bold" fill="#006e61">−6.6%</text>
+  </g>
+  <g transform="translate(0 239)">
+    <text x="23" text-anchor="start">Diff ready</text>
+    <text x="270">300.0</text><text x="374">266.6</text>
+    <rect x="473.82" y="-16" width="31.18" height="18" fill="#006e61"/>
+    <text x="736" font-weight="bold" fill="#006e61">−11.1%</text>
+  </g>
+  <g transform="translate(0 279)">
+    <text x="23" text-anchor="start">Removal</text>
+    <text x="270">1,395.8</text><text x="374">940.9</text>
+    <rect x="413.76" y="-16" width="91.24" height="18" fill="#006e61"/>
+    <text x="736" font-weight="bold" fill="#006e61">−32.6%</text>
+  </g>
+  <g transform="translate(0 319)">
+    <text x="23" text-anchor="start">Save revision</text>
+    <text x="270">194.4</text><text x="374">241.5</text>
+    <rect x="505.00" y="-16" width="67.83" height="18" fill="#ac4325"/>
+    <text x="736" font-weight="bold" fill="#ac4325">+24.2%</text>
+  </g>
+  <g transform="translate(0 359)">
+    <text x="23" text-anchor="start">Sync to disk</text>
+    <text x="270">119.9</text><text x="374">176.4</text>
+    <rect x="505.00" y="-16" width="132.00" height="18" fill="#ac4325"/>
+    <text x="736" font-weight="bold" fill="#ac4325">+47.1%</text>
+  </g>
+  <text x="23" y="402" font-size="18" fill="#395570" text-anchor="start">80 checkouts and 40 edits per build. Each row is ranked separately.</text>
+</svg>

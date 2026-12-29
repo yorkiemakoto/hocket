@@ -1,4 +1,8 @@
-# Save a fix and test it after a restart
+# Persistent workspaces
+
+[Try it locally](#try-it-locally) · [API](#client-contract) · [Fork](#fork-a-retained-revision) · [Storage limits](#storage-limits) · [Upgrade](#upgrades-and-recovery) · [Measurements](#measured-overhead)
+
+## Save a fix and test it after a restart
 
 A workspace keeps a Git base and named, immutable file revisions on a
 single trusted host. The client keeps the conversation and the revision the
@@ -6,33 +10,42 @@ reviewer approved. Between tasks the workspace uses disk space and holds
 zero scheduler slots. The next task can test that exact revision even if the
 branch moved, another save succeeded or the source disappeared.
 
-```text
-source @ commit ── import ──► r0 ── edit and save ──► r1 ── save ──► r2 (head)
-                                                      │
-                                                      └── fork ──► f0 ──► f1
-                                                         same files, new history
-```
+| Goal | What to send | What changes |
+| --- | --- | --- |
+| Review a patch | Get the diff for the saved revision | No task or checkout |
+| Retest the approved files | Submit that revision with `save=false` | The task's writes are discarded |
+| Continue the same fix | Submit the current head with `save=true` | Success advances this workspace's head |
+| Try another fix from an older revision | Fork the reviewed revision, then save in the child | The parent keeps its current head |
+
+> **Upgrading an existing daemon?** Back up the database and workspace
+> directory together before enabling [schema 4](#upgrades-and-recovery).
+> Older daemons cannot open the upgraded database.
 
 ## Try it locally
 
-Use a new directory and run the daemon from the repository root. Keep the
-listener on loopback and use only trusted repositories and foreground
-commands. Anyone with access to this daemon can run commands and delete
-workspaces. The example needs Git and Python 3 on the command path.
+Stop any quickstart daemon on port 8787. Run the following from the
+repository root. Keep the listener on loopback and use only trusted
+repositories and foreground commands. Anyone with access to this daemon
+can run commands and delete workspaces. The example needs Git and Python 3
+on the command path.
 
 ```bash
 cargo build --locked -p hocketd
+umask 077
 data=$(mktemp -d)
+echo "$data"
 ./target/debug/hocketd --database "$data/tasks.db" \
   --workspaces-root "$data/spaces" --worktrees-root "$data/trees" \
   --outputs-root "$data/outputs" --cpu-slots 1 --io-slots 1
 ```
 
 From a second terminal at the repository root, use Python 3.11 or later.
+The example creates its own repository. It needs no API keys.
 
 ```bash
-python3 -m venv .venv
-. .venv/bin/activate
+env_dir=$(mktemp -d)
+python3 -m venv "$env_dir"
+. "$env_dir/bin/activate"
 python -m pip install ./sdk/python
 python sdk/python/examples/workspace.py
 ```
@@ -42,7 +55,9 @@ removes the source, fixes a boundary condition, deletes an obsolete file and
 adds a test. It prints the diff, checks the result in a second task, then
 forks the reviewed revision to try another edit. Look for `Verified revision`
 and `Forked workspace`. The example deletes both workspaces on exit.
-For a crash and restart with a changed branch, run the integration test.
+Stop the daemon with Ctrl-C. The printed data directory still contains
+the database and logs. To test recovery across a restart with a changed
+source branch, run the integration test.
 
 ```bash
 cargo test --locked -p hocketd --test durable_tasks workspaces::check_reviewed_tree
@@ -93,29 +108,45 @@ and the input revision as its synthetic `spec.repo` and `spec.base_ref`.
 
 ## Fork a retained revision
 
-Use a fork when two agents need to save different fixes from the same
-starting point. For a read-only check, submit a task against the original
-revision with `save=false`.
+![Parent r1 was approved before the parent advanced to r2. Forking r1 creates f0 with identical files. Saving f1 leaves r2 intact.](images/workspace-fork.svg)
+
+Here `r1` is the revision the reviewer saw. The parent has since moved to
+`r2`. Keep the pair of workspace ID and saved revision ID with the review.
+Use the actual IDs returned by the API in place of the diagram labels.
+
+This excerpt uses the [example's `completed` helper](../sdk/python/examples/workspace.py)
+to wait for the terminal event. The input `task` is the completed save
+that produced the reviewed change.
 
 ```python
-# Keep the revision returned by the save you reviewed, even if the head moves.
-child = await client.fork_workspace(parent_id, reviewed_revision)
+reviewed = task["workspace"]["saved"]["revision"]  # r1
+child = await client.fork_workspace(parent_id, reviewed)
 trial = await client.create_workspace_task(
     child["id"],
-    {"revision": child["head"], "commands": ["echo ready >> readiness.txt"], "save": True},
+    {
+        "revision": child["head"],  # f0
+        "commands": ["echo ready > readiness.txt"],
+        "include_new": ["readiness.txt"],
+        "save": True,
+    },
 )
+result = await completed(client, trial["id"])
+revision = result["workspace"]["saved"]["revision"]  # f1
+print(await client.get_workspace_diff(child["id"], revision))
 ```
 
-Wait for the trial to finish before deleting the child. The child has its
-own writer, revision IDs, quota and lifetime starting at creation. Forking
+The resulting diff includes the reviewed changes **and** `readiness.txt`
+because the comparison point is the original imported commit. When you're
+done with the trial, call `await client.delete_workspace(child["id"])`.
+Deleting the parent also leaves the child usable after restart.
+
+The child has its own writer, revision IDs, quota and lifetime. Forking
 consumes one workspace and its first revision. Each successful call creates
 a new child, so avoid automatic retries. An unknown, expired or deleted parent
 or a revision outside that parent returns `404`.
 
 The child starts with exactly the selected files, even while a writer is
-working on the parent. Its diff still compares against the original pinned
-commit. Other parent revisions stay private. Deleting or expiring either
-workspace leaves the other usable after a restart.
+working on the parent. Other parent revisions stay private.
 
 Hocket compares the selected Git tree with the read-only base, skips
 identical subtrees and rebuilds the changed paths in a private object store.
@@ -123,6 +154,8 @@ It verifies the resulting tree ID before publication. The operation needs
 no task checkout or original source repository. The child pays for the
 base plus each distinct extra blob in the selected tree. An older standalone
 workspace can require a one-time import of its base into shared storage.
+See [fork latency and private bytes](#fork-cost-on-linux) for measurements
+on an existing shared base.
 
 ## What survives
 
@@ -377,6 +410,37 @@ python scripts/bench/workspaces.py "$results"
 
 ### Measured overhead
 
+There are two clocks. **Fork latency** ends when the new workspace is ready
+to accept a task. **Time per fix** includes running commands, restoring files
+and checking the result. The two tests use separate repositories and daemons.
+
+#### Fork cost on Linux
+
+The [fork benchmark](#measure-fork-latency-and-private-storage) used
+the unmodified Go 1.23.4 source tree (13,244 files). After the first import
+it saved an edit to `src/runtime/runtime-gdb.py`, advanced the parent again
+and forked the earlier revision. Each row reports 20 serial loopback API
+calls per filesystem. The daemon had already imported the shared base.
+
+| Operation | ext4 median / p95 | OverlayFS median / p95 | Median private bytes, ext4 / OverlayFS |
+| --- | ---: | ---: | ---: |
+| Create another workspace at the same commit | 3.69 / 5.67 ms | 7.50 / 71.63 ms | 434 / 431 |
+| Fork the initial revision | 3.37 / 5.57 ms | 9.10 / 76.10 ms | 434 / 431 |
+| Fork the reviewed edit | **9.41 / 13.44 ms** | **14.60 / 38.14 ms** | 32,061 / 32,058 |
+
+The first import took 341.10 ms on ext4 and 478.54 ms on OverlayFS
+(one observation each). Every fork received a new ID. The driver removed
+the parent and source, restarted the daemon, edited one child and confirmed
+that its siblings still had the reviewed diff. Those checks and the next
+task's checkout are outside the API timer.
+
+**Budget for both storage and quota.** Private bytes sum file lengths in
+the new workspace directory, excluding the shared base, SQLite and filesystem
+allocation overhead. On ext4 a reviewed fork had 32,061 private bytes but
+charged 119,104,968 bytes against its [quota](#storage-limits). The child
+still needs the base (119,089,148 distinct blob bytes) and the edited file
+(15,820 bytes). A larger change can require substantially more space.
+
 #### Go source tree
 
 Two sessions used a full checkout of [Go 1.23.4](https://github.com/golang/go/tree/194de8fbfaf4c3ed54e1a3c1b14fc67a830b8d95)
@@ -386,6 +450,27 @@ tested the accumulated fixes. An untimed check repaired a deliberately
 broken bound in `src/runtime/runtime-gdb.py`, restarted the daemon with the
 source unavailable, checked five indices and reproduced the upstream Git
 tree. No Go build or external model ran.
+
+The following runs used [`5809d60`](https://github.com/yorkiemakoto/hocket/commit/5809d609172fdd9ed16843d124b4359fb1ffccab),
+the code merged in [#47](https://github.com/yorkiemakoto/hocket/pull/47).
+Compare client-managed files with saved revisions **within each row**.
+The two jobs ran on different hosts.
+
+| GitHub run | Client ms/fix | Workspace ms/fix | Relative time | Block 1 | Block 2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [ext4](https://github.com/yorkiemakoto/hocket/actions/runs/52589050792) | 509.7 | 367.6 | −27.87% | −26.64% | −29.10% |
+| [OverlayFS](https://github.com/yorkiemakoto/hocket/actions/runs/52589060008) | 1,098.4 | 1,023.2 | −6.85% | −1.92% | −11.84% |
+
+Each path completed 40 verified fixes across four fresh daemons. Divide
+total workspace seconds by total client seconds and subtract one. Negative
+values mean less wall time with workspaces. Both blocks on each host met
+the +5% target. Each leg ended with an empty cleanup queue. This describes
+a small edit on a large tree. It cannot predict a full build or sustained
+load. See the [checkout and sync comparison](comparison.md#saving-fixes-across-tasks)
+and [offline calculations](#check-the-linux-results-offline).
+
+<details>
+<summary>Earlier APFS and Linux runs, including the Linux overhead before the checkout changes</summary>
 
 | Host and build | Client s/fix | Workspace s/fix | Overhead | Two block results |
 | --- | ---: | ---: | ---: | ---: |
@@ -419,7 +504,7 @@ All 80 workspace checkouts on each host used cloning. Each of the 40 saves
 reused 13,244 unchanged blobs. At most 3 completed checkouts awaited
 cleanup at handoff on the Mac and 2 on Linux. Both drained at shutdown.
 
-APFS met the 5% overhead goal in both blocks. Linux missed it in both.
+In these older runs APFS met the 5% overhead goal in both blocks. Linux missed it in both.
 Excluding both creation calls still leaves **+24.75%** overhead on Linux.
 The shared base saves a second import. Linux still creates each unchanged
 file on every checkout. Linux verification tasks took 1,129 ms at p95
@@ -452,6 +537,10 @@ Compare the two paths within each row. The two blocks describe run-to-run
 variation and give no guarantee about other hosts, filesystems, larger
 edits or sustained load.
 
+</details>
+
+#### Prepare a local Go checkout
+
 With the same release build and SDK, provide a local shallow clone. Keep
 6 GiB free next to the clone. The driver checks the pinned commit and tree,
 then builds each disposable fixture without changing the upstream repository.
@@ -467,7 +556,7 @@ python scripts/bench/workspaces.py "$work/results.json"
 #### Measure fork latency and private storage
 
 The [fork driver](../scripts/bench/workspaces_fork.py) uses the unmodified
-Go clone above. It times one first import, saves a comment in
+[Go clone](#prepare-a-local-go-checkout). It times one first import, saves a comment in
 `src/runtime/runtime-gdb.py`, then moves the parent head forward again.
 It rotates and reverses three operations over 20 rounds. Each call either
 creates another workspace on the same commit (`reuse`), forks the initial
@@ -484,6 +573,44 @@ Diff checks, task checkouts and cleanup are outside the timer. After removing
 the parent and taking the source offline, the driver restarts the daemon,
 edits one fork and checks that a sibling still has the reviewed version.
 The Linux workflow retains these results alongside the two-build comparison.
+
+#### Check the Linux results offline
+
+[workspace-linux.jsonl](workspace-linux.jsonl) contains timing extracts
+from the [ext4 job](https://github.com/yorkiemakoto/hocket/actions/runs/52589050792)
+and [OverlayFS job](https://github.com/yorkiemakoto/hocket/actions/runs/52589060008).
+Each job has 16 legs. Legs 1–8 and 9–16 are the two blocks. Each leg
+records the time for ten fixes. The `head` build is `5809d60` in both jobs.
+The `base` build is `fafbebd` on ext4 and `e232d35` on OverlayFS.
+
+The four extra records per job contain the fork driver's call durations
+and byte counts grouped by operation. Private and retained bytes were
+constant within each operation. From the repository root, use Python 3
+to check the per-fix means and the edited fork's 19th fastest call of 20.
+
+```bash
+python3 - <<'PY'
+import json, statistics
+from pathlib import Path
+rows = [json.loads(line) for line in Path("docs/workspace-linux.jsonl").read_text().splitlines()]
+for fs in ("ext4", "overlayfs"):
+    head = [r for r in rows if r["fs"] == fs and r["build"] == "head"]
+    def ms(arm):
+        legs = [r for r in head if r["arm"] == arm]
+        return 1000 * sum(r["seconds"] for r in legs) / sum(r["fixes"] for r in legs)
+    client, saved = ms("client"), ms("workspace")
+    calls = next(r["ns"] for r in head if r["arm"] == "fork_edit")
+    print(fs, f"ms/fix {client:.1f} → {saved:.1f} ({saved/client - 1:+.2%})")
+    print(f"fork median {statistics.median(calls)/1e6:.2f} ms, p95 {sorted(calls)[18]/1e6:.2f} ms")
+PY
+```
+
+To check the [latency chart](comparison.md#saving-fixes-across-tasks),
+select OverlayFS `workspace` legs and pool each metric separately by build.
+Take rank 76 of 80 for `materialize_us`, `checkout_us`, `first_ns` and
+`cleanup_us`. Take rank 38 of 40 for `diff_ns`, `save_us` and `sync_us`.
+`first_ns` and `diff_ns` are elapsed intervals. Convert nanoseconds to
+milliseconds by dividing by 1,000,000 and microseconds by 1,000.
 
 #### Compare two Linux builds
 
