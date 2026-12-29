@@ -124,11 +124,13 @@ The base and private Git objects remain authoritative across restarts.
 After the foreground group exits successfully, a writer compares the scan
 against metadata held outside the task. It rereads changed or uncertain
 files, updates affected Git tree paths and syncs the objects and
-private ref. Saves can share the two background permits used by checkout
-cleanup. A save that takes a permit returns its CPU and I/O slots immediately.
-When both permits are busy, the worker keeps its slots and saves inline.
-Readers still see only committed
-revisions, and the writer stays reserved in both cases.
+private ref. Saves and cleanup share two background permits. On Linux
+a successful command reserves a permit before handing off its CPU and I/O
+slots, keeping that permit through cleanup. This bounds the removal backlog
+when [cached checkouts](workspaces.md#checkout-and-save-costs) outpace
+disk cleanup. Other hosts can save inline on the worker's slots when both
+permits are busy. Readers see only committed revisions. The writer stays
+reserved through publication.
 
 The terminal SQLite transaction links the revision to its parent, records
 the newly retained blob IDs and bytes, advances the head and releases

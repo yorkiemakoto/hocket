@@ -872,7 +872,7 @@ impl TaskScheduler {
             )),
         };
         if let Some(input) = task.workspace {
-            self.finish_workspace(&queued, input, baseline, &cancel, failure, leases)
+            self.finish_workspace(&queued, input, baseline, &mut cancel, failure, leases)
                 .await;
             lock(&self.inner.lifecycle).running.remove(id);
             return;
@@ -923,23 +923,40 @@ impl TaskScheduler {
         queued: &QueuedTask,
         input: Binding,
         baseline: Option<Baseline>,
-        cancel: &watch::Receiver<bool>,
+        cancel: &mut watch::Receiver<bool>,
         mut failure: Option<HocketError>,
         mut leases: TaskLeases,
     ) {
         let id = &queued.id;
         let checkout = self.task(id).and_then(|t| t.worktree_path);
         let mut saved = None;
+        let store = self.inner.workspaces.clone().unwrap();
+        // Fast Linux checkouts can outpace both removers. Transfer the
+        // leases to a bounded maintenance slot before releasing the next
+        // task. Cancellation and deadlines still take priority over waiting.
+        let mut cleanup = None;
+        if cfg!(target_os = "linux") && checkout.is_some() && failure.is_none() && !*cancel.borrow()
+        {
+            tokio::select! {
+                biased;
+                _ = cancel.changed() => (),
+                _ = wait_for_deadline(queued.deadline) => (),
+                permit = store.maintenance.clone().acquire_owned() => {
+                    cleanup = Some(permit.expect("cleanup gate"));
+                }
+            }
+        }
         if input.save && failure.is_none() && !*cancel.borrow() && !queued.expired() {
             let scheduler = self.clone();
             let path = checkout.clone();
-            // The foreground group has exited. Hand off to the same bounded
-            // maintenance budget as checkout removal. Under contention keep
-            // the current leases instead of queueing unbounded saves. The SQL
-            // writer and input pin stay reserved through the terminal commit.
-            let store = self.inner.workspaces.clone().unwrap();
-            let permit = store.maintenance.clone().try_acquire_owned().ok();
-            if permit.is_some() {
+            // Without a reserved cleanup slot, keep the original handoff:
+            // try a permit for the save alone, or save on the current leases.
+            let permit = if cleanup.is_none() {
+                store.maintenance.clone().try_acquire_owned().ok()
+            } else {
+                None
+            };
+            if cleanup.is_some() || permit.is_some() {
                 leases.release_all();
                 self.record_leases(id, &leases);
             }
@@ -972,16 +989,19 @@ impl TaskScheduler {
         // Cleanup runs after publication without compute leases. A committed
         // success has a durable cleanup record until removal is acknowledged.
         if let Some(path) = checkout.filter(|_| !quarantine && self.check_storage().is_ok()) {
-            let store = self.inner.workspaces.clone().unwrap();
-            let _permit = store
-                .maintenance
-                .clone()
-                .acquire_owned()
-                .await
-                .expect("cleanup gate");
+            let permit = match cleanup {
+                Some(permit) => permit,
+                None => store
+                    .maintenance
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("cleanup gate"),
+            };
             let db = self.inner.database.clone().unwrap();
             let id = id.clone();
             let result = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 store.cleanup(&path)?;
                 db.cleaned(&id)
             })

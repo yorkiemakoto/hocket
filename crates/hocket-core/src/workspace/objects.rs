@@ -175,10 +175,18 @@ fn file_chunks<T: Sync, U: Send>(
     files: &[T],
     work: impl Fn(&[T]) -> Result<U> + Send + Clone,
 ) -> Result<Vec<U>> {
+    chunks_with_limit(files, 4, work)
+}
+
+fn chunks_with_limit<T: Sync, U: Send>(
+    files: &[T],
+    limit: usize,
+    work: impl Fn(&[T]) -> Result<U> + Send + Clone,
+) -> Result<Vec<U>> {
     if files.len() < PARALLEL_FILES {
         return Ok(vec![work(files)?]);
     }
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(limit));
     std::thread::scope(|scope| {
         let mut chunks = files.chunks(files.len().div_ceil(workers));
         let first = chunks.next().unwrap();
@@ -213,6 +221,8 @@ pub(super) fn resolve(
 
 #[cfg(target_os = "linux")]
 use pack::pack_base;
+#[cfg(target_os = "linux")]
+pub(super) mod cache;
 #[cfg(target_os = "linux")]
 mod pack;
 
@@ -494,46 +504,83 @@ pub(super) fn history(dir: &Path, trees: &[String]) -> Result<Charges> {
 fn write_file(root: &Path, name: &str, kind: EntryKind, data: &[u8]) -> Result<()> {
     let target = root.join(name);
     fs::create_dir_all(target.parent().unwrap())?;
-    write_contents(&target, kind, data)
+    write_contents(&target, kind, data).map(drop)
 }
 
-fn write_contents(target: &Path, kind: EntryKind, data: &[u8]) -> Result<()> {
+fn write_contents(target: &Path, kind: EntryKind, data: &[u8]) -> Result<File> {
     let mut file = File::create_new(target)?;
     file.write_all(data)?;
     if kind == EntryKind::BlobExecutable {
         file.set_permissions(fs::Permissions::from_mode(0o755))?;
     }
-    Ok(())
+    Ok(file)
 }
 
 fn materialize(src: &Repository, root: &Path, files: &Files) -> Result<()> {
-    // On Linux without reflinks, every checkout takes this path. Keep the
-    // sorted order in each chunk so siblings can reuse the last directory.
     #[cfg(target_os = "linux")]
     if files.len() >= PARALLEL_FILES {
-        let entries: Vec<_> = files.iter().collect();
-        let store = src.clone();
-        file_chunks(&entries, move |chunk| {
-            let mut last = PathBuf::new();
-            for &(name, &(kind, id)) in chunk {
-                let target = root.join(name);
-                let parent = target.parent().unwrap();
-                if parent != last {
-                    fs::create_dir_all(parent)?;
-                    last = parent.to_owned();
-                }
-                let blob = store.find_blob(id).map_err(git_error)?;
-                write_contents(&target, kind, &blob.data)?;
-            }
-            Ok(())
-        })?;
-        return Ok(());
+        return parallel_checkout(src, root, files, None, false).map(drop);
     }
     for (name, &(kind, id)) in files {
         let blob = src.find_blob(id).map_err(git_error)?;
         write_file(root, name, kind, &blob.data)?;
     }
     Ok(())
+}
+
+// Keep siblings together, and sample writable baselines on the same file
+// descriptors that populated them. Workers join before creating the fence.
+#[cfg(target_os = "linux")]
+fn parallel_checkout(
+    src: &Repository,
+    root: &Path,
+    files: &Files,
+    cache: Option<&cache::Base>,
+    save: bool,
+) -> Result<Vec<Stamp>> {
+    let entries: Vec<_> = files.iter().collect();
+    let store = src.clone();
+    // Once decompression is shared, leave headroom for the previous
+    // checkout's removal instead of saturating the filesystem with writers.
+    let workers = if cache.is_some_and(|c| c.bytes() > 0) {
+        2
+    } else {
+        4
+    };
+    let chunks = chunks_with_limit(&entries, workers, move |chunk| {
+        let mut last = PathBuf::new();
+        let mut hits = 0;
+        let mut stamps = Vec::with_capacity(if save { chunk.len() } else { 0 });
+        for &(name, &(kind, id)) in chunk {
+            let target = root.join(name);
+            let parent = target.parent().unwrap();
+            if parent != last {
+                fs::create_dir_all(parent)?;
+                last = parent.to_owned();
+            }
+            let blob;
+            let bytes = if let Some(hit) = cache.and_then(|base| base.read(id)) {
+                hits += 1;
+                hit
+            } else {
+                blob = store.find_blob(id).map_err(git_error)?;
+                if let Some(base) = cache {
+                    base.remember(id, &blob.data)?;
+                }
+                &blob.data
+            };
+            let file = write_contents(&target, kind, bytes)?;
+            if save {
+                stamps.push(Stamp::private(&file.metadata()?)?);
+            }
+        }
+        Ok((hits, stamps))
+    })?;
+    let hits: usize = chunks.iter().map(|(hits, _)| hits).sum();
+    let decoded = cache.map_or(0, cache::Base::bytes);
+    tracing::debug!(target: "hocket::timing", hits, decoded, "workspace base cache");
+    // file_chunks joins handles in input order, preserving files.keys().
+    Ok(chunks.into_iter().flat_map(|(_, stamps)| stamps).collect())
 }
 
 // The cache must never mask a missing authoritative blob.
@@ -664,6 +711,13 @@ struct Stamp {
 }
 
 impl Stamp {
+    fn private(meta: &fs::Metadata) -> Result<Self> {
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(invalid("invalid workspace checkout"));
+        }
+        Ok(Self::new(meta))
+    }
+
     fn new(m: &fs::Metadata) -> Self {
         Self {
             dev: m.dev(),
@@ -682,15 +736,23 @@ pub(crate) struct Baseline {
 }
 
 impl Baseline {
-    fn capture(root: &Path, files: Files, fence: &fs::Metadata) -> Result<Self> {
+    fn capture(
+        root: &Path,
+        files: Files,
+        fence: &fs::Metadata,
+        captured: Option<Vec<Stamp>>,
+    ) -> Result<Self> {
         let mut stamps = BTreeMap::new();
         let boundary = (fence.ctime(), fence.ctime_nsec());
+        if captured.as_ref().is_some_and(|v| v.len() != files.len()) {
+            return Err(git_error("incomplete workspace baseline"));
+        }
+        let mut captured = captured.into_iter().flatten();
         for name in files.keys() {
-            let meta = root.join(name).symlink_metadata()?;
-            if !meta.is_file() || meta.nlink() != 1 {
-                return Err(invalid("invalid workspace checkout"));
-            }
-            let stamp = Stamp::new(&meta);
+            let stamp = match captured.next() {
+                Some(stamp) => stamp,
+                None => Stamp::private(&root.join(name).symlink_metadata()?)?,
+            };
             // Files in the same timestamp tick as the end of checkout may
             // have indistinguishable writes. Re-read those and coarse clocks.
             if stamp.dev == fence.dev() && stamp.ctime.1 != 0 && stamp.ctime < boundary {
@@ -706,8 +768,8 @@ pub(super) fn checkout(
     ws: &Workspace,
     tree: &str,
     path: &Path,
-    caps: gix::fs::Capabilities,
-    seed: Option<&Path>,
+    store: &Store,
+    shared: Option<&Path>,
     save: bool,
 ) -> Result<Option<Baseline>> {
     let base = &ws.base;
@@ -721,16 +783,36 @@ pub(super) fn checkout(
         .tree_id()
         .map_err(git_error)?;
     let files = entries(&src, oid(tree)?)?;
+    let seed = store.clone_checkouts.then(|| shared.unwrap_or(dir));
     #[cfg(target_os = "linux")]
     let seed = seed.filter(|_| !prefer_direct_reads(files.len(), ws.retained_bytes));
-    if let Some(seed) = seed {
+    let captured = if let Some(seed) = seed {
         restore_files(&src, seed, path, base_tree.detach(), &files)?;
+        None
     } else {
         fs::create_dir(path)?;
-        materialize(&src, path, &files)?;
-    }
+        #[cfg(target_os = "linux")]
+        if files.len() >= PARALLEL_FILES {
+            let cached = shared.and_then(|dir| store.cache.get(dir, base_tree.detach()));
+            Some(parallel_checkout(
+                &src,
+                path,
+                &files,
+                cached.as_deref(),
+                save,
+            )?)
+        } else {
+            materialize(&src, path, &files)?;
+            None
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            materialize(&src, path, &files)?;
+            None
+        }
+    };
     let admin = path.join(".git");
-    init_git(&admin, src.object_hash(), caps, false)?;
+    init_git(&admin, src.object_hash(), store.checkout_fs, false)?;
     fs::write(admin.join("HEAD"), format!("{base}\n"))?;
     fs::write(admin.join("shallow"), format!("{base}\n"))?;
     fs::write(
@@ -746,7 +828,7 @@ pub(super) fn checkout(
         .write_to(&mut file, Default::default())
         .map_err(git_error)?;
     file.flush()?;
-    save.then(|| Baseline::capture(path, files, &index_file.metadata()?))
+    save.then(|| Baseline::capture(path, files, &index_file.metadata()?, captured))
         .transpose()
 }
 

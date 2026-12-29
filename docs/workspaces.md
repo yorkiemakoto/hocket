@@ -162,7 +162,7 @@ at least 1,024 files when retained blob bytes per path are at most 16 KiB.
 This estimate uses the existing quota count, so retained history can affect
 the choice. Both paths enforce the same quota and restore the same revision.
 The daemon checks the actual roots at startup.
-Unsupported clones and cross-device checkouts use ordinary Git reads.
+Unsupported clones and cross-device checkouts use managed Git data.
 Neither path hard-links writable files. The daemon creates a new Git index
 at the base commit for every task.
 
@@ -173,8 +173,18 @@ space for one extra working copy per cached commit, plus any data the
 task changes. For trees of at least 1,024 files, Linux can use up to
 four workers to create files, including on filesystems without reflinks.
 
+Linux can keep decoded blobs from one shared pack in memory for large
+checkouts that use direct reads. The daemon fills this cache on demand
+and caps its payload at 128 MiB across all sessions. Budget separately
+for the lookup table, allocator overhead and active checkouts. Only IDs
+from the original tree qualify. Hocket verifies each blob before sharing
+it and checks the pack and index identities before reusing the cache.
+Retiring the last workspace on that base releases it. Cold reads use up
+to four workers. Warm reads use up to two to leave room for cleanup.
+
 A writer records file identity, size, mode, mtime and ctime before commands
-start. It scans the checkout again on save. A match can reuse the prior
+start. The parallel Linux path takes these readings from the open file
+descriptors before closing them. It scans the checkout again on save. A match can reuse the prior
 blob only when its ctime is strictly earlier than the final index write
 on the same device. Ambiguous timestamps, replacements and metadata changes force a
 reread. The scan still checks file types, link counts, new paths, deletions
@@ -233,9 +243,12 @@ object needed for migration aborts the upgrade. Older daemons cannot open
 the upgraded database. To roll back, restore the matching backup.
 
 A task can stay in `running` with no command slots while it saves. Saves and
-cleanup share two background permits. When both are busy the save keeps its
-original slots. Wait for the terminal event and check `workspace.saved`
-before using the new revision.
+cleanup share two background permits. On Linux a successful command waits
+for one of them before handing off its slots. The same permit covers save
+and removal so faster checkouts cannot leave an unbounded queue of completed
+directories. Other hosts can save on the original slots if both permits
+are busy. Wait for the terminal event and check `workspace.saved` before
+using the new revision.
 
 Before publishing, Hocket syncs new Git objects, the private ref and their
 directories. On macOS it orders the recovery marker before new writes, syncs

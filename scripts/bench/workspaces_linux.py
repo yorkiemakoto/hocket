@@ -96,6 +96,17 @@ def report(rows):
         "Read p95 includes queueing and covers all workspace tasks. The workload changes a small Python file "
         "in a full Go checkout. No Go compilation or model calls. Timing is descriptive on shared runners.",
     ]
+    head = [r for r in rows if r["build"] == "head" and r["arm"] == SAVED]
+    hits = [n for r in head for n in r.get("cache_hits", [])]
+    payload = [n for r in head for n in r.get("cache_bytes", [])]
+    if hits and payload:
+        backlog = max(t["backlog"] for r in head for t in r["tasks"])
+        lines += [
+            "",
+            f"Head recorded {sum(hits):,} decoded blob hits across {len(hits)} checkouts. "
+            f"Peak sampled cache payload was {max(payload):,} bytes, excluding metadata. "
+            f"At most {backlog} completed checkouts awaited removal at handoff.",
+        ]
     return "\n".join(lines) + "\n"
 
 

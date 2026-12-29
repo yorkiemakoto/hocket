@@ -143,6 +143,8 @@ pub(crate) struct Store {
     tasks: PlainWorktreeBackend,
     checkout_fs: gix::fs::Capabilities,
     clone_checkouts: bool,
+    #[cfg(target_os = "linux")]
+    cache: objects::cache::Cache,
     // Short catalog operations use SQLite. Only diff/creation/removal need
     // this extra fence across filesystem operations. Admitted tasks have SQL pins.
     lifecycle: RwLock<()>,
@@ -205,6 +207,8 @@ impl Store {
             token,
             _lock: guard,
             verifying: std::sync::Mutex::new(()),
+            #[cfg(target_os = "linux")]
+            cache: Default::default(),
             clone_checkouts: cow::supported(&root, &scheduler.worktrees_root)?,
             roots: PlainWorktreeBackend::new(root)?,
             tasks: PlainWorktreeBackend::new(&scheduler.worktrees_root)?,
@@ -350,7 +354,10 @@ impl Store {
         }
         if let Some(base) = unused {
             check_id(&base)?;
-            self.roots.retire(&self.config.root.join(base))?;
+            let path = self.config.root.join(base);
+            #[cfg(target_os = "linux")]
+            self.cache.retire(&path);
+            self.roots.retire(&path)?;
         }
         Ok(())
     }
@@ -373,16 +380,7 @@ impl Store {
         let (dir, base) = self.paths(db, &ws)?;
         let checkout = self.tasks.create(&dir, &ws.base, task)?;
         let repo = checkout.join("repo");
-        match objects::checkout(
-            &dir,
-            &ws,
-            &tree,
-            &repo,
-            self.checkout_fs,
-            self.clone_checkouts
-                .then(|| base.as_deref().unwrap_or(&dir)),
-            input.save,
-        ) {
+        match objects::checkout(&dir, &ws, &tree, &repo, self, base.as_deref(), input.save) {
             Ok(baseline) => Ok((repo, baseline)),
             Err(e) => {
                 self.tasks.retire(&checkout)?;
