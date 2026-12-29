@@ -1275,13 +1275,18 @@ async fn packed_linux_base_keeps_private_edits_and_rejects_missing_data() {
         "grep -qx changed file-0 && grep -qx test-0 sub/duplicate && ",
         "test ! -s empty && test ! -e file-1023 && ",
         "grep -qx 'also imported' loose && grep -qx one one && grep -qx two two && ",
-        "git diff --cached --quiet",
+        "git diff --cached --quiet && git add -u && ",
+        "git diff --cached --name-only | grep -qx file-1023 && echo damaged >.git/index",
     );
     let task = d
         .job(&a, &json!({"revision":head,"commands":[verify]}), "")
         .await;
     d.wait(&task, "completed").await;
-    let body = json!({"revision":old,"commands":["grep -qx test-0 file-0 && grep -qx test-1023 file-1023"]});
+    // A previous task staged changes and overwrote its own index. The
+    // next checkout must still have a private index at the original base.
+    let body = json!({"revision":old,"commands":[
+        "git diff --cached --quiet && git ls-files --error-unmatch file-1023 && grep -qx test-0 file-0 && grep -qx test-1023 file-1023"
+    ]});
     let task = d.job(&b, &body, "").await;
     d.wait(&task, "completed").await;
     // Neither import nor restore should need an uncompressed seed here.

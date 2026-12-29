@@ -15,6 +15,8 @@ pub(in crate::workspace) struct Cache(Mutex<Option<Arc<Base>>>);
 pub(super) struct Base {
     dir: PathBuf,
     pack: [Stamp; 2],
+    tree: ObjectId,
+    pub(super) index: Option<Box<[u8]>>,
     blobs: HashMap<ObjectId, OnceLock<Box<[u8]>>>,
     remaining: AtomicUsize,
 }
@@ -45,7 +47,7 @@ impl Cache {
         // Concurrent builders and checkouts of other bases can use Git.
         let mut slot = self.0.try_lock().ok()?;
         if let Some(base) = slot.as_ref() {
-            if base.dir == dir && base.pack == pack {
+            if base.dir == dir && base.tree == tree && base.pack == pack {
                 return Some(base.clone());
             }
             if Arc::strong_count(base) > 1 {
@@ -55,6 +57,21 @@ impl Cache {
         *slot = None;
         let owner = open_store(&dir.join("store.git")).ok()?;
         let files = entries(&owner, tree).ok()?;
+        // A task may replace its .git/index. Generate the reusable bytes
+        // from the immutable owner, never from an existing checkout. Bound
+        // both the scratch space and the retained size on deep trees.
+        let index = if files.keys().map(|key| key.len() + 96).sum::<usize>() <= 4 << 20 {
+            let mut bytes = Vec::new();
+            owner
+                .index_from_tree(&tree)
+                .ok()?
+                .write_to(&mut bytes, Default::default())
+                .ok()?;
+            Some(bytes.into_boxed_slice())
+        } else {
+            None
+        };
+        let capacity = MAX_BYTES - index.as_ref().map_or(0, |i| i.len());
         let blobs = files
             .into_values()
             .map(|(_, id)| (id, OnceLock::new()))
@@ -62,8 +79,10 @@ impl Cache {
         let base = Arc::new(Base {
             dir: dir.into(),
             pack,
+            tree,
+            index,
             blobs,
-            remaining: AtomicUsize::new(MAX_BYTES),
+            remaining: AtomicUsize::new(capacity),
         });
         *slot = Some(base.clone());
         Some(base)
@@ -157,6 +176,10 @@ mod tests {
         let cache = Cache::default();
         let base = cache.get(tmp.path(), tree).unwrap();
         let extra = ObjectId::empty_blob(gix::hash::Kind::Sha1);
+        let index = base.index.as_deref().unwrap();
+        assert!(index.starts_with(b"DIRC"));
+        assert_eq!(base.bytes(), index.len());
+        assert!(cache.get(tmp.path(), extra).is_none());
         base.remember(extra, b"").unwrap();
         assert_eq!(base.read(extra), None);
         assert!(base.remember(blob, b"modified").is_err());

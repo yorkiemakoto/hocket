@@ -519,7 +519,7 @@ fn write_contents(target: &Path, kind: EntryKind, data: &[u8]) -> Result<File> {
 fn materialize(src: &Repository, root: &Path, files: &Files) -> Result<()> {
     #[cfg(target_os = "linux")]
     if files.len() >= PARALLEL_FILES {
-        return parallel_checkout(src, root, files, None, false).map(drop);
+        return parallel_checkout(src, root, files, None, false, 4).map(drop);
     }
     for (name, &(kind, id)) in files {
         let blob = src.find_blob(id).map_err(git_error)?;
@@ -537,16 +537,10 @@ fn parallel_checkout(
     files: &Files,
     cache: Option<&cache::Base>,
     save: bool,
+    workers: usize,
 ) -> Result<Vec<Stamp>> {
     let entries: Vec<_> = files.iter().collect();
     let store = src.clone();
-    // Once decompression is shared, leave headroom for the previous
-    // checkout's removal instead of saturating the filesystem with writers.
-    let workers = if cache.is_some_and(|c| c.bytes() > 0) {
-        2
-    } else {
-        4
-    };
     let chunks = chunks_with_limit(&entries, workers, move |chunk| {
         let mut last = PathBuf::new();
         let mut hits = 0;
@@ -786,6 +780,10 @@ pub(super) fn checkout(
     let seed = store.clone_checkouts.then(|| shared.unwrap_or(dir));
     #[cfg(target_os = "linux")]
     let seed = seed.filter(|_| !prefer_direct_reads(files.len(), ws.retained_bytes));
+    #[cfg(target_os = "linux")]
+    let cached = shared
+        .filter(|_| seed.is_none() && files.len() >= PARALLEL_FILES)
+        .and_then(|dir| store.cache.get(dir, base_tree.detach()));
     let captured = if let Some(seed) = seed {
         restore_files(&src, seed, path, base_tree.detach(), &files)?;
         None
@@ -793,13 +791,16 @@ pub(super) fn checkout(
         fs::create_dir(path)?;
         #[cfg(target_os = "linux")]
         if files.len() >= PARALLEL_FILES {
-            let cached = shared.and_then(|dir| store.cache.get(dir, base_tree.detach()));
+            // Leave a worker for each active save/removal. An idle store
+            // can use all four even when the base is already warm.
+            let workers = 2 + store.maintenance.available_permits();
             Some(parallel_checkout(
                 &src,
                 path,
                 &files,
                 cached.as_deref(),
                 save,
+                workers,
             )?)
         } else {
             materialize(&src, path, &files)?;
@@ -821,13 +822,21 @@ pub(super) fn checkout(
     )?;
     // A fresh index always describes the base. Even a checkpoint from a
     // task that ran git add/commit restores as ordinary uncommitted edits.
-    let index = src.index_from_tree(&base_tree).map_err(git_error)?;
     let index_file = File::create_new(admin.join("index"))?;
-    let mut file = std::io::BufWriter::new(&index_file);
-    index
-        .write_to(&mut file, Default::default())
-        .map_err(git_error)?;
-    file.flush()?;
+    #[cfg(target_os = "linux")]
+    let index_bytes = cached.as_ref().and_then(|base| base.index.as_deref());
+    #[cfg(not(target_os = "linux"))]
+    let index_bytes: Option<&[u8]> = None;
+    if let Some(bytes) = index_bytes {
+        (&index_file).write_all(bytes)?;
+    } else {
+        let index = src.index_from_tree(&base_tree).map_err(git_error)?;
+        let mut file = std::io::BufWriter::new(&index_file);
+        index
+            .write_to(&mut file, Default::default())
+            .map_err(git_error)?;
+        file.flush()?;
+    }
     save.then(|| Baseline::capture(path, files, &index_file.metadata()?, captured))
         .transpose()
 }
@@ -948,7 +957,9 @@ pub(super) fn snapshot(
                     _ => return Err(git_error(status)),
                 }
             }
-            let meta = full.symlink_metadata()?;
+            // DirEntry::metadata does not follow links. On Linux this
+            // also avoids resolving the whole path again for every file.
+            let meta = entry.metadata()?;
             if !meta.is_file() || meta.nlink() != 1 {
                 return Err(invalid("workspace files must be private regular files"));
             }

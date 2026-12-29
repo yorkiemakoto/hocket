@@ -173,19 +173,24 @@ space for one extra working copy per cached commit, plus any data the
 task changes. For trees of at least 1,024 files, Linux can use up to
 four workers to create files, including on filesystems without reflinks.
 
-Linux can keep decoded blobs from one shared pack in memory for large
-checkouts that use direct reads. The daemon fills this cache on demand
-and caps its payload at 128 MiB across all sessions. Budget separately
-for the lookup table, allocator overhead and active checkouts. Only IDs
-from the original tree qualify. Hocket verifies each blob before sharing
-it and checks the pack and index identities before reusing the cache.
-Retiring the last workspace on that base releases it. Cold reads use up
-to four workers. Warm reads use up to two to leave room for cleanup.
+On Linux, large direct checkouts can reuse decoded blobs from one shared
+pack and a serialized Git index built from its original tree. Each task
+gets its own writable index file. If the index size estimate exceeds
+4 MiB, Hocket rebuilds the index for each checkout. The cache holds at
+most 128 MiB of index and blob data across all sessions. Budget separately
+for the lookup table, allocator overhead and active checkouts.
+
+Only blob IDs from the original tree qualify. Hocket verifies each blob
+before sharing it and checks the tree ID and both pack files before reuse.
+Retiring the last workspace on that base releases the cache. Linux uses
+up to four checkout workers, reducing the limit by one per occupied
+maintenance slot to leave room for saves and cleanup.
 
 A writer records file identity, size, mode, mtime and ctime before commands
 start. The parallel Linux path takes these readings from the open file
-descriptors before closing them. It scans the checkout again on save. A match can reuse the prior
-blob only when its ctime is strictly earlier than the final index write
+descriptors before closing them. It scans the checkout again on save.
+A match can reuse the prior blob only when its ctime is strictly earlier
+than the final index write
 on the same device. Ambiguous timestamps, replacements and metadata changes force a
 reread. The scan still checks file types, link counts, new paths, deletions
 and the size of the complete revision. Only changed tree paths need editing.
