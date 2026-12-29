@@ -341,7 +341,7 @@ impl Store {
         let repo = checkout.join("repo");
         match objects::checkout(
             &dir,
-            &ws.base,
+            &ws,
             &tree,
             &repo,
             self.checkout_fs,

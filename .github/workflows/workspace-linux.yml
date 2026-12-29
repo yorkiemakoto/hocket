@@ -68,7 +68,7 @@ jobs:
             echo "Go $(git -C "$RUNNER_TEMP/go" rev-parse HEAD)"
             uname -smr
             nproc
-            stat -f -c 'filesystem %T' "$RUNNER_TEMP/go"
+            echo "filesystem $(findmnt -n -o FSTYPE -T "$RUNNER_TEMP/go")"
             rustc --version
             git --version
             python --version

@@ -106,15 +106,20 @@ directory stay out of the snapshot.
 ### Checkout and save costs
 
 On Linux, a base with at least 1,024 distinct file blobs uses one
-self-contained Git pack for those blobs. The importer checks the resulting
-index against the source IDs before publishing the base. Private snapshots
-still write loose objects. Existing workspaces need no conversion.
+self-contained Git pack for those blobs and their directory trees. The
+importer checks the resulting index against the source IDs before publishing
+the base. Private snapshots still write loose objects. Existing workspaces
+need no conversion.
 
-When the storage and task roots support file cloning, Hocket also builds a
-shared, uncompressed copy of the imported tree. On APFS it clones that
+When the storage and task roots support file cloning, Hocket can also build
+a shared, uncompressed copy of the imported tree. On APFS it clones that
 directory with `clonefile`, then removes paths that changed or disappeared.
 On Linux it issues [FICLONE](https://man7.org/linux/man-pages/man2/ioctl_ficlone.2.html)
-for each unchanged regular file. The daemon checks the actual roots at startup.
+for each unchanged regular file. Linux skips this extra copy for trees of
+at least 1,024 files when retained blob bytes per path are at most 16 KiB.
+This estimate uses the existing quota count, so retained history can affect
+the choice. Both paths enforce the same quota and restore the same revision.
+The daemon checks the actual roots at startup.
 Unsupported clones and cross-device checkouts use ordinary Git reads.
 Neither path hard-links writable files. The daemon creates a new Git index
 at the base commit for every task.

@@ -947,7 +947,8 @@ async fn packed_linux_base_keeps_private_edits_and_rejects_missing_data() {
     for i in 0..1024 {
         fs::write(src.join(format!("file-{i}")), format!("test-{i}\n")).unwrap();
     }
-    fs::copy(src.join("file-0"), src.join("duplicate")).unwrap();
+    fs::create_dir(src.join("sub")).unwrap();
+    fs::copy(src.join("file-0"), src.join("sub/duplicate")).unwrap();
     fs::write(src.join("empty"), "").unwrap();
     git(root, &["add", "."]);
     git(root, &["commit", "-qm", "large base"]);
@@ -957,8 +958,10 @@ async fn packed_linux_base_keeps_private_edits_and_rejects_missing_data() {
     let base = base_dir(root, &a);
     assert_eq!(base, base_dir(root, &b));
     let objects = base.join("store.git/objects");
-    let oid = git(root, &["rev-parse", "HEAD:file-0"]);
-    assert!(!objects.join(&oid[..2]).join(&oid[2..]).exists());
+    for object in ["HEAD:file-0", "HEAD^{tree}", "HEAD:sub"] {
+        let oid = git(root, &["rev-parse", object]);
+        assert!(!objects.join(&oid[..2]).join(&oid[2..]).exists());
+    }
     let packs: Vec<_> = fs::read_dir(objects.join("pack"))
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -987,7 +990,7 @@ async fn packed_linux_base_keeps_private_edits_and_rejects_missing_data() {
     fs::remove_dir_all(src).unwrap();
     let d = Daemon::with_flags(root, None, FLAGS).await;
     let verify = concat!(
-        "grep -qx changed file-0 && grep -qx test-0 duplicate && ",
+        "grep -qx changed file-0 && grep -qx test-0 sub/duplicate && ",
         "test ! -s empty && test ! -e file-1023 && git diff --cached --quiet",
     );
     let task = d
@@ -997,7 +1000,9 @@ async fn packed_linux_base_keeps_private_edits_and_rejects_missing_data() {
     let body = json!({"revision":old,"commands":["grep -qx test-0 file-0 && grep -qx test-1023 file-1023"]});
     let task = d.job(&b, &body, "").await;
     d.wait(&task, "completed").await;
-    // A warm cache must never serve an absent pack.
+    // Neither import nor restore should need an uncompressed seed here.
+    assert!(!base.join("checkout-base").exists());
+    // An absent pack must fail even after a successful restore.
     fs::remove_file(index.with_extension("pack")).unwrap();
     let task = d.job(&b, &body, "").await;
     d.wait(&task, "failed").await;

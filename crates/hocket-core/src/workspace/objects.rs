@@ -67,10 +67,19 @@ fn oid(text: &str) -> Result<ObjectId> {
 }
 
 fn entries(repo: &Repository, tree: ObjectId) -> Result<Files> {
+    collect_entries(repo, tree, |_| {})
+}
+
+fn collect_entries(
+    repo: &Repository,
+    tree: ObjectId,
+    mut visit_tree: impl FnMut(ObjectId),
+) -> Result<Files> {
     let mut files = Files::new();
     let mut pending = vec![(String::new(), tree)];
     while let Some((prefix, id)) = pending.pop() {
         let dir = repo.find_tree(id).map_err(git_error)?;
+        visit_tree(id);
         for entry in dir.iter() {
             let entry = entry.map_err(git_error)?;
             let name = std::str::from_utf8(entry.filename())
@@ -203,10 +212,15 @@ pub(super) fn resolve(
 }
 
 // A large Linux import otherwise has to create and fsync thousands of loose
-// blobs. Stream one copy of each blob into a normal, self-contained Git pack.
+// objects. Stream each distinct blob and tree into a self-contained Git pack.
 // Only the original base is immutable. Snapshots keep using loose objects.
 #[cfg(target_os = "linux")]
-fn pack_blobs(src: &Repository, bare: &Path, ids: &BTreeSet<ObjectId>) -> Result<Repository> {
+fn pack_base(
+    src: &Repository,
+    bare: &Path,
+    ids: &BTreeSet<ObjectId>,
+    trees: &BTreeSet<ObjectId>,
+) -> Result<Repository> {
     use gix_pack::{self as pack, data::output};
     use std::io::{BufReader, BufWriter};
     use std::sync::atomic::AtomicBool;
@@ -217,9 +231,15 @@ fn pack_blobs(src: &Repository, bare: &Path, ids: &BTreeSet<ObjectId>) -> Result
     std::thread::scope(|scope| -> Result<()> {
         // A pipe keeps the resident data bounded even for a large repository.
         let writer = std::thread::Builder::new().spawn_scoped(scope, move || -> Result<()> {
-            let entries = ids.iter().map(|&id| {
-                let blob = source.find_blob(id)?;
-                let data = gix::objs::Data::new(&blob.data, gix::objs::Kind::Blob, hash);
+            let blobs = ids.iter().map(|&id| (id, false));
+            let dirs = trees.iter().map(|&id| (id, true));
+            let entries = blobs.chain(dirs).map(|(id, is_tree)| {
+                let object = if is_tree {
+                    source.find_tree(id)?.detach()
+                } else {
+                    source.find_blob(id)?.detach()
+                };
+                let data = gix::objs::Data::new(&object.data, object.kind, hash);
                 output::Entry::from_data(
                     &output::Count::from_data(id, None),
                     &data,
@@ -230,7 +250,7 @@ fn pack_blobs(src: &Repository, bare: &Path, ids: &BTreeSet<ObjectId>) -> Result
             let pack = output::bytes::FromEntriesIter::new(
                 entries,
                 BufWriter::new(write),
-                ids.len() as u32,
+                (ids.len() + trees.len()) as u32,
                 Default::default(),
                 hash,
             );
@@ -264,11 +284,20 @@ fn pack_blobs(src: &Repository, bare: &Path, ids: &BTreeSet<ObjectId>) -> Result
     // The index is computed from the bytes we received. An object read from
     // a damaged source must not be published under its expected name.
     let store = open_store(bare)?;
-    if ids.iter().any(|&id| !store.has_object(id)) {
-        return Err(git_error("damaged source blob"));
+    if ids.iter().chain(trees).any(|&id| !store.has_object(id)) {
+        return Err(git_error("damaged source object"));
     }
-    tracing::debug!(target: "hocket::timing", blobs = ids.len(), "workspace packed");
+    tracing::debug!(target: "hocket::timing", blobs = ids.len(), trees = trees.len(), "workspace packed");
     Ok(store)
+}
+
+// On Linux each reflink needs two opens and an ioctl. On trees with
+// many small files, read the blobs directly instead of retaining a second
+// uncompressed tree. Retained bytes are a cheap hint, never a quota check.
+#[cfg(target_os = "linux")]
+fn prefer_direct_reads(paths: usize, retained: u64) -> bool {
+    const SMALL_FILE: u64 = 16 * 1024;
+    paths >= PARALLEL_FILES && retained <= paths as u64 * SMALL_FILE
 }
 
 pub(super) fn import(
@@ -290,14 +319,17 @@ pub(super) fn import(
     let dest = open_store(&bare)?;
     let commit = src.find_commit(base).map_err(git_error)?;
     let root = commit.tree_id().map_err(git_error)?.detach();
+    #[cfg(target_os = "linux")]
+    let mut trees = BTreeSet::new();
+    #[cfg(target_os = "linux")]
+    let files = collect_entries(src, root, |id| {
+        trees.insert(id);
+    })?;
+    #[cfg(not(target_os = "linux"))]
     let files = entries(src, root)?;
     let mut bytes = 0;
     let mut logical = 0;
     let mut unique = BTreeSet::new();
-    let seed = dir.join(cow::BASE);
-    if clone_checkouts {
-        fs::create_dir(&seed)?;
-    }
     let mut paths = Vec::with_capacity(files.len());
     for (name, &(kind, id)) in &files {
         let size = src.find_header(id).map_err(git_error)?.size();
@@ -308,15 +340,22 @@ pub(super) fn import(
         paths.push((name.as_str(), kind, id));
     }
     #[cfg(target_os = "linux")]
+    let clone_checkouts = clone_checkouts && !prefer_direct_reads(files.len(), bytes);
+    let seed = dir.join(cow::BASE);
+    if clone_checkouts {
+        fs::create_dir(&seed)?;
+    }
+    #[cfg(target_os = "linux")]
     let packed = (unique.len() >= PARALLEL_FILES)
-        .then(|| pack_blobs(src, &bare, &unique))
+        .then(|| pack_base(src, &bare, &unique, &trees))
         .transpose()?;
     #[cfg(not(target_os = "linux"))]
     let packed = None::<Repository>;
-    if let Some(store) = packed {
+    let dest = if let Some(store) = packed {
         if clone_checkouts {
             materialize(&store, &seed, &files)?;
         }
+        store
     } else {
         let source = src.clone();
         let store = dest.clone();
@@ -332,7 +371,10 @@ pub(super) fn import(
             }
             Ok(())
         })?;
-    }
+        dest
+    };
+    // Rebuild from validated paths even for packed inputs. The tree editor
+    // hashes the entries and skips writing objects that the pack already has.
     if build_tree(&dest, files)? != root
         || dest
             .objects
@@ -630,13 +672,14 @@ impl Baseline {
 
 pub(super) fn checkout(
     dir: &Path,
-    base: &str,
+    ws: &Workspace,
     tree: &str,
     path: &Path,
     caps: gix::fs::Capabilities,
     seed: Option<&Path>,
     save: bool,
 ) -> Result<Option<Baseline>> {
+    let base = &ws.base;
     let bare = dir.join("store.git");
     let mut src = open_store(&bare)?;
     // The revision, original tree and base index share most subtrees.
@@ -647,6 +690,8 @@ pub(super) fn checkout(
         .tree_id()
         .map_err(git_error)?;
     let files = entries(&src, oid(tree)?)?;
+    #[cfg(target_os = "linux")]
+    let seed = seed.filter(|_| !prefer_direct_reads(files.len(), ws.retained_bytes));
     if let Some(seed) = seed {
         restore_files(&src, seed, path, base_tree.detach(), &files)?;
     } else {
@@ -1092,13 +1137,22 @@ pub(super) fn diff(dir: &Path, base: &str, tree: &str) -> Result<String> {
 
 #[cfg(all(test, target_os = "linux"))]
 #[test]
+fn linux_keeps_reflinks_for_small_trees_and_large_files() {
+    let limit = PARALLEL_FILES as u64 * 16 * 1024;
+    assert!(!prefer_direct_reads(PARALLEL_FILES - 1, 1));
+    assert!(prefer_direct_reads(PARALLEL_FILES, limit));
+    assert!(!prefer_direct_reads(PARALLEL_FILES, limit + 1));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
 fn packed_base_materializes_without_reflinks_and_preserves_modes() {
     let tmp = tempfile::tempdir().unwrap();
     let init = |name: &str| {
         let path = tmp.path().join(name);
         init_git(
             &path,
-            gix::hash::Kind::Sha1,
+            gix::hash::Kind::Sha256,
             gix::fs::Capabilities::probe_dir(tmp.path()),
             true,
         )
@@ -1108,7 +1162,13 @@ fn packed_base_materializes_without_reflinks_and_preserves_modes() {
     };
     let source = open_store(&init("source")).unwrap();
     let id = source.write_blob(b"tool").unwrap().detach();
-    let packed = pack_blobs(&source, &init("bare"), &BTreeSet::from([id])).unwrap();
+    let packed = pack_base(
+        &source,
+        &init("bare"),
+        &BTreeSet::from([id]),
+        &BTreeSet::new(),
+    )
+    .unwrap();
     let out = tmp.path().join("out");
     let files = (0..PARALLEL_FILES)
         .map(|n| (format!("bin/tool-{n}"), (EntryKind::BlobExecutable, id)))
