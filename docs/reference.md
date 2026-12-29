@@ -279,7 +279,7 @@ whether the transaction committed. See [the commit sequence](architecture.md#dur
 | `--database PATH` | off | Persist task snapshots and retry keys in a single-owner SQLite file |
 | `--workspaces-root PATH` | off | Enable [persistent workspaces](workspaces.md) in a separate private directory. Requires `--database` and upgrades its schema. |
 | `--max-workspaces` | 128 | Maximum number of retained workspaces |
-| `--workspace-max-bytes` | 1073741824 | Cumulative logical file bytes across all revisions of one workspace |
+| `--workspace-max-bytes` | 1073741824 | [Two limits](workspaces.md#storage-limits) with the same value. Distinct blob bytes per workspace and total file bytes per revision |
 | `--workspace-ttl-secs` | 86400 | Lifetime from creation in seconds |
 | `--worktrees-root` | `.hocket/worktrees` | One worktree per task |
 | `--outputs-root` | `.hocket/outputs` | One output directory per task |

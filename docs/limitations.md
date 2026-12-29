@@ -11,9 +11,11 @@ HTTP and MCP share one trust domain and one retry-key namespace.
 
 [Workspace revisions](workspaces.md#what-survives) retain regular files on
 one trusted host. Use foreground commands only. A process that leaves its
-group can outlive the task and keep writing. The logical byte limit does
-not bound temporary files or total disk use. Anyone with daemon access
-can inspect and delete retained workspaces.
+group can outlive the task and keep writing. The [byte limits](workspaces.md#storage-limits)
+exclude temporary files, caches and metadata. Budget disk space separately.
+Workspaces sharing a base also share its failure domain. Keep commands away
+from the daemon's files. Anyone with daemon access can inspect and delete
+retained workspaces.
 
 ### Host access
 

@@ -110,13 +110,16 @@ See [restart behavior](reference.md#durable-tasks).
 A [workspace task](workspaces.md) shares the FIFO queue, leases and event
 stream with ordinary submissions. Its input is an immutable revision.
 Admission pins that revision and, for a save, reserves the sole writer in
-the task transaction. A detached checkout uses the private object store,
-with the index at the imported commit. Commands run in the foreground.
+the task transaction. Hocket imports a pinned commit and its tree once per
+workspace root. A Git alternate lets each workspace read that base. A
+workspace writes only its own objects and revision refs. A task gets a
+detached checkout with another private object directory and an index at
+the base commit. Commands run in the foreground.
 
-A disposable base copy accelerates fresh checkouts on APFS and Linux
+One disposable copy per base accelerates checkouts on APFS and Linux
 filesystems with reflinks. Restores apply the requested revision's changes
 and build a clean index. Unsupported filesystems materialize Git blobs directly.
-The private store remains authoritative across cache loss and restarts.
+The base and private Git objects remain authoritative across restarts.
 
 After the foreground group exits successfully, a writer compares the scan
 against metadata held outside the task. It rereads changed or uncertain
@@ -127,8 +130,10 @@ When both permits are busy, the worker keeps its slots and saves inline.
 Readers still see only committed
 revisions, and the writer stays reserved in both cases.
 
-The terminal SQLite transaction links the revision to its parent, advances
-the head and releases the pin and writer.
+The terminal SQLite transaction links the revision to its parent, records
+the newly retained blob IDs and bytes, advances the head and releases
+the pin and writer. Deleting a workspace drops its private ledger. The
+same transaction retires the shared base only when its last user is gone.
 A provisional ref alone never makes a revision visible. Recovery discards
 unpublished work and never promotes a leftover checkout. It retries
 ownership-checked removal for completed tasks. A diff reads retained

@@ -1157,7 +1157,7 @@
           "retained_bytes": {
             "type": "integer",
             "minimum": 0,
-            "description": "Sum of restored file sizes across retained versions"
+            "description": "Uncompressed bytes of distinct Git blobs across all published revisions, including the base once per workspace"
           }
         },
         "required": [
@@ -1229,7 +1229,8 @@
           },
           "bytes": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "Logical file bytes in this revision, counting each path"
           },
           "omitted_files": {
             "type": "integer",

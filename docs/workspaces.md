@@ -56,7 +56,7 @@ The daemon returns `501` for workspace operations when the feature is off.
 | --- | --- |
 | `POST /workspaces` with `{"repo":"/path/to/repo","base_ref":"HEAD"}` | `201` with `id`, pinned commit `base`, initial revision `head`, `expires_at_ms` and `retained_bytes`. Use a local path visible to the daemon. |
 | `POST /workspaces/{id}/tasks` | `202` with the usual task ID and state. Read logs, follow events and cancel via [task routes](reference.md#http-api). |
-| `GET /workspaces/{id}` | Current head, base, expiry in Unix milliseconds and logical bytes retained. |
+| `GET /workspaces/{id}` | Current head, base, expiry in Unix milliseconds and [distinct blob bytes](#storage-limits) retained. |
 | `GET /workspaces/{id}/revisions/{rev}/diff` | UTF-8 Git diff from the pinned base, capped at 1 MiB. No checkout or task. Binary changes may appear as notices. |
 | `DELETE /workspaces/{id}` | `204` after retirement. An admitted task prevents deletion with `409`. Task records, retry keys and logs have separate lifetimes. |
 
@@ -91,9 +91,14 @@ and the input revision as its synthetic `spec.repo` and `spec.base_ref`.
 
 ## What survives
 
-Hocket imports only the pinned commit and its file tree into a private shallow
-Git repository. Each task gets a detached checkout with the index at the
-base. Saved changes appear as ordinary working directory edits. A save captures
+Hocket imports the pinned commit and its file tree into a shallow Git
+repository. Workspaces created from the same commit in the same store
+read that base through Git alternates. The daemon never publishes edits
+to the base. Each workspace has its own objects, refs and head. Two
+commits with identical files still get separate bases.
+
+Each task gets a detached checkout with the index at the base. Saved changes
+appear as ordinary working directory edits. A save captures
 the final files, including executable bits and deletions. Git staging, local
 commits, hooks, filters, empty directories, task logs and the task's home
 directory stay out of the snapshot.
@@ -101,18 +106,18 @@ directory stay out of the snapshot.
 ### Checkout and save costs
 
 When the storage and task roots support file cloning, Hocket also builds a
-private, uncompressed copy of the imported tree. On APFS it clones that
+shared, uncompressed copy of the imported tree. On APFS it clones that
 directory with `clonefile`, then removes paths that changed or disappeared.
 On Linux it issues [FICLONE](https://man7.org/linux/man-pages/man2/ioctl_ficlone.2.html)
 for each unchanged regular file. The daemon checks the actual roots at startup.
-Unsupported clones and cross-device checkouts use ordinary private Git reads.
+Unsupported clones and cross-device checkouts use ordinary Git reads.
 Neither path hard-links writable files. The daemon creates a new Git index
 at the base commit for every task.
 
 The cache holds only the original tree. Hocket reads changed paths from
 the requested revision and checks that cloned blobs still exist in Git.
 Restart discards complete and partial caches and rebuilds on demand. Allow
-space for one extra working copy per cached workspace, plus any data the
+space for one extra working copy per cached commit, plus any data the
 task changes. Large imports and Linux file cloning can use up to four
 threads per operation, including the calling thread.
 
@@ -121,7 +126,7 @@ start. It scans the checkout again on save. A match can reuse the prior
 blob only when its ctime is strictly earlier than the final index write
 on the same device. Ambiguous timestamps, replacements and metadata changes force a
 reread. The scan still checks file types, link counts, new paths, deletions
-and the full logical byte budget. Only changed tree paths need editing.
+and the size of the complete revision. Only changed tree paths need editing.
 Treat the daemon's private files as off limits to commands and other writers.
 
 Small UTF-8 text edits use an in-process unified diff with full object IDs.
@@ -138,20 +143,42 @@ files, nested Git metadata and hard-linked saved files are unsupported.
 A file may occupy up to 64 MiB. The checkout scan allows 100,000 entries.
 Remove bulky build output before saving.
 
-Keep the workspace root private (0700), initially empty and disjoint from
-the source, task roots and database. Enabling the feature migrates a task
-database to schema version 2. Back up the stopped daemon first. Restart
-with the same database, workspace root, working directory and task roots.
-Back up or restore the database and workspace files together. Older daemons
-cannot open the upgraded database.
+### Storage limits
+
+The [`--workspace-max-bytes` flag](reference.md#daemon-flags) defaults to
+1 GiB. The daemon applies it to two quantities independently.
+
+| Field | How bytes count |
+| --- | --- |
+| `retained_bytes` | Sum of uncompressed sizes of distinct Git blobs across the workspace's published revisions. Each workspace pays for its own base once, even when the files are shared on disk. |
+| `workspace.saved.bytes` | Total logical size of every file in that revision. Two paths with identical contents count twice here. |
+
+Editing one byte in a 1 MiB file adds 1 MiB to history if the result is
+new. Renaming a file, changing its executable bit or reverting to retained
+content adds zero. Deleting a file leaves its old contents available to
+earlier revisions. Budget separately for checkouts, caches, metadata,
+logs and temporary writes. Neither counter measures physical disk use.
 
 By default the daemon retains up to 128 workspaces, each for 24 hours from
-creation, with at most 256 revisions including the base. Each revision
-charges the full logical file size against a cumulative 1 GiB limit. Unchanged
-Git objects share storage within one workspace. Budget separately for
-metadata, checkouts, logs and temporary writes. See [flags](reference.md#daemon-flags).
-New requests stop at expiry. An admitted task pins its input until it finishes.
-Expired workspaces are collected at startup, before creation and every 30 seconds.
+creation, with at most 256 revisions including the base. New requests stop
+at expiry. An admitted task pins its input until it finishes. Expired
+workspaces are collected at startup, before creation and every 30 seconds.
+Deletion and expiry remove private state first. Only the last workspace
+using a base releases its objects and checkout cache.
+
+### Upgrades and recovery
+
+Use a private (0700), initially empty workspace root separate from the source,
+task roots and database. Stop the daemon and back up the database and
+workspace root together before upgrading. Keep the same paths, working
+directory and task roots when you restart.
+
+Enabling workspaces upgrades SQLite to schema version 3. On a version 2
+store the first start walks published trees to rebuild quota usage. Allow
+extra startup time for long histories. Existing workspaces keep standalone
+objects and retain their revision IDs. New workspaces share bases. A missing
+object needed for migration aborts the upgrade. Older daemons cannot open
+the upgraded database. To roll back, restore the matching backup.
 
 A task can stay in `running` with no command slots while it saves. Saves and
 cleanup share two background permits. When both are busy the save keeps its
@@ -162,11 +189,12 @@ Before publishing, Hocket syncs new Git objects, the private ref and their
 directories. On macOS it orders the recovery marker before new writes, syncs
 the changed files and directories on one device and requests one final
 [device flush](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/fcntl.2)
-per import or save. A failed sync stops publication. Other systems retain
-the per-file and per-directory syncs.
+per synced object store or save. A failed sync stops publication. Other
+systems retain the per-file and per-directory syncs.
 
-One SQLite transaction records the revision and parent, advances the head,
-marks the task complete and releases the writer. Terminal events follow that commit.
+One SQLite transaction records the revision, parent and new blob charges,
+advances the head, marks the task complete and releases the writer.
+Terminal events follow that commit.
 A failed or cancelled task publishes no revision. Successful checkout cleanup
 runs separately. Restart reconciles unpublished pins and pending cleanup.
 Missing objects cause explicit failures.
@@ -211,35 +239,61 @@ tree. No Go build or external model ran.
 
 | Host and build | Client s/fix | Workspace s/fix | Overhead | Two block results |
 | --- | ---: | ---: | ---: | ---: |
-| APFS, `dfbfb2c` | 2.0379 | 4.5655 | +124.03% | +129.94%, +118.11% |
-| APFS, copy-on-write | 2.0781 | 1.7779 | **−14.44%** | −13.57%, −15.34% |
-| Linux, `dfbfb2c` | 0.4480 | 1.3842 | +208.99% | +188.12%, +232.08% |
-| Linux, copy-on-write | 0.4501 | 0.6588 | **+46.36%** | +19.61%, +80.25% |
+| APFS, a90ca94 | 1.9665 | 1.7386 | −11.59% | −14.85%, −8.18% |
+| APFS, 8f4926b | 2.7877 | 2.1431 | −23.12% | −31.58%, −15.02% |
+| Linux, a90ca94 | 0.4667 | 0.7776 | +66.61% | +73.66%, +59.54% |
+| Linux, 8f4926b | 1.0954 | 1.4921 | +36.21% | +52.07%, +17.52% |
 
 The first block ran client, workspace, workspace, client. The second
 block swapped the arms. Each leg used a fresh release daemon with SQLite,
-one CPU slot and one I/O slot. Each path completed 40 verified fixes (80 tasks
-per path). The ratio compares total wall time per verified fix, including startup,
-two imports per workspace leg, diff retrieval or client persistence and
-shutdown with cleanup drained. This benchmark charges a complete private
-history to each session. The client still needs its source repository.
+one CPU slot and one I/O slot. Each path completed 40 verified fixes (80
+tasks per path). The ratio compares total wall time per verified fix,
+including startup, both workspace creations, diff retrieval or client
+persistence and shutdown with cleanup drained. The client needs the
+original repository throughout the run.
 
-APFS met the 5% target in both blocks. Linux missed it in both. Initial
-imports accounted for 0.1299 of the 0.2087 extra seconds per fix on Linux.
-Subtracting just the import intervals leaves **+17.51%**. For Linux verification
-tasks, p95 time from submission to first read after subtracting queue time
-was 334 ms for workspaces and 162 ms for the client. Per-file cloning still
-creates every entry in the checkout.
+The second workspace used the same pinned commit. Build `a90ca94` imported
+it twice. Build `8f4926b` shared the base and charged for new content on
+save. Each median below covers four calls.
 
-In a separate check on each host all 20 workspace checkouts used cloning.
-Each of the ten saves reused 13,244 unchanged blobs. Across filesystems
-on Linux, all ten edits and checks passed using Git without cloning.
+| Host and build | First creation | Second creation | Files retained under workspace root |
+| --- | ---: | ---: | ---: |
+| APFS, a90ca94 | 2,049 ms | 2,072.17 ms | 332.0 MB |
+| APFS, 8f4926b | 3,288 ms | 9.89 ms | 166.0 MB |
+| Linux, a90ca94 | 753 ms | 811.87 ms | 332.0 MB |
+| Linux, 8f4926b | 1,259 ms | 2.03 ms | 166.0 MB |
 
-The cache trades space for time. At the end of a two-session leg, the
-workspace roots held 332.0 MB of logical file lengths, up from 88.4 MB.
-These sums do not measure allocated blocks or account for shared extents.
-At handoff up to three completed checkouts awaited cleanup on the Mac and
-two on Linux. Shutdown drained them all.
+The file totals include the checkout cache and exclude SQLite. They sum
+file lengths, so allocated disk blocks and shared extents remain unknown.
+All 80 workspace checkouts on each host used cloning. Each of the 40 saves
+reused 13,244 unchanged blobs. At most 3 completed checkouts awaited
+cleanup at handoff on the Mac and 2 on Linux. Both drained at shutdown.
+
+APFS met the 5% overhead goal in both blocks. Linux missed it in both.
+Excluding both creation calls still leaves **+24.75%** overhead on Linux.
+The shared base saves a second import. Linux still creates each unchanged
+file on every checkout. Linux verification tasks took 1,129 ms at p95
+from submission to first read after subtracting queue time, compared with
+489 ms for the client.
+
+Both paths took longer in absolute terms in the second run on each host.
+Compare paths within each row. The smaller relative overhead alone cannot
+establish a speedup across builds.
+
+An earlier run of `a90ca94` measured −14.44% on APFS and +46.36% on Linux.
+Before copy-on-write, `dfbfb2c` measured +124.03% and +208.99%, respectively.
+The tables above use fresh controls for both builds. In a separate Linux
+cross-device check, ten edits and ten verification tasks succeeded without
+cloning.
+
+**History check.** With the same Go fixture and the default 1 GiB quota,
+the old build rejected save 8. After migration the same workspace reached
+save 12. A new workspace also retained all 12 edits. Each replaced
+`rules.py` with a distinct 230-byte version. Total quota usage grew from
+119,089,373 to 119,092,133 bytes. Both hosts restored revisions 1
+and 12 after restarting without the source. Deleting the writer left
+its sibling readable. Deleting the sibling released the shared base.
+This separate check contributes no timings to the table.
 
 The Mac ran macOS 27.0 on Apple silicon with APFS. Linux 7.2.11 ran
 in a local arm64 VM with an
