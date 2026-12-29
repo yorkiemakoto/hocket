@@ -129,3 +129,129 @@ test("local drift, incomplete patches and untracked collisions leave files untou
   assert.equal(read("other"), "local only\n");
   assert.equal(read("answer"), "unstaged\n");
 });
+
+const pair = {
+  task: "Fix answer", files: [{ path: "answer", excerpt: "unstaged\n" }],
+  trials: [{ trial: "left", approach: "small" }, { trial: "right", approach: "complete" }],
+  test: "cat answer; echo transient > answer; test ! -e private",
+};
+
+async function* proposal(edits) {
+  yield { type: "text-delta", text: JSON.stringify({ edits }) };
+  yield { type: "usage", usage: { totalTokens: 15 } };
+  yield { type: "finish", reason: { kind: "stop" } };
+}
+
+test("parallel trials enforce consent and common input before dispatching model calls", async t => {
+  const { host, url } = await setup(t);
+  await host.command("start left right");
+  let calls = 0;
+  host.stream = () => { calls++; return proposal([]); };
+  for (const input of [
+    { trials: pair.trials.slice(1) }, { trials: [pair.trials[0], pair.trials[0]] },
+    { trials: [pair.trials[0], { trial: "unknown", approach: "other" }] },
+    { files: [{ path: "../secret", excerpt: "x" }] }, { files: [...pair.files, ...pair.files] },
+    { concurrency: 3 }, { test: " " }, { model: "another" },
+  ]) await assert.rejects(host.parallel({ ...pair, ...input }));
+  host.mode = "read-only";
+  await assert.rejects(host.parallel(pair), /read-only/);
+  host.mode = "workspace-write";
+  assert.equal(host.questions.length, 0);
+  host.decision = "rejected";
+  await assert.rejects(host.parallel(pair), /not approved/);
+  assert.match(host.questions[0].reason, /fixture\/local.*\n[\s\S]*unstaged/);
+  assert.deepEqual((await (await fetch(url + "/v1/tasks")).json()).items, []);
+  host.decision = "allowed-once";
+  await host.run({ trial: "left", command: "echo divergence > answer", save: true });
+  await assert.rejects(host.parallel(pair), /same starting files/);
+  assert.equal(calls, 0);
+});
+
+test("parallel trials keep shell metacharacters literal, preserve failures and require review", async t => {
+  const { host, read } = await setup(t);
+  await host.command("start left right");
+  const value = "'$(echo executed)' `echo oops` \n$HOME & 中文";
+  host.stream = ({ messages }) => proposal([{
+    path: "answer", old: "unstaged", new: messages[0].content[0].text.includes("small") ? value : "other",
+  }]);
+  const [left, right] = await host.parallel({ ...pair, test: "cat answer && ! grep -qx other answer" });
+  assert.equal(left.stage, "passed", JSON.stringify(left));
+  assert.equal(left.test.stdout, value + "\n");
+  assert.equal(left.tokens, 15);
+  assert.equal(right.stage, "test");
+  assert.equal(right.test.state, "failed");
+  assert.equal(right.test.revision, right.edit.revision);
+  assert.match(await host.diff("right"), /\+other/);
+  assert.match((await host.command("apply left " + left.edit.revision)).text, /Review/);
+  assert.equal(read("answer"), "unstaged\n");
+  assert.equal((await host.command("diff left")).kind, "success");
+  assert.equal((await host.command("apply left " + left.edit.revision)).kind, "success");
+  assert.equal(read("answer"), value + "\n");
+});
+
+test("a provider error stays local to one trial and never echoes connection details", async t => {
+  const { host } = await setup(t);
+  await host.command("start left right");
+  host.stream = ({ messages }) => {
+    if (messages[0].content[0].text.includes("small")) throw new Error("private connection string");
+    return proposal([{ path: "answer", old: "unstaged", new: "updated" }]);
+  };
+  const [left, right] = await host.parallel(pair);
+  assert.equal(left.stage, "generate");
+  assert.match(left.error, /Model request failed/);
+  assert.doesNotMatch(left.error, /private connection/);
+  assert.equal(left.edit, undefined);
+  assert.equal(right.stage, "passed");
+  assert.equal(host.questions.length, 3);
+  assert.equal(await host.diff("left"), "");
+  assert.match(await host.diff("right"), /\+updated/);
+  assert.doesNotMatch(await host.diff("right"), /transient/);
+});
+
+test("one refused command or invalid proposal never retries or blocks the sibling", async t => {
+  const { host } = await setup(t);
+  await host.command("start left right");
+  const good = [{ path: "answer", old: "unstaged", new: "updated" }];
+  host.stream = () => proposal(good);
+  host.decision = q => q.reason.startsWith("Run ") && q.reason.includes("trial left ") ? "rejected" : "allowed-once";
+  const [left, right] = await host.parallel({ ...pair, concurrency: 1 });
+  assert.match(left.error, /not approved/);
+  assert.equal(right.stage, "passed");
+  assert.equal(host.questions.length, 4);
+  assert.equal(await host.diff("left"), "");
+  assert.match(await host.diff("right"), /\+updated/);
+  await host.command("drop all");
+  await host.command("start left right");
+  host.decision = "allowed-once";
+  host.stream = ({ messages }) => messages[0].content[0].text.includes("small")
+    ? proposal([{ ...good[0], path: "private" }]) : proposal([...good, ...good]);
+  const [wrong, overlap] = await host.parallel(pair);
+  assert.match(wrong.error, /does not match/);
+  assert.equal(overlap.edit.state, "failed");
+  assert.match(overlap.edit.stderr, /Overlapping/);
+  assert.equal(overlap.test, undefined);
+  assert.equal(await host.diff("right"), "");
+});
+
+test("both generation streams receive cancellation and hold the trials until settled", async t => {
+  const { host } = await setup(t);
+  await host.command("start left right");
+  const both = Promise.withResolvers();
+  const controller = new AbortController();
+  let active = 0;
+  host.stream = async function* ({ signal }) {
+    if (++active === 2) both.resolve();
+    await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    active--;
+    signal.throwIfAborted();
+  };
+  const pending = host.parallel(pair, { signal: controller.signal });
+  await both.promise;
+  assert.match((await host.command("drop all")).text, /busy/);
+  await assert.rejects(host.run({ trial: "left", command: "echo x" }), /busy/);
+  controller.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.equal(active, 0);
+  assert.equal(host.questions.length, 1);
+  assert.equal((await host.command("drop all")).kind, "success");
+});

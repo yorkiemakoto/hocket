@@ -62,15 +62,23 @@ enabled. Enter the following as a slash command.
 Then send the agent a normal message. For example, in a Python project
 with a failing boundary test, try this prompt.
 
-> Use only the Hocket tools for this experiment. In minimal, fix the
-> off-by-one in queue_limit.py with the smallest change. In refactor,
-> extract the capacity check into a helper. Use hocket_run with save=true
-> for edits, then run python3 -m unittest with save=false in each trial.
-> Show me both diffs and test results. Leave the original checkout alone.
+> Use hocket_run in minimal to read the relevant lines of queue_limit.py.
+> Call hocket_parallel once. In minimal, fix the off-by-one with the
+> smallest change. In refactor, extract the capacity check into a helper.
+> Test both with python3 -m unittest. Show me both results and diffs.
+> Leave the original checkout alone.
 
-Inspect the command and approve each call you want to run. DSH's normal
-shell and file tools still point at your original checkout. The plugin
-does not replace those tools or start extra model sessions.
+Review the excerpts, approaches and test command before approving **two
+extra requests to your current DSH model**. These can incur charges. Each
+proposal needs its own approval to save, then another to run the test.
+Check the proposed code too. Tests can execute it outside the DSH sandbox.
+Use independent tests that can share a host without competing for a fixed
+port or database. DSH's standard shell and file tools still target the
+original checkout.
+
+The two trials run independently. A failed test leaves the proposed fix
+available for review. A refusal or malformed proposal on one side leaves
+the other side running. Wait for both results, then inspect the patches.
 
 ```text
 /hocket diff minimal
@@ -109,9 +117,28 @@ the second conversion and saved the new tests with `include_new`. Reviewing
 source edits and one new test file. The staged test, README edit, untracked
 file and HEAD stayed intact.
 
-Codex directed the tools through a temporary DSH `0.2.2-rc.5` profile and
-a local `hocketd`. This exercise used a subset of Requests tests and no
-DeepSeek API calls.
+The three trials above used scripted edits in a temporary DSH
+`0.2.2-rc.5` profile with a local `hocketd`.
+
+### One call with DeepSeek Flash
+
+We then asked `hocket_parallel` to generate an entry-point fix and a
+two-path fix for that regression. The first passed 49/50 and the second
+passed 50/50 in all eight runs. Both solved the original symptom. The
+direct preparation test caught the difference.
+
+| Median of four runs per mode | Serial (`concurrency: 1`) | Parallel (default) |
+| --- | ---: | ---: |
+| Create both trials through return of both results | 2.96 s | 1.83 s |
+| Tool call alone | 2.58 s | 1.45 s |
+
+Each run used one DSH tool call, two live `deepseek-flash` requests,
+preselected code excerpts and two specific assignment sites. We alternated
+run order and used scripted approvals. Model streams overlapped in all
+four parallel runs. The short pytest calls ran at different times.
+This measures one local task with warm services. It excludes the initial
+conversation, human review and cleanup. Both modes used 1,671 tokens per
+run. Parallelism reduced waiting time here without reducing token use.
 
 ## Commands
 
@@ -127,6 +154,17 @@ DeepSeek API calls.
 ## What the agent can do
 
 - `hocket_list({})` returns trial names and revision IDs.
+- `hocket_parallel({ task, files, trials, test })` accepts a shared task,
+  one to eight `{ path, excerpt }` entries, two `{ trial, approach }`
+  entries with distinct trial names and identical starting files, and a
+  common foreground test command. Set `concurrency: 1` to run sequentially.
+  Each request gets its own approach, the task and the supplied excerpts,
+  with up to 2,048 output tokens. Keep secrets out of all inputs.
+  The plugin accepts only unique, non-overlapping literal replacements
+  in existing UTF-8 files. It saves each successful edit, runs the test
+  on that revision and discards test writes. Results follow input order.
+  Check `stage` (`generate`, `edit`, `test` or `passed`), `error` and the
+  per-command results in `edit` and `test`. The tool never applies a patch.
 - `hocket_run({ trial: "a", command: "python3 -m unittest" })` runs a
   foreground command in a fresh checkout of the recorded revision. Check
   `state`, `stdout`, `stderr` and `error`. The result also includes the task
@@ -185,6 +223,6 @@ npm pack --dry-run
 ```
 
 The profile test needs `dsh` and `pnpm` on `PATH`. It uses a temporary
-profile, real command and tool registries, a scripted approval for one
-fixture edit and a private daemon on an ephemeral port. It makes no
-model requests.
+profile, real command and tool registries, scripted approvals and a
+private daemon on an ephemeral port. Two fixture streams must both start
+before either can return. CI makes no external model requests.

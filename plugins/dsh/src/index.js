@@ -2,9 +2,10 @@ import { realpath } from "node:fs/promises";
 import { z } from "zod";
 import { Hocket } from "./client.js";
 import { applyDiff, importSnapshot } from "./git.js";
+import { registerParallel } from "./parallel.js";
 
 export const name = "hocket";
-export const inject = ["commands", "tools", "storageDomain", "workingDirectory", "sandboxPolicy", "approval"];
+export const inject = ["commands", "tools", "storageDomain", "workingDirectory", "sandboxPolicy", "approval", "llm"];
 
 const label = z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/);
 const oid = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
@@ -23,6 +24,7 @@ const help = [
   "/hocket diff quick            Review a saved change and get its apply command",
   "/hocket apply quick REVISION  Apply the reviewed change without staging",
   "/hocket drop quick|all        Delete saved trials",
+  "Ask for hocket_parallel to generate and test two repairs using your selected model.",
   "Ask the agent to use hocket_run. Each command needs approval and runs outside the DSH sandbox.",
 ].join("\n");
 
@@ -128,7 +130,7 @@ export async function apply(ctx) {
       writable();
       const result = groupSchema.parse({ ...next, trials: [...next.trials, ...created] });
       await sessions.put(id, result);
-      return describe(result.trials) + "\nAsk the agent to use hocket_run on these trials. Untracked files were excluded.";
+      return describe(result.trials) + "\nAsk for hocket_parallel to compare two fixes or hocket_run for a single command. Untracked files were excluded.";
     } catch (error) {
       const cleanup = await Promise.allSettled(created.map(t => client.remove(t.id)));
       const left = created.filter((_, i) => cleanup[i].status === "rejected");
@@ -220,6 +222,10 @@ export async function apply(ctx) {
     z.strictObject({ trial: z.string() }), z.string(),
     ({ trial }, _, { group, signal }) => client.diff(lookup(group, trial), signal));
 
+  const output = z.strictObject({
+    task: z.string(), state: z.string(), revision: z.string(), omitted: z.number(),
+    stdout: z.string(), stderr: z.string(), error: z.string(),
+  });
   tool("hocket_run", "Run one trusted foreground command in a named Hocket trial on the local host. " +
     "Each call needs user approval outside the DSH sandbox. Use relative paths only. " +
     "Set save=true for edits. Run tests separately with save=false. Never change the original directory.",
@@ -227,35 +233,37 @@ export async function apply(ctx) {
       trial: z.string(), command: z.string(),
       save: z.boolean().optional().describe("Save on success. Defaults to false and discards writes."),
       include_new: z.array(z.string()).optional().describe("Relative new files to keep on save. Others are omitted."),
-    }),
-    z.strictObject({
-      task: z.string(), state: z.string(), revision: z.string(), omitted: z.number(),
-      stdout: z.string(), stderr: z.string(), error: z.string(),
-    }),
-    async (args, exec, { id, group, signal, writable }) => {
-      writable();
-      const trial = lookup(group, args.trial);
-      if (!args.command.trim() || args.command.includes("\0") || (!args.save && args.include_new?.length)) {
-        throw new Error("Use a nonempty command. include_new requires save=true.");
-      }
-      const decision = await ctx.approval.request({
-        agent: exec.agent, callId: exec.callId, signal, toolName: "hocket_run",
-        reason: `Run outside the DSH sandbox as the hocketd user on trial ${trial.name} ${trial.revision}? ` +
-          `${args.save ? "Save tracked edits and " + JSON.stringify(args.include_new ?? []) : "Discard checkout writes"}.` +
-          ` Host side effects can persist.\n${args.command}`,
-      });
-      writable();
-      if (decision !== "allowed-once") throw new Error("Hocket command was not approved.");
-      const task = await client.run(trial, args, signal);
-      let current = trial;
-      if (args.save && task.status.state === "completed") {
-        const saved = task.workspace.saved;
-        current = trialSchema.parse({ ...trial, revision: saved.revision, tree: saved.tree,
-          omitted: saved.omitted_files, reviewed: false });
-        await replace(id, current);
-      }
-      const [stdout, stderr] = await Promise.all(["stdout", "stderr"].map(stream => client.log(task.id, stream, signal)));
-      return { task: task.id, state: task.status.state, revision: current.revision, omitted: current.omitted,
-        stdout, stderr, error: task.status.error ?? "" };
+    }), output, async (args, exec, context) => {
+      const trial = lookup(context.group, args.trial);
+      return (await run(args, exec, context, trial)).output;
     });
+
+  registerParallel(tool, ctx, lookup, run, output);
+
+  async function run(args, exec, { id, signal, writable }, trial, edits) {
+    writable();
+    if (!args.command.trim() || args.command.includes("\0") || (!args.save && args.include_new?.length)) {
+      throw new Error("Use a nonempty command. include_new requires save=true.");
+    }
+    const decision = await ctx.approval.request({
+      agent: exec.agent, callId: exec.callId, signal, toolName: "hocket_run",
+      reason: `Run outside the DSH sandbox as the hocketd user on trial ${trial.name} ${trial.revision}? ` +
+        `${args.save ? "Save tracked edits and " + JSON.stringify(args.include_new ?? []) : "Discard checkout writes"}.` +
+        " Host side effects can persist." + (edits ? "\nProposed edits:\n" + JSON.stringify(edits, null, 2) : "") +
+        "\n" + args.command,
+    });
+    writable();
+    if (decision !== "allowed-once") throw new Error("Hocket command was not approved.");
+    const task = await client.run(trial, args, signal);
+    let current = trial;
+    if (args.save && task.status.state === "completed") {
+      const saved = task.workspace.saved;
+      current = trialSchema.parse({ ...trial, revision: saved.revision, tree: saved.tree,
+        omitted: saved.omitted_files, reviewed: false });
+      await replace(id, current);
+    }
+    const [stdout, stderr] = await Promise.all(["stdout", "stderr"].map(stream => client.log(task.id, stream, signal)));
+    return { current, output: { task: task.id, state: task.status.state, revision: current.revision,
+      omitted: current.omitted, stdout, stderr, error: task.status.error ?? "" } };
+  }
 }

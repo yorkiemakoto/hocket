@@ -69,10 +69,11 @@ eight-repair example runs locally without a benchmark archive.
 
 **Using DeepSeek Harness?** [Install Hocket for DSH](plugins/dsh/README.md)
 ([简体中文](plugins/dsh/README.zh-CN.md))
-and enter `/hocket start minimal refactor` to try two fixes from the same
-uncommitted edits to tracked files. Review each diff and bring one back
-without changing your Git index. Each trial command needs approval to
-run outside the DSH sandbox.
+and enter `/hocket start minimal refactor`. Ask `hocket_parallel` to try
+two fixes from the same tracked edits and run the same test on both.
+Approve the two extra model requests and each host command separately.
+Commands run outside the DSH sandbox. Review the diffs and bring one
+patch back without changing your Git index.
 
 Suppose a reviewer approved revision `r1` and the original agent has already
 saved `r2`. A test can still read `r1`. To try another fix, fork `r1` and
