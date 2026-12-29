@@ -544,7 +544,7 @@ fn checkout_chunks<T: Sync, U: Send>(
     let Some(store) = store else {
         return file_chunks(files, work);
     };
-    let Some(active) = &store.overlay_checkouts else {
+    let Some(active) = &store.overlay_activity else {
         return chunks_with_limit(files, 2 + store.maintenance.available_permits(), work);
     };
     let cpus = std::thread::available_parallelism().map_or(1, usize::from);
@@ -561,7 +561,7 @@ fn checkout_chunks<T: Sync, U: Send>(
 const OVERLAY_BATCH: usize = 512;
 
 // On OverlayFS, resample pressure between batches of a large checkout.
-// The count of checkouts on this task root only guides worker allocation.
+// Count large snapshot walks as well as checkouts when dividing CPU.
 // Even at saturation the caller keeps making progress.
 #[cfg(target_os = "linux")]
 fn overlay_chunks<T: Sync, U: Send>(
@@ -572,14 +572,7 @@ fn overlay_chunks<T: Sync, U: Send>(
     work: impl Fn(&[T]) -> Result<U> + Send + Clone,
 ) -> Result<(Vec<U>, [usize; 4])> {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-    struct Checkout<'a>(&'a AtomicUsize);
-    impl Drop for Checkout<'_> {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Relaxed);
-        }
-    }
-    active.fetch_add(1, Relaxed);
-    let _checkout = Checkout(active);
+    let _checkout = OverlayActivity::new(active);
     let capacity = || {
         let busy = MAINTENANCE_SLOTS.saturating_sub(maintenance.available_permits());
         let share = cpus.saturating_sub(busy) / active.load(Relaxed);
@@ -838,6 +831,11 @@ pub(crate) struct Baseline {
 }
 
 impl Baseline {
+    #[cfg(target_os = "linux")]
+    pub(super) fn large(&self) -> bool {
+        self.files.len() >= PARALLEL_FILES
+    }
+
     fn capture(
         root: &Path,
         files: Files,
@@ -993,27 +991,6 @@ impl<'a> Quota<'a> {
     }
 }
 
-// Only overlap independent operations. A helper always finishes before
-// either result is consumed, even if the foreground operation failed.
-fn alongside<T: Send, U>(
-    parallel: bool,
-    background: impl Fn() -> Result<T> + Sync,
-    foreground: impl FnOnce() -> Result<U>,
-) -> Result<(T, U)> {
-    std::thread::scope(|scope| {
-        if parallel {
-            if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, &background) {
-                let result = foreground();
-                let other = handle
-                    .join()
-                    .map_err(|_| Error::UncertainCheckout("snapshot helper panicked".into()))??;
-                return Ok((other, result?));
-            }
-        }
-        Ok((background()?, foreground()?))
-    })
-}
-
 struct Candidate {
     name: String,
     original: Option<(EntryKind, ObjectId)>,
@@ -1163,35 +1140,21 @@ pub(super) fn snapshot(
     if !path.symlink_metadata()?.is_dir() {
         return Err(Error::UncertainCheckout("replaced checkout".into()));
     }
-    let parallel = cfg!(target_os = "linux")
-        && original_count >= PARALLEL_FILES
-        && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2);
     let revision = Uuid::new_v4().to_string();
     let batch = SyncBatch::new(dir)?;
     let started = Instant::now();
-    // No provisional object or pin can be written until the recovery
-    // marker has been ordered. The checkout walk is independent of it.
-    let (marker, (scan, elapsed)) = alongside(
-        parallel,
-        || {
-            let start = Instant::now();
-            let mut pending = File::create_new(dir.join("pending"))?;
-            pending.write_all(revision.as_bytes())?;
-            batch.order_marker(&pending)?;
-            Ok(start.elapsed())
-        },
-        || {
-            let start = Instant::now();
-            let scan = scan_checkout(path, include, quota.limit, &mut previous)?;
-            Ok((scan, start.elapsed()))
-        },
-    )?;
+    // Only one writer owns this marker. A failed save is reconciled before
+    // the next save or at startup. Order it before walking the checkout.
+    let mut pending = File::create_new(dir.join("pending"))?;
+    pending.write_all(revision.as_bytes())?;
+    batch.order_marker(&pending)?;
+    let ordered = Instant::now();
     let Scan {
         candidates,
         reused,
         bytes,
         omitted,
-    } = scan;
+    } = scan_checkout(path, include, quota.limit, &mut previous)?;
     let walked = Instant::now();
     let mut quota_time = Duration::ZERO;
     let mut changes = Files::new();
@@ -1250,8 +1213,8 @@ pub(super) fn snapshot(
         checkpoint: saved,
         added: quota.added,
         timing: SaveTiming {
-            marker,
-            scan: elapsed,
+            marker: ordered - started,
+            scan: walked - ordered,
             preparation: walked - started,
             quota: quota_time,
             tree: pinned - walked,
@@ -1487,25 +1450,6 @@ pub(super) fn diff(dir: &Path, base: &str, tree: &str) -> Result<String> {
 }
 
 #[test]
-fn preparation_requires_both_scan_and_marker_and_joins_on_error() {
-    for parallel in [false, true] {
-        let tmp = tempfile::tempdir().unwrap();
-        let batch = SyncBatch::new(tmp.path()).unwrap();
-        let marker = tmp.path().join("pending");
-        let order = || {
-            let pending = File::create_new(&marker)?;
-            batch.order_marker(&pending)?;
-            Ok(())
-        };
-        let scan_failure = alongside(parallel, order, || Err::<(), _>(invalid("scan failed")));
-        assert!(scan_failure.is_err());
-        assert!(marker.exists());
-        // A pending save prevents a second publication even if the walk succeeds.
-        assert!(alongside(parallel, order, || Ok(())).is_err());
-    }
-}
-
-#[test]
 fn snapshot_rejects_same_size_replacement_after_scan() {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("tracked");
@@ -1579,6 +1523,31 @@ fn overlay_checkout_starts_under_pressure_then_expands_in_order() {
     assert_eq!(chunks.concat(), files);
     assert_eq!(active.load(Relaxed), 0);
     assert_eq!(slots.available_permits(), 2);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn overlay_save_shares_workers_until_staging_finishes() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    let active = AtomicUsize::new(0);
+    let slots = tokio::sync::Semaphore::new(2);
+    let _permit = slots.try_acquire().unwrap();
+    let files: Vec<_> = (0..7 * OVERLAY_BATCH).collect();
+    let saving = std::sync::Mutex::new(Some(OverlayActivity::new(&active)));
+    let (chunks, widths) = overlay_chunks(&files, 4, &active, &slots, |chunk| {
+        if chunk[0] == 0 {
+            assert_eq!(active.load(Relaxed), 2);
+            // A save can finish before its cleanup releases the permit.
+            drop(saving.lock().unwrap().take());
+        }
+        Ok(chunk.to_vec())
+    })
+    .unwrap();
+    assert_eq!(widths, [1, 0, 6, 0]);
+    assert_eq!(chunks.concat(), files);
+    assert_eq!(active.load(Relaxed), 0);
+    assert_eq!(slots.available_permits(), 1);
 }
 
 #[cfg(all(test, target_os = "linux"))]

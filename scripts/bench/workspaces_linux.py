@@ -209,7 +209,7 @@ def report(rows):
             "| At handoff p95 |" + "".join(f" {tail[k] / 1e3:.2f} |" for k in phases),
             "",
             f"The second row follows the single edit at the handoff p95 (`{tail['id']}`). "
-            "Preparation includes marker sync and scan, which can overlap. Tree includes quota. "
+            "Preparation includes marker sync and scan. Tree includes quota. "
             "The terminal database transaction follows staging.",
         ]
     if all(r.get("drain_us") is not None for r in head):

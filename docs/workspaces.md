@@ -282,18 +282,22 @@ An active reader keeps its cache. The durable Git objects stay on disk.
 On an OverlayFS task root with at least four CPUs, a cleanup slot may use
 one helper to remove independent subdirectories of a retired checkout.
 This requires procfs and at least 16 eligible subdirectories. The helper
-stops claiming work when it sees a large direct checkout in progress.
+stops claiming work when it sees a large direct checkout or save in progress.
 Hocket pins the parent directories, checks ownership again after pruning
 and runs the normal recursive removal before acknowledging cleanup in
 SQLite. A missing helper or an incomplete pass leaves the remaining work
 to the normal removal path. Retained workspace stores use the normal path.
 
-On Linux with at least two available CPUs and 1,024 tracked files, one
-helper orders the pending revision marker while the saving thread walks
-the checkout. If the helper cannot start, both steps run in sequence.
-The walk retains only paths and metadata for potential changes. Both
-steps must succeed before writing objects. Hocket opens one candidate
-at a time and checks its identity and timestamps before and after reading.
+On OverlayFS, a save with at least 1,024 tracked files participates in
+the same worker allocation as a large checkout. Writers recalculate
+their share between batches, with at least one writer per checkout.
+The share returns when staging finishes, including on error. The main
+cleanup thread keeps removing files throughout.
+
+Hocket orders the recovery marker before scanning the checkout. The walk
+retains only paths and metadata for potential changes. Hocket opens one
+candidate at a time and checks its identity and timestamps before and
+after reading.
 
 Before publishing, Hocket syncs new Git objects, the private ref and their
 directories. On macOS it orders the recovery marker before new writes, syncs
@@ -507,7 +511,7 @@ four writers in that order, one array per large direct checkout. Older
 recordings can still report time spent waiting before checkout. The
 separate fork test verifies revision isolation and recovery.
 
-To isolate overlap between the recovery marker and checkout scan, set
+To compare save-aware scheduling with the earlier checkout policy, set
 `workspace_base` to `ef6710d7336a841eda1760e9499e4e3de5992fd3`.
 Edit handoff runs from command exit through retrieval of the saved diff.
 The report splits it at the terminal event observed by the client. The

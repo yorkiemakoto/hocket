@@ -89,7 +89,7 @@ impl Plan {
 
 pub(super) fn prune(checkout: &File, active: &AtomicUsize) -> bool {
     // At most one helper per maintenance permit. No waiting for CPU or
-    // another checkout. A new large checkout stops further helper claims.
+    // another checkout. A large checkout or save stops further helper claims.
     if active.load(Relaxed) != 0
         || thread::available_parallelism().map_or(1, usize::from) < 2 * MAINTENANCE_SLOTS
         || !statfs("/proc/self/fd").is_ok_and(|s| s.filesystem_type() == PROC_SUPER_MAGIC)
