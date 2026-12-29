@@ -27,7 +27,9 @@ async def stop(process: asyncio.subprocess.Process) -> None:
             raise
 
 
-class DaemonTests(unittest.IsolatedAsyncioTestCase):
+class DaemonCase(unittest.IsolatedAsyncioTestCase):
+    daemon_options: tuple[str, ...] = ()
+
     def setUp(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.repo = root / "repo"
@@ -70,6 +72,7 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
             DAEMON,
             "--addr",
             "127.0.0.1:0",
+            *self.daemon_options,
             "--worktrees-root",
             root / "worktrees",
             "--outputs-root",
@@ -89,6 +92,24 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
         self.url = "http://" + match[1].decode()
         self.client = await self.enterAsyncContext(AsyncHocketClient(self.url))
 
+
+class WorkspaceTests(DaemonCase):
+    daemon_options = ("--database", "tasks.db", "--workspaces-root", "spaces")
+
+    async def test_workspace_example(self) -> None:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, SDK / "examples" / "workspace.py", self.url,
+            env=self.env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        )
+        self.addAsyncCleanup(stop, process)
+        output, _ = await asyncio.wait_for(process.communicate(), timeout=20)
+        self.assertEqual(process.returncode, 0, output)
+        self.assertIn(b"new file mode", output)
+        self.assertIn(b"deleted file mode", output)
+        self.assertIn(b"Verified revision", output)
+
+
+class DaemonTests(DaemonCase):
     async def test_submit_events_logs_and_idempotency(self) -> None:
         key = "agent-run"
         client = self.client

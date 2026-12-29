@@ -5,6 +5,7 @@ from .batches import BatchQueue
 from .call_queue import CallQueue
 from .client import AsyncHocketClient, EventStreamError, HocketError
 from .models import (
+    Checkpoint,
     CreateTaskResponse,
     LeaseSummary,
     LogStream,
@@ -14,6 +15,9 @@ from .models import (
     TaskSpec,
     TaskState,
     TaskStatus,
+    Workspace,
+    WorkspaceBinding,
+    WorkspaceTask,
 )
 
 __all__ = [
@@ -21,6 +25,7 @@ __all__ = [
     "AsyncHocketClient",
     "BatchQueue",
     "CallQueue",
+    "Checkpoint",
     "CreateTaskResponse",
     "EventStreamError",
     "FairQueue",
@@ -33,4 +38,7 @@ __all__ = [
     "TaskSpec",
     "TaskState",
     "TaskStatus",
+    "Workspace",
+    "WorkspaceBinding",
+    "WorkspaceTask",
 ]

@@ -17,6 +17,8 @@ from .models import (
     TaskResource,
     TaskSpec,
     TaskState,
+    Workspace,
+    WorkspaceTask,
 )
 
 
@@ -117,6 +119,40 @@ class AsyncHocketClient:
             headers["Idempotency-Key"] = idempotency_key
         response = await self._http.post("/v1/tasks", json=spec, headers=headers)
         return cast(CreateTaskResponse, response.json())
+
+    async def create_workspace(self, repo: str, base_ref: str = "HEAD") -> Workspace:
+        """Import one committed Git tree on the daemon's host."""
+        response = await self._http.post(
+            "/v1/workspaces", json={"repo": repo, "base_ref": base_ref}
+        )
+        return cast(Workspace, response.json())
+
+    async def get_workspace(self, workspace_id: str) -> Workspace:
+        response = await self._http.get(f"/v1/workspaces/{_segment(workspace_id)}")
+        return cast(Workspace, response.json())
+
+    async def create_workspace_task(
+        self,
+        workspace_id: str,
+        spec: WorkspaceTask,
+        *,
+        idempotency_key: str | None = None,
+    ) -> CreateTaskResponse:
+        """Run on a pinned revision. Pass save=True to publish on success."""
+        headers = {}
+        if idempotency_key is not None:
+            headers["Idempotency-Key"] = idempotency_key
+        response = await self._http.post(
+            f"/v1/workspaces/{_segment(workspace_id)}/tasks", json=spec, headers=headers
+        )
+        return cast(CreateTaskResponse, response.json())
+
+    async def get_workspace_diff(self, workspace_id: str, revision: str) -> str:
+        path = f"/v1/workspaces/{_segment(workspace_id)}/revisions/{_segment(revision)}/diff"
+        return (await self._http.get(path)).text
+
+    async def delete_workspace(self, workspace_id: str) -> None:
+        await self._http.delete(f"/v1/workspaces/{_segment(workspace_id)}")
 
     async def list_tasks(
         self,

@@ -38,10 +38,41 @@ class TaskStatus(TypedDict):
     error: str | None
 
 
+class Workspace(TypedDict):
+    id: str
+    base: str
+    head: str
+    expires_at_ms: int
+    retained_bytes: int
+
+
+class WorkspaceTask(TypedDict):
+    revision: str
+    commands: list[str]
+    save: NotRequired[bool]
+    include_new: NotRequired[list[str]]
+
+
+class Checkpoint(TypedDict):
+    revision: str
+    tree: str
+    bytes: int
+    omitted_files: int
+
+
+class WorkspaceBinding(TypedDict):
+    id: str
+    revision: str
+    save: bool
+    include_new: list[str]
+    saved: NotRequired[Checkpoint]
+
+
 class TaskResource(TypedDict):
     id: str
     spec: TaskSpec
     status: TaskStatus
+    workspace: NotRequired[WorkspaceBinding]
 
 
 class CreateTaskResponse(TypedDict):
