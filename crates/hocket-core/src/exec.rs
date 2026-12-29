@@ -44,6 +44,22 @@ pub trait CommandExecutor: Send + Sync {
         output_dir: &Path,
         timeout: Duration,
     ) -> Result<CommandResult>;
+
+    /// A checkpoint can only follow a foreground group with no known
+    /// surviving writers. Custom executors must explicitly opt into this.
+    #[allow(unused_variables)]
+    async fn run_workspace(
+        &self,
+        scope: &str,
+        worktree: &Path,
+        command: &str,
+        output_dir: &Path,
+        timeout: Duration,
+    ) -> Result<CommandResult> {
+        Err(HocketError::Unsupported(
+            "executor does not support workspace tasks".into(),
+        ))
+    }
 }
 
 /// Seam for shell parsing and command allow-listing. The MVP default allows
@@ -98,6 +114,33 @@ impl CommandExecutor for TokioCommandExecutor {
         output_dir: &Path,
         timeout: Duration,
     ) -> Result<CommandResult> {
+        self.execute(scope, worktree, command, output_dir, timeout, false)
+            .await
+    }
+
+    async fn run_workspace(
+        &self,
+        scope: &str,
+        worktree: &Path,
+        command: &str,
+        output_dir: &Path,
+        timeout: Duration,
+    ) -> Result<CommandResult> {
+        self.execute(scope, worktree, command, output_dir, timeout, true)
+            .await
+    }
+}
+
+impl TokioCommandExecutor {
+    async fn execute(
+        &self,
+        scope: &str,
+        worktree: &Path,
+        command: &str,
+        output_dir: &Path,
+        timeout: Duration,
+        foreground: bool,
+    ) -> Result<CommandResult> {
         self.isolation.prepare(scope)?;
         // Commands change cwd, and the daemon accepts relative output roots.
         // Keep user configuration outside the checkout and local to this task.
@@ -128,6 +171,7 @@ impl CommandExecutor for TokioCommandExecutor {
         }
 
         let group = ProcessGroup::new(child, scope, self.isolation.as_ref());
+        let process_group = group.pid;
         let (status, stdout, stderr) = group
             .capture(
                 timeout.saturating_sub(started.elapsed()),
@@ -135,6 +179,18 @@ impl CommandExecutor for TokioCommandExecutor {
             )
             .await?;
 
+        if foreground && status.is_some() {
+            use nix::sys::signal::killpg;
+            use nix::unistd::Pid;
+            let pid = process_group
+                .ok_or_else(|| HocketError::UncertainCheckout("missing process group".into()))?;
+            if killpg(Pid::from_raw(pid as i32), None) != Err(nix::errno::Errno::ESRCH) {
+                kill_process_group(pid);
+                return Err(HocketError::UncertainCheckout(
+                    "command group still present after exit".into(),
+                ));
+            }
+        }
         let result = CommandResult {
             command: command.to_string(),
             exit_code: status.and_then(|status| status.code()),
@@ -187,8 +243,15 @@ impl<'a> ProcessGroup<'a> {
                 .stderr
                 .take()
                 .ok_or_else(|| io::Error::other("child stderr was not piped"))?;
+            let wait = async {
+                let status = child.wait().await?;
+                tracing::debug!(target: "hocket::timing", task = self.scope,
+                    exit_ns = ?std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos(),
+                    "command reaped");
+                Ok::<_, io::Error>(status)
+            };
             tokio::try_join!(
-                child.wait(),
+                wait,
                 out.read_capped(stdout, cap),
                 err.read_capped(stderr, cap)
             )

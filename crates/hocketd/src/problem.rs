@@ -99,6 +99,11 @@ impl From<HocketError> for ApiError {
                 "Service Unavailable",
                 detail,
             ),
+            HocketError::MissingWorkspace => Self::not_found("unknown_workspace", detail),
+            HocketError::WorkspaceConflict(_) => Self::conflict("workspace_conflict", detail),
+            HocketError::WorkspaceLimit(_) => Self::new(
+                StatusCode::INSUFFICIENT_STORAGE, "workspace_limit", "Workspace limit exceeded", detail,
+            ),
             HocketError::UnknownTask(_) => Self::not_found("unknown_task", detail),
             HocketError::NotCancellable { .. } => Self::conflict("not_cancellable", detail),
             HocketError::Conflict { .. } => Self::conflict("conflict", detail),
@@ -106,7 +111,7 @@ impl From<HocketError> for ApiError {
             HocketError::InvalidSpec(_) => Self::bad_request("invalid_spec", detail),
             HocketError::Policy(_) => Self::bad_request("policy_rejected", detail),
             HocketError::Unsupported(_) => Self::not_implemented("not_implemented", detail),
-            HocketError::Worktree(_) | HocketError::WorktreeOwnership(_) => Self::new(
+            HocketError::UncertainCheckout(_) | HocketError::Worktree(_) | HocketError::WorktreeOwnership(_) => Self::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "worktree_error",
                 "Worktree error",

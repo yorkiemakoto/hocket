@@ -531,12 +531,274 @@
           }
         }
       }
+    },
+    "/v1/workspaces": {
+      "post": {
+        "summary": "Import a fixed base into a private Git store",
+        "operationId": "createWorkspace",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateWorkspace"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Import a fixed base into a private Git store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Workspace"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "413": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "415": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "500": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "501": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "503": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "507": {
+            "$ref": "#/components/responses/WorkspaceError"
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "in": "path"
+        }
+      ],
+      "get": {
+        "summary": "Get head, usage and expiry",
+        "operationId": "getWorkspace",
+        "responses": {
+          "200": {
+            "description": "Get head, usage and expiry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Workspace"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "500": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "501": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "503": {
+            "$ref": "#/components/responses/WorkspaceError"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Retire an unused workspace",
+        "operationId": "deleteWorkspace",
+        "responses": {
+          "204": {
+            "description": "Retire an unused workspace"
+          },
+          "404": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "409": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "500": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "501": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "503": {
+            "$ref": "#/components/responses/WorkspaceError"
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{id}/tasks": {
+      "parameters": [
+        {
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "in": "path"
+        }
+      ],
+      "post": {
+        "summary": "Run on an explicit revision, optionally saving on success",
+        "operationId": "createWorkspaceTask",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceTask"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 255
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Task accepted",
+            "headers": {
+              "Location": {
+                "description": "URL of the created task resource",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateTaskResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "404": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "409": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "413": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "415": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "500": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "501": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "503": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "507": {
+            "$ref": "#/components/responses/WorkspaceError"
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{id}/revisions/{rev}/diff": {
+      "parameters": [
+        {
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "in": "path"
+        },
+        {
+          "name": "rev",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "in": "path"
+        }
+      ],
+      "get": {
+        "summary": "Read a UTF-8 diff against the base (1 MiB maximum)",
+        "operationId": "getWorkspaceDiff",
+        "responses": {
+          "200": {
+            "description": "Read a UTF-8 diff against the base (1 MiB maximum)",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "500": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "501": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "503": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "507": {
+            "$ref": "#/components/responses/WorkspaceError"
+          }
+        }
+      }
     }
   },
   "components": {
     "responses": {
       "InvalidPath": {
         "description": "A path parameter is not valid UTF-8.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/ProblemDetails"
+            }
+          }
+        }
+      },
+      "WorkspaceError": {
+        "description": "Problem details. Workspace operations require a configured durable workspace root.",
         "content": {
           "application/problem+json": {
             "schema": {
@@ -667,6 +929,9 @@
           },
           "status": {
             "$ref": "#/components/schemas/TaskStatus"
+          },
+          "workspace": {
+            "$ref": "#/components/schemas/WorkspaceBinding"
           }
         },
         "required": [
@@ -868,6 +1133,148 @@
           "tasks_failed",
           "tasks_cancelled"
         ]
+      },
+      "Workspace": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "base": {
+            "type": "string",
+            "description": "Pinned source commit ID"
+          },
+          "head": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "expires_at_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Unix milliseconds"
+          },
+          "retained_bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Sum of restored file sizes across retained versions"
+          }
+        },
+        "required": [
+          "id",
+          "base",
+          "head",
+          "expires_at_ms",
+          "retained_bytes"
+        ],
+        "additionalProperties": false
+      },
+      "CreateWorkspace": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string"
+          },
+          "base_ref": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "base_ref"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceTask": {
+        "type": "object",
+        "properties": {
+          "revision": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "commands": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "save": {
+            "type": "boolean",
+            "default": false
+          },
+          "include_new": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Additional regular files to save. Requires save=true.",
+            "maxItems": 128
+          }
+        },
+        "required": [
+          "revision",
+          "commands"
+        ],
+        "additionalProperties": false
+      },
+      "Checkpoint": {
+        "type": "object",
+        "properties": {
+          "revision": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "tree": {
+            "type": "string"
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "omitted_files": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "revision",
+          "tree",
+          "bytes",
+          "omitted_files"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceBinding": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "revision": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "save": {
+            "type": "boolean"
+          },
+          "include_new": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "saved": {
+            "$ref": "#/components/schemas/Checkpoint"
+          }
+        },
+        "required": [
+          "id",
+          "revision",
+          "save",
+          "include_new"
+        ],
+        "additionalProperties": false
       }
     }
   }

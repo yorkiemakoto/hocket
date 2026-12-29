@@ -1,0 +1,550 @@
+use super::*;
+
+const FLAGS: &[&str] = &["--workspaces-root", "spaces", "--io-slots", "1"];
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .args(args)
+        .current_dir(root.join("source"))
+        .env_clear()
+        .env("HOME", root)
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().into()
+}
+
+fn fixture() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    let src = root.path().join("source");
+    fs::create_dir(&src).unwrap();
+    git(root.path(), &["init", "-q"]);
+    fs::write(src.join("limit"), "broken\n").unwrap();
+    fs::write(src.join("old"), "stale\n").unwrap();
+    fs::write(src.join(".gitignore"), "cache\n").unwrap();
+    git(root.path(), &["add", "."]);
+    git(root.path(), &["commit", "-qm", "base"]);
+    root
+}
+
+impl Daemon {
+    async fn request(&self, suffix: &str, data: Option<&Value>, key: &str, code: u16) -> Value {
+        let url = format!("{}/v1/workspaces{suffix}", self.base);
+        let mut req = match data {
+            Some(body) => self.client.post(url).json(body),
+            None => self.client.get(url),
+        };
+        if !key.is_empty() {
+            req = req.header("Idempotency-Key", key);
+        }
+        let res = req.send().await.unwrap();
+        let status = res.status().as_u16();
+        let text = res.text().await.unwrap();
+        assert_eq!(status, code, "{text}");
+        if suffix.ends_with("/diff") && status == 200 {
+            json!(text)
+        } else {
+            serde_json::from_str(&text).unwrap()
+        }
+    }
+
+    async fn create(&self) -> (String, String) {
+        let ws = self
+            .request(
+                "",
+                Some(&json!({"repo":"source","base_ref":"HEAD"})),
+                "",
+                201,
+            )
+            .await;
+        (
+            format!("/{}", ws["id"].as_str().unwrap()),
+            ws["head"].as_str().unwrap().into(),
+        )
+    }
+
+    async fn job(&self, path: &str, body: &Value, key: &str) -> String {
+        self.request(&format!("{path}/tasks"), Some(body), key, 202)
+            .await["id"]
+            .as_str()
+            .unwrap()
+            .into()
+    }
+
+    async fn delete(&self, path: &str, code: u16) {
+        let res = self
+            .client
+            .delete(format!("{}/v1/workspaces{path}", self.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status().as_u16(), code);
+    }
+}
+
+#[tokio::test]
+async fn opt_in_migration_and_root_identity() {
+    let dir = fixture();
+    let root = dir.path();
+    let d = Daemon::start(root).await;
+    d.request(
+        "",
+        Some(&json!({"repo":"source","base_ref":"HEAD"})),
+        "",
+        501,
+    )
+    .await;
+    let old = d.submit(&spec(&[], 0), "old").await;
+    d.wait(&old, "completed").await;
+    d.stop().await;
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    assert_eq!(old, d.submit(&spec(&[], 0), "old").await);
+    let (path, r0) = d.create().await;
+    let request = json!({"revision":r0,"commands":[],"save":true});
+    let task = d.job(&path, &request, "write").await;
+    let saved = d.wait(&task, "completed").await;
+    assert_eq!(saved["workspace"]["revision"], r0);
+    let head = saved["workspace"]["saved"]["revision"].clone();
+    assert_ne!(head, r0);
+    d.stop().await;
+    assert_failed(spawn(root, None), "--workspaces-root").await;
+    assert_failed(
+        spawn_args(root, None, &["--workspaces-root", "wrong"]),
+        "original workspace root",
+    )
+    .await;
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    assert_eq!(d.request(&path, None, "", 200).await["head"], head);
+    assert_eq!(d.job(&path, &request, "write").await, task);
+    d.request(&format!("{path}/tasks"), Some(&request), "new", 409)
+        .await;
+    d.request(
+        &format!("{path}/tasks"),
+        Some(&json!({"revision":r0,"commands":[]})),
+        "write",
+        409,
+    )
+    .await;
+    assert_eq!(d.post(&spec(&[], 0), "write", "local").await.0, 409);
+    d.delete(&path, 204).await;
+    d.request(&path, None, "", 404).await;
+    assert_eq!(d.job(&path, &request, "write").await, task);
+    d.stop().await;
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn check_reviewed_tree_after_cleanup_crash_and_source_removal() {
+    let dir = fixture();
+    let root = dir.path();
+    let base = git(root, &["rev-parse", "HEAD"]);
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (path, r0) = d.create().await;
+    let edit = json!({
+        "revision": r0,
+        "commands": [
+            "echo fixed > limit && rm old && echo 'grep -qx fixed limit' > check",
+            "chmod +x check && touch cache extra && git add -A"
+        ],
+        "save": true,
+        "include_new": ["check"]
+    });
+    let task = d.job(&path, &edit, "edit").await;
+    let completed = d.wait(&task, "completed").await;
+    let saved = &completed["workspace"]["saved"];
+    let r1 = saved["revision"].as_str().unwrap();
+    assert_eq!(saved["omitted_files"], 2);
+    d.crash().await;
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), base);
+    assert_eq!(git(root, &["status", "--porcelain"]), "");
+    fs::write(root.join("source/limit"), "changed after submission").unwrap();
+    git(root, &["commit", "-am", "move"]);
+    fs::remove_dir_all(root.join("source")).unwrap();
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    assert!(!root.join(".hocket/worktrees").join(task).exists());
+    let diff = d
+        .request(&format!("{path}/revisions/{r1}/diff"), None, "", 200)
+        .await;
+    let text = diff.as_str().unwrap();
+    for part in [
+        "new file mode 100755",
+        "deleted file mode",
+        "-broken",
+        "+fixed",
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
+    assert!(!text.contains("extra"));
+    let test = json!({"revision": r1, "commands": [
+        "test -x check && sh check && test ! -e old && test ! -e extra && test ! -e cache && git diff --cached --quiet",
+        "echo discarded > limit"
+    ]});
+    let test = d.job(&path, &test, "").await;
+    d.wait(&test, "completed").await;
+    let r2 = d
+        .job(
+            &path,
+            &json!({"revision":r1,"commands":["sh check; echo pass >> check"],"save":true}),
+            "",
+        )
+        .await;
+    let saved = d.wait(&r2, "completed").await;
+    let next = saved["workspace"]["saved"]["revision"].as_str().unwrap();
+    let retained = d
+        .job(
+            &path,
+            &json!({"revision":next,"commands":["grep -q pass check && grep -qx fixed limit"]}),
+            "",
+        )
+        .await;
+    d.wait(&retained, "completed").await;
+    let read_old = json!({
+        "revision": r0,
+        "commands": ["grep -q broken limit && test -e old && test ! -e check"]
+    });
+    let old = d.job(&path, &read_old, "").await;
+    d.wait(&old, "completed").await;
+    d.stop().await;
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn writer_reservation_and_readers_share_one_pair() {
+    let dir = fixture();
+    let d = Daemon::with_flags(dir.path(), None, FLAGS).await;
+    let (path, r0) = d.create().await;
+    let tasks = format!("{path}/tasks");
+    let write = json!({"revision":r0,"commands":["echo fixed >limit; sleep 8"],"save":true});
+    let (a, b) = tokio::join!(
+        d.client
+            .post(format!("{}/v1/workspaces{tasks}", d.base))
+            .json(&write)
+            .header("Idempotency-Key", "a")
+            .send(),
+        d.client
+            .post(format!("{}/v1/workspaces{tasks}", d.base))
+            .json(&write)
+            .header("Idempotency-Key", "b")
+            .send()
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let (winner, other, key) = if a.status() == 202 {
+        (a, b, "a")
+    } else {
+        (b, a, "b")
+    };
+    assert_eq!(winner.status(), 202);
+    assert_eq!(other.status(), 409);
+    let body: Value = winner.json().await.unwrap();
+    let id = body["id"].as_str().unwrap();
+    d.wait(id, "running").await;
+    assert_eq!(d.job(&path, &write, key).await, id);
+    let reader = d
+        .job(
+            &path,
+            &json!({"revision":r0,"commands":["grep -qx broken limit"]}),
+            "read",
+        )
+        .await;
+    d.delete(&path, 409).await;
+    assert_eq!(
+        d.request(&format!("{path}/revisions/{r0}/diff"), None, "", 200)
+            .await,
+        ""
+    );
+    let cancel = d
+        .client
+        .post(format!("{}/v1/tasks/{id}/cancel", d.base))
+        .send()
+        .await
+        .unwrap();
+    assert!(cancel.status().is_success());
+    d.wait(id, "cancelled").await;
+    d.wait(&reader, "completed").await;
+    let another = d.submit(&spec(&["true"], 0), "unrelated").await;
+    d.wait(&another, "completed").await;
+    let next = d
+        .job(
+            &path,
+            &json!({"revision":r0,"commands":["grep -qx broken limit"],"save":true}),
+            "next",
+        )
+        .await;
+    d.wait(&next, "completed").await;
+    d.stop().await;
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn saves_reject_unsafe_or_undeclared_inputs_and_release_writer() {
+    let dir = fixture();
+    let d = Daemon::with_flags(dir.path(), None, FLAGS).await;
+    let (path, r0) = d.create().await;
+    for name in [
+        "../escape",
+        "/etc/file",
+        ".git/config",
+        "a//b",
+        "a/./b",
+        "a/.GIT/HEAD",
+    ] {
+        d.request(
+            &format!("{path}/tasks"),
+            Some(&json!({"revision":r0,"commands":[],"save":true,"include_new":[name]})),
+            "",
+            400,
+        )
+        .await;
+    }
+    for (cmd, include) in [
+        ("echo bad >limit; false", json!([])),
+        ("ln -s ../outside link", json!(["link"])),
+        ("ln limit hardlink", json!([])),
+        ("touch cache", json!(["cache"])),
+        ("true", json!(["missing"])),
+        ("sleep 4 </dev/null >/dev/null 2>&1 &", json!([])),
+    ] {
+        let task = d
+            .job(
+                &path,
+                &json!({"revision":r0,"save":true,"commands":[cmd],"include_new":include}),
+                "",
+            )
+            .await;
+        let failed = d.wait(&task, "failed").await;
+        assert!(failed["workspace"]["saved"].is_null());
+        assert_eq!(d.request(&path, None, "", 200).await["head"], r0);
+    }
+    let last = d
+        .job(&path, &json!({"revision":r0,"commands":[],"save":true}), "")
+        .await;
+    d.wait(&last, "completed").await;
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn retention_count_and_byte_budgets() {
+    let dir = fixture();
+    let d = Daemon::with_flags(
+        dir.path(),
+        None,
+        &[
+            "--workspaces-root",
+            "owned",
+            "--max-workspaces",
+            "1",
+            "--workspace-max-bytes",
+            "20",
+        ],
+    )
+    .await;
+    let (path, r0) = d.create().await;
+    d.request(
+        "",
+        Some(&json!({"repo":"source","base_ref":"HEAD"})),
+        "",
+        507,
+    )
+    .await;
+    let id = d
+        .job(&path, &json!({"revision":r0,"commands":[],"save":true}), "")
+        .await;
+    let failed = d.wait(&id, "failed").await;
+    assert!(failed["status"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("byte limit"));
+    assert_eq!(d.request(&path, None, "", 200).await["head"], r0);
+    d.delete(&path, 204).await;
+    d.create().await;
+    d.stop().await;
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn expiry_cannot_remove_a_checkout_in_use() {
+    let dir = fixture();
+    let root = dir.path();
+    let d = Daemon::with_flags(
+        root,
+        None,
+        &[
+            "--workspaces-root",
+            "spaces",
+            "--workspace-ttl-secs",
+            "2",
+            "--max-workspaces",
+            "1",
+        ],
+    )
+    .await;
+    let (path, r0) = d.create().await;
+    let id = d
+        .job(
+            &path,
+            &json!({"revision":r0,"commands":["sleep 8; cat limit"]}),
+            "",
+        )
+        .await;
+    d.wait(&id, "running").await;
+    sleep(Duration::from_millis(2150)).await;
+    d.request(&path, None, "", 404).await;
+    d.request(
+        "",
+        Some(&json!({"repo":"source","base_ref":"HEAD"})),
+        "",
+        507,
+    )
+    .await;
+    assert!(root.join("spaces").join(&path[1..]).exists());
+    d.client
+        .post(format!("{}/v1/tasks/{id}/cancel", d.base))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    d.create().await;
+    assert!(!root.join("spaces").join(&path[1..]).exists());
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn interrupted_publication_does_not_commit_a_partial_head() {
+    let dir = fixture();
+    let root = dir.path();
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (path, r0) = d.create().await;
+    d.stop().await;
+    let db = root.join("tasks.db");
+    // Inject a write failure *after* the head update but before the task write.
+    Connection::open(&db).unwrap().execute_batch(
+        "CREATE TRIGGER no_space BEFORE UPDATE ON tasks WHEN json_extract(new.snapshot,'$.state')='completed'
+         BEGIN SELECT RAISE(ABORT,'disk full during publication'); END;"
+    ).unwrap();
+    let mut d = Daemon::with_flags(root, None, FLAGS).await;
+    let req = json!({"revision":r0,"save":true,"commands":[]});
+    let id = d.job(&path, &req, "once").await;
+    let exit = timeout(WAIT, d.child.wait()).await.unwrap().unwrap();
+    assert!(!exit.success());
+    let conn = Connection::open(&db).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM revisions", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    conn.execute_batch("DROP TRIGGER no_space").unwrap();
+    drop(conn);
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    assert_eq!(d.request(&path, None, "", 200).await["head"], r0);
+    assert_eq!(id, d.job(&path, &req, "once").await);
+    let failed = d.wait(&id, "failed").await;
+    assert!(failed["status"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("unknown"));
+    let next = d.job(&path, &req, "new").await;
+    d.wait(&next, "completed").await;
+    d.stop().await;
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn last_file_deletion_and_missing_objects_never_fall_back_to_source() {
+    let dir = fixture();
+    let root = dir.path();
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (path, r0) = d.create().await;
+    let id = d
+        .job(
+            &path,
+            &json!({
+                "revision":r0, "save":true, "commands":["rm limit old .gitignore"]
+            }),
+            "",
+        )
+        .await;
+    let empty = d.wait(&id, "completed").await;
+    let next = &empty["workspace"]["saved"]["revision"];
+    let diff = d
+        .request(
+            &format!("{path}/revisions/{}/diff", next.as_str().unwrap()),
+            None,
+            "",
+            200,
+        )
+        .await;
+    assert_eq!(
+        diff.as_str().unwrap().matches("deleted file mode").count(),
+        3
+    );
+    let read = d
+        .job(
+            &path,
+            &json!({
+                "revision":next, "commands":["test ! -e limit && git diff --cached --quiet"]
+            }),
+            "",
+        )
+        .await;
+    d.wait(&read, "completed").await;
+    d.stop().await;
+
+    let blob = git(root, &["rev-parse", "HEAD:limit"]);
+    let objects = root
+        .join("spaces")
+        .join(&path[1..])
+        .join("store.git/objects");
+    fs::remove_file(objects.join(&blob[..2]).join(&blob[2..])).unwrap();
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let id = d
+        .job(&path, &json!({"revision":r0, "commands":["true"]}), "")
+        .await;
+    d.wait(&id, "failed").await;
+    assert_eq!(&d.request(&path, None, "", 200).await["head"], next);
+    d.stop().await;
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn cancelling_a_queued_writer_releases_the_reservation_and_diff_is_bounded() {
+    let dir = fixture();
+    let d = Daemon::with_flags(dir.path(), None, FLAGS).await;
+    let (path, r0) = d.create().await;
+    let busy = d.submit(&spec(&["sleep 10"], 0), "block").await;
+    d.wait(&busy, "running").await;
+    let write = json!({
+        "revision": r0,
+        "save": true,
+        "commands": ["head -c 1100000 /dev/zero | tr '\\000' a >limit"]
+    });
+    let first = d.job(&path, &write, "pending").await;
+    d.wait(&first, "admitted").await;
+    d.request(&format!("{path}/tasks"), Some(&write), "next", 409)
+        .await;
+    for id in [&first, &busy] {
+        d.client
+            .post(format!("{}/v1/tasks/{id}/cancel", d.base))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        d.wait(id, "cancelled").await;
+    }
+    let next = d.job(&path, &write, "next").await;
+    let result = d.wait(&next, "completed").await;
+    let saved = &result["workspace"]["saved"];
+    let head = saved["revision"].as_str().unwrap();
+    d.request(&format!("{path}/revisions/{head}/diff"), None, "", 507)
+        .await;
+    assert_eq!(d.request(&path, None, "", 200).await["head"], head);
+    d.stop().await;
+}

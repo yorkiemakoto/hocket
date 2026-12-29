@@ -18,6 +18,7 @@ pub mod model;
 pub mod scheduler;
 pub mod singleflight;
 pub mod state;
+pub mod workspace;
 pub mod worktree;
 
 pub use error::{HocketError, Result};

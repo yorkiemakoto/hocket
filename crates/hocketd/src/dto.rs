@@ -45,6 +45,9 @@ pub struct TaskStatus {
 pub struct TaskResource {
     /// Task id.
     pub id: String,
+    /// Pinned input and optional checkpoint of a workspace task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<hocket_core::workspace::Binding>,
     /// Submitted spec.
     pub spec: TaskSpec,
     /// Lifecycle status.
@@ -56,6 +59,7 @@ impl From<Task> for TaskResource {
         Self {
             id: task.id,
             spec: task.spec,
+            workspace: task.workspace,
             status: TaskStatus {
                 state: task.state,
                 leases: task.leases,

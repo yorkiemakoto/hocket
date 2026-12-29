@@ -105,6 +105,9 @@ pub struct LeaseSummary {
 pub struct Task {
     /// Task id.
     pub id: TaskId,
+    /// Workspace input and published output, absent on ordinary tasks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<crate::workspace::Binding>,
     /// Submitted spec.
     pub spec: TaskSpec,
     /// Current state.
@@ -129,6 +132,7 @@ impl Task {
         let now = now_ms();
         Self {
             id,
+            workspace: None,
             spec,
             state: TaskState::Admitted,
             worktree_path: None,

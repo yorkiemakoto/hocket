@@ -18,6 +18,9 @@ use tokio::time::{sleep, timeout};
 
 const WAIT: Duration = Duration::from_secs(15);
 
+#[path = "durable_tasks/workspaces.rs"]
+mod workspaces;
+
 struct Daemon {
     child: Child,
     base: String,
@@ -25,7 +28,12 @@ struct Daemon {
 }
 
 fn spawn(root: &Path, task_timeout_ms: Option<u64>) -> Child {
+    spawn_args(root, task_timeout_ms, &[])
+}
+
+fn spawn_args(root: &Path, task_timeout_ms: Option<u64>, extra: &[&str]) -> Child {
     let mut command = Command::new(env!("CARGO_BIN_EXE_hocketd"));
+    command.args(extra);
     if let Some(ms) = task_timeout_ms {
         command.arg("--task-timeout-ms").arg(ms.to_string());
     }
@@ -56,11 +64,18 @@ fn spawn(root: &Path, task_timeout_ms: Option<u64>) -> Child {
 
 async fn listening_addr(child: &mut Child) -> String {
     let mut lines = BufReader::new(child.stdout.as_mut().unwrap()).lines();
-    let line = timeout(WAIT, lines.next_line())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let Some(line) = timeout(WAIT, lines.next_line()).await.unwrap().unwrap() else {
+        use tokio::io::AsyncReadExt;
+        let mut error = String::new();
+        child
+            .stderr
+            .as_mut()
+            .unwrap()
+            .read_to_string(&mut error)
+            .await
+            .unwrap();
+        panic!("daemon failed to start: {error}");
+    };
     let addr = line
         .split_once("listening addr=")
         .expect(&line)
@@ -78,7 +93,11 @@ impl Daemon {
     }
 
     async fn with_timeout(root: &Path, task_timeout_ms: Option<u64>) -> Self {
-        let mut child = spawn(root, task_timeout_ms);
+        Self::with_flags(root, task_timeout_ms, &[]).await
+    }
+
+    async fn with_flags(root: &Path, task_timeout_ms: Option<u64>, extra: &[&str]) -> Self {
+        let mut child = spawn_args(root, task_timeout_ms, extra);
         let addr = listening_addr(&mut child).await;
         let daemon = Self {
             child,
