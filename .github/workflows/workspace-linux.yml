@@ -1,0 +1,90 @@
+name: Linux workspace regression
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/workspace-linux.yml"
+      - "crates/hocket-core/src/workspace/**"
+      - "crates/hocket-core/src/durability.rs"
+      - "tests/durable_tasks/workspaces.rs"
+      - "scripts/bench/workspaces.py"
+      - "scripts/bench/workspaces_linux.py"
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Base commit to compare on the same runner
+        required: true
+        default: "06bacff40b15c0e51b1a4ce728990dacd09a4e34"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-workspaces-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux workspace regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || inputs.base }}
+          path: reference
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: echo "CARGO_TARGET_DIR=$RUNNER_TEMP/workspace-target" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-workspace-release
+          cache-on-failure: false
+      - name: Build both release binaries
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path reference/Cargo.toml -p hocketd
+          cp "$CARGO_TARGET_DIR/release/hocketd" "$RUNNER_TEMP/baseline"
+          cargo clean --release --manifest-path reference/Cargo.toml -p hocket-core -p hocketd
+          cargo build --release --locked -p hocketd
+          cp "$CARGO_TARGET_DIR/release/hocketd" "$RUNNER_TEMP/candidate"
+          python -m pip install ./sdk/python
+      - name: Prepare pinned Go fixture and record the runner
+        run: |
+          set -euo pipefail
+          git clone --no-checkout --depth=1 --no-tags --single-branch --branch go1.23.4 \
+            https://github.com/golang/go.git "$RUNNER_TEMP/go"
+          mkdir results
+          {
+            echo "base $(git -C reference rev-parse HEAD)"
+            echo "head $(git rev-parse HEAD)"
+            echo "Go $(git -C "$RUNNER_TEMP/go" rev-parse HEAD)"
+            uname -smr
+            nproc
+            stat -f -c 'filesystem %T' "$RUNNER_TEMP/go"
+            rustc --version
+            git --version
+            python --version
+            sha256sum "$RUNNER_TEMP/baseline" "$RUNNER_TEMP/candidate" scripts/bench/workspaces*.py
+          } | tee results/environment.txt
+      - name: Compare both releases and their client controls
+        run: |
+          set -euo pipefail
+          python scripts/bench/workspaces_linux.py results --go "$RUNNER_TEMP/go" \
+            --base "$RUNNER_TEMP/baseline" --head "$RUNNER_TEMP/candidate"
+          cat results/report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain measurements including partial runs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-workspaces-${{ github.run_attempt }}
+          path: results/
+          retention-days: 14
+          if-no-files-found: warn

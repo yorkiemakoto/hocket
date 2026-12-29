@@ -937,3 +937,69 @@ async fn reject_a_private_store_redirected_to_another_workspaces_objects() {
     d.wait(&id, "completed").await;
     d.stop().await;
 }
+
+#[cfg(all(target_os = "linux", not(feature = "cgroup")))]
+#[tokio::test]
+async fn packed_linux_base_keeps_private_edits_and_rejects_missing_data() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let src = root.join("source");
+    for i in 0..1024 {
+        fs::write(src.join(format!("file-{i}")), format!("test-{i}\n")).unwrap();
+    }
+    fs::copy(src.join("file-0"), src.join("duplicate")).unwrap();
+    fs::write(src.join("empty"), "").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "large base"]);
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (a, rev) = d.create().await;
+    let (b, old) = d.create().await;
+    let base = base_dir(root, &a);
+    assert_eq!(base, base_dir(root, &b));
+    let objects = base.join("store.git/objects");
+    let oid = git(root, &["rev-parse", "HEAD:file-0"]);
+    assert!(!objects.join(&oid[..2]).join(&oid[2..]).exists());
+    let packs: Vec<_> = fs::read_dir(objects.join("pack"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(packs.len(), 2);
+    let index = packs
+        .iter()
+        .find(|p| p.extension().unwrap() == "idx")
+        .unwrap();
+    git(root, &["verify-pack", index.to_str().unwrap()]);
+    let count = d.request(&a, None, "", 200).await["retained_bytes"]
+        .as_u64()
+        .unwrap();
+    let edit = json!({
+        "revision": rev,
+        "commands": ["echo changed >file-0 && rm file-1023"],
+        "save": true,
+    });
+    let task = d.job(&a, &edit, "").await;
+    let head = d.wait(&task, "completed").await["workspace"]["saved"]["revision"].clone();
+    assert_eq!(
+        d.request(&a, None, "", 200).await["retained_bytes"],
+        count + 8
+    );
+    d.stop().await;
+    fs::remove_dir_all(src).unwrap();
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let verify = concat!(
+        "grep -qx changed file-0 && grep -qx test-0 duplicate && ",
+        "test ! -s empty && test ! -e file-1023 && git diff --cached --quiet",
+    );
+    let task = d
+        .job(&a, &json!({"revision":head,"commands":[verify]}), "")
+        .await;
+    d.wait(&task, "completed").await;
+    let body = json!({"revision":old,"commands":["grep -qx test-0 file-0 && grep -qx test-1023 file-1023"]});
+    let task = d.job(&b, &body, "").await;
+    d.wait(&task, "completed").await;
+    // A warm cache must never serve an absent pack.
+    fs::remove_file(index.with_extension("pack")).unwrap();
+    let task = d.job(&b, &body, "").await;
+    d.wait(&task, "failed").await;
+    d.stop().await;
+}

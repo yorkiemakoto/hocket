@@ -110,7 +110,7 @@ async def workload(root, url, arm, base, sessions):
     return records, imports
 
 
-def leg(arm, sessions=2, upstream=None):
+def leg(arm, sessions=2, upstream=None, *, daemon_path=DAEMON):
     # Copy the pinned upstream into a disposable repository for each leg.
     # The timed interval starts only after the identical fixture is ready.
     with tempfile.TemporaryDirectory(dir=upstream.parent if upstream else None) as tmp:
@@ -149,7 +149,7 @@ def leg(arm, sessions=2, upstream=None):
         start = time.monotonic()
         with (root / "trace").open("w") as trace:
             daemon = subprocess.Popen([
-                DAEMON, "--addr", "127.0.0.1:0", "--database", "tasks.db",
+                daemon_path, "--addr", "127.0.0.1:0", "--database", "tasks.db",
                 "--workspaces-root", "spaces", "--worktrees-root", "trees",
                 "--cpu-slots", "1", "--io-slots", "1", "--task-timeout-ms", "15000",
             ], cwd=root, env=env, stdout=trace)
@@ -188,6 +188,7 @@ def leg(arm, sessions=2, upstream=None):
         assert git("rev-parse", "HEAD") == base and not git("status", "--porcelain")
         return dict(arm=arm, seconds=elapsed, retained_bytes=size, tasks=rows,
                     fixture=base, imports_ns=imports,
+                    packed_blobs=list(map(int, re.findall(r"workspace packed blobs=(\d+)", log))),
                     cloned_files=list(map(int, re.findall(r"workspace cloned cloned=(\d+)", log))),
                     reused_blobs=list(map(int, re.findall(r"workspace snapshot reused=(\d+)", log))),
                     warnings=sum("WARN" in line for line in log.splitlines()))

@@ -105,6 +105,11 @@ directory stay out of the snapshot.
 
 ### Checkout and save costs
 
+On Linux, a base with at least 1,024 distinct file blobs uses one
+self-contained Git pack for those blobs. The importer checks the resulting
+index against the source IDs before publishing the base. Private snapshots
+still write loose objects. Existing workspaces need no conversion.
+
 When the storage and task roots support file cloning, Hocket also builds a
 shared, uncompressed copy of the imported tree. On APFS it clones that
 directory with `clonefile`, then removes paths that changed or disappeared.
@@ -118,8 +123,8 @@ The cache holds only the original tree. Hocket reads changed paths from
 the requested revision and checks that cloned blobs still exist in Git.
 Restart discards complete and partial caches and rebuilds on demand. Allow
 space for one extra working copy per cached commit, plus any data the
-task changes. Large imports and Linux file cloning can use up to four
-threads per operation, including the calling thread.
+task changes. For trees of at least 1,024 files, Linux can use up to
+four workers to create files, including on filesystems without reflinks.
 
 A writer records file identity, size, mode, mtime and ctime before commands
 start. It scans the checkout again on save. A match can reuse the prior
@@ -313,6 +318,27 @@ git clone --no-checkout --depth=1 --no-tags --single-branch --branch go1.23.4 \
 python scripts/bench/workspaces.py --go "$work/go" > "$work/results.json"
 python scripts/bench/workspaces.py "$work/results.json"
 ```
+
+#### Compare two Linux builds
+
+The [Linux workspace regression](../.github/workflows/workspace-linux.yml)
+uses one Ubuntu runner for the PR base and head. It interleaves the builds
+and reverses their order in the second block. Each build runs 40 verified
+fixes with client-managed persistence and 40 with workspaces. Check both
+block results before interpreting a change in the mean. The action checks
+correctness and reports the 5% target separately from CI status.
+
+With the Python SDK installed and the Go clone above, run the same experiment
+on Linux with two release binaries. The output directory must be fresh.
+
+```bash
+python scripts/bench/workspaces_linux.py "$work/linux" --go "$work/go" \
+  --base /path/to/base/hocketd --head /path/to/head/hocketd
+```
+
+The action keeps per-run JSON, build identities and the summary for 14 days.
+To recompute the table without starting a daemon, pass only the extracted
+artifact directory to `python scripts/bench/workspaces_linux.py`.
 
 #### One-file control before copy-on-write
 

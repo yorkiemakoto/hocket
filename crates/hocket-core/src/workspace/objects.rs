@@ -10,6 +10,7 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::process::{Command, Stdio};
 
+const PARALLEL_FILES: usize = 1024;
 const MAX_FILES: usize = 100_000;
 const MAX_FILE: u64 = 64 << 20;
 const MAX_DIFF: u64 = 1 << 20;
@@ -165,7 +166,7 @@ fn file_chunks<T: Sync, U: Send>(
     files: &[T],
     work: impl Fn(&[T]) -> Result<U> + Send + Clone,
 ) -> Result<Vec<U>> {
-    if files.len() < 1024 {
+    if files.len() < PARALLEL_FILES {
         return Ok(vec![work(files)?]);
     }
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
@@ -199,6 +200,75 @@ pub(super) fn resolve(
         return Err(invalid("workspace root and Git directory overlap"));
     }
     Ok((src, base))
+}
+
+// A large Linux import otherwise has to create and fsync thousands of loose
+// blobs. Stream one copy of each blob into a normal, self-contained Git pack.
+// Only the original base is immutable. Snapshots keep using loose objects.
+#[cfg(target_os = "linux")]
+fn pack_blobs(src: &Repository, bare: &Path, ids: &BTreeSet<ObjectId>) -> Result<Repository> {
+    use gix_pack::{self as pack, data::output};
+    use std::io::{BufReader, BufWriter};
+    use std::sync::atomic::AtomicBool;
+
+    let (read, write) = std::io::pipe()?;
+    let source = src.clone();
+    let hash = source.object_hash();
+    std::thread::scope(|scope| -> Result<()> {
+        // A pipe keeps the resident data bounded even for a large repository.
+        let writer = std::thread::Builder::new().spawn_scoped(scope, move || -> Result<()> {
+            let entries = ids.iter().map(|&id| {
+                let blob = source.find_blob(id)?;
+                let data = gix::objs::Data::new(&blob.data, gix::objs::Kind::Blob, hash);
+                output::Entry::from_data(
+                    &output::Count::from_data(id, None),
+                    &data,
+                    gix::zlib::Compression::BEST_SPEED,
+                )
+                .map(|e| vec![e])
+            });
+            let pack = output::bytes::FromEntriesIter::new(
+                entries,
+                BufWriter::new(write),
+                ids.len() as u32,
+                Default::default(),
+                hash,
+            );
+            for entry in pack {
+                entry.map_err(git_error)?;
+            }
+            Ok(())
+        })?;
+        // Drop the reader before joining, including on index or disk errors.
+        let result = pack::Bundle::write_to_directory(
+            &mut BufReader::new(read),
+            Some(&bare.join("objects/pack")),
+            &mut gix::progress::Discard,
+            &AtomicBool::new(false),
+            None::<&gix::OdbHandle>,
+            hash,
+            pack::bundle::write::Options {
+                thread_limit: Some(2),
+                ..Default::default()
+            },
+        );
+        writer
+            .join()
+            .map_err(|_| git_error("workspace pack writer panicked"))??;
+        let bundle = result.map_err(git_error)?;
+        if let Some(keep) = bundle.keep_path {
+            fs::remove_file(keep)?;
+        }
+        Ok(())
+    })?;
+    // The index is computed from the bytes we received. An object read from
+    // a damaged source must not be published under its expected name.
+    let store = open_store(bare)?;
+    if ids.iter().any(|&id| !store.has_object(id)) {
+        return Err(git_error("damaged source blob"));
+    }
+    tracing::debug!(target: "hocket::timing", blobs = ids.len(), "workspace packed");
+    Ok(store)
 }
 
 pub(super) fn import(
@@ -237,20 +307,32 @@ pub(super) fn import(
         }
         paths.push((name.as_str(), kind, id));
     }
-    let source = src.clone();
-    let store = dest.clone();
-    file_chunks(&paths, move |chunk| {
-        for &(name, kind, id) in chunk {
-            let blob = source.find_blob(id).map_err(git_error)?;
-            if store.write_blob(&blob.data).map_err(git_error)?.detach() != id {
-                return Err(git_error("damaged source blob"));
-            }
-            if clone_checkouts {
-                write_file(&seed, name, kind, &blob.data)?;
-            }
+    #[cfg(target_os = "linux")]
+    let packed = (unique.len() >= PARALLEL_FILES)
+        .then(|| pack_blobs(src, &bare, &unique))
+        .transpose()?;
+    #[cfg(not(target_os = "linux"))]
+    let packed = None::<Repository>;
+    if let Some(store) = packed {
+        if clone_checkouts {
+            materialize(&store, &seed, &files)?;
         }
-        Ok(())
-    })?;
+    } else {
+        let source = src.clone();
+        let store = dest.clone();
+        file_chunks(&paths, move |chunk| {
+            for &(name, kind, id) in chunk {
+                let blob = source.find_blob(id).map_err(git_error)?;
+                if store.write_blob(&blob.data).map_err(git_error)?.detach() != id {
+                    return Err(git_error("damaged source blob"));
+                }
+                if clone_checkouts {
+                    write_file(&seed, name, kind, &blob.data)?;
+                }
+            }
+            Ok(())
+        })?;
+    }
     if build_tree(&dest, files)? != root
         || dest
             .objects
@@ -339,6 +421,10 @@ pub(super) fn history(dir: &Path, trees: &[String]) -> Result<Charges> {
 fn write_file(root: &Path, name: &str, kind: EntryKind, data: &[u8]) -> Result<()> {
     let target = root.join(name);
     fs::create_dir_all(target.parent().unwrap())?;
+    write_contents(&target, kind, data)
+}
+
+fn write_contents(target: &Path, kind: EntryKind, data: &[u8]) -> Result<()> {
     let mut file = File::create_new(target)?;
     file.write_all(data)?;
     if kind == EntryKind::BlobExecutable {
@@ -348,6 +434,28 @@ fn write_file(root: &Path, name: &str, kind: EntryKind, data: &[u8]) -> Result<(
 }
 
 fn materialize(src: &Repository, root: &Path, files: &Files) -> Result<()> {
+    // On Linux without reflinks, every checkout takes this path. Keep the
+    // sorted order in each chunk so siblings can reuse the last directory.
+    #[cfg(target_os = "linux")]
+    if files.len() >= PARALLEL_FILES {
+        let entries: Vec<_> = files.iter().collect();
+        let store = src.clone();
+        file_chunks(&entries, move |chunk| {
+            let mut last = PathBuf::new();
+            for &(name, &(kind, id)) in chunk {
+                let target = root.join(name);
+                let parent = target.parent().unwrap();
+                if parent != last {
+                    fs::create_dir_all(parent)?;
+                    last = parent.to_owned();
+                }
+                let blob = store.find_blob(id).map_err(git_error)?;
+                write_contents(&target, kind, &blob.data)?;
+            }
+            Ok(())
+        })?;
+        return Ok(());
+    }
     for (name, &(kind, id)) in files {
         let blob = src.find_blob(id).map_err(git_error)?;
         write_file(root, name, kind, &blob.data)?;
@@ -756,7 +864,7 @@ pub(super) fn snapshot(
     })
 }
 
-// The managed store writes only loose objects. A published input has
+// Private snapshots write only loose objects. A published input has
 // already been synced. Flush only the newly reachable blobs and trees,
 // including the directories that link their names, before exposing a pin.
 fn sync_delta(
@@ -980,4 +1088,41 @@ pub(super) fn diff(dir: &Path, base: &str, tree: &str) -> Result<String> {
         return Err(git_error(status));
     }
     String::from_utf8(bytes).map_err(|_| git_error("diff is not UTF-8"))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn packed_base_materializes_without_reflinks_and_preserves_modes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let init = |name: &str| {
+        let path = tmp.path().join(name);
+        init_git(
+            &path,
+            gix::hash::Kind::Sha1,
+            gix::fs::Capabilities::probe_dir(tmp.path()),
+            true,
+        )
+        .unwrap();
+        fs::write(path.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        path
+    };
+    let source = open_store(&init("source")).unwrap();
+    let id = source.write_blob(b"tool").unwrap().detach();
+    let packed = pack_blobs(&source, &init("bare"), &BTreeSet::from([id])).unwrap();
+    let out = tmp.path().join("out");
+    let files = (0..PARALLEL_FILES)
+        .map(|n| (format!("bin/tool-{n}"), (EntryKind::BlobExecutable, id)))
+        .collect();
+    materialize(&packed, &out, &files).unwrap();
+    assert_eq!(
+        fs::read_dir(out.join("bin")).unwrap().count(),
+        PARALLEL_FILES
+    );
+    let tool = out.join("bin/tool-0");
+    assert_eq!(fs::read(&tool).unwrap(), b"tool");
+    assert_ne!(fs::metadata(&tool).unwrap().mode() & 0o111, 0);
+    fs::write(&tool, b"changed").unwrap();
+    assert!(materialize(&packed, &out, &files).is_err());
+    assert_eq!(fs::read(&tool).unwrap(), b"changed");
+    assert_eq!(fs::read(out.join("bin/tool-1")).unwrap(), b"tool");
 }
