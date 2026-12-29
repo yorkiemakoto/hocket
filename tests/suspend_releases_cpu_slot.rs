@@ -23,7 +23,6 @@ async fn suspend_releases_cpu_slot() {
         .build();
 
     let id = harness.submit(&["echo before-suspend"], 1);
-    let suspended = harness.wait(&id, TaskState::SuspendedLlm).await;
     wait_until(
         || llm.entered_count() == 1,
         WAIT,
@@ -31,6 +30,10 @@ async fn suspend_releases_cpu_slot() {
     )
     .await;
 
+    // SuspendedLlm is also visible while waiting for the stream. Take the
+    // lease snapshot only after the client actually holds it.
+    let suspended = harness.scheduler.task(&id).expect("task");
+    assert_eq!(suspended.state, TaskState::SuspendedLlm);
     assert!(!suspended.leases.cpu, "cpu lease must be dropped");
     assert!(!suspended.leases.io, "io lease must be dropped");
     assert_eq!(suspended.leases.llm_streams, vec!["mock".to_string()]);
@@ -49,8 +52,7 @@ async fn suspend_releases_cpu_slot() {
     )
     .await;
 
-    let resumed = harness.scheduler.task(&id).expect("task");
-    assert_eq!(resumed.state, TaskState::Running);
+    let resumed = harness.wait(&id, TaskState::Running).await;
     assert!(resumed.leases.cpu && resumed.leases.io);
     assert!(resumed.leases.llm_streams.is_empty());
     assert_eq!(harness.scheduler.ledger().llm().used("mock"), 0);
