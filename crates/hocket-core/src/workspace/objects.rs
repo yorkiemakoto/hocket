@@ -1133,6 +1133,7 @@ pub(super) fn snapshot(
     include: &[String],
     mut quota: Quota<'_>,
     baseline: Baseline,
+    revision: String,
 ) -> Result<Staged> {
     let repo = open_store(&dir.join("store.git"))?;
     let mut previous = baseline.files;
@@ -1140,15 +1141,18 @@ pub(super) fn snapshot(
     if !path.symlink_metadata()?.is_dir() {
         return Err(Error::UncertainCheckout("replaced checkout".into()));
     }
-    let revision = Uuid::new_v4().to_string();
     let batch = SyncBatch::new(dir)?;
     let started = Instant::now();
-    // Only one writer owns this marker. A failed save is reconciled before
-    // the next save or at startup. Order it before walking the checkout.
-    let mut pending = File::create_new(dir.join("pending"))?;
-    pending.write_all(revision.as_bytes())?;
-    batch.order_marker(&pending)?;
-    let ordered = Instant::now();
+    // Linux already committed the provisional ref name with the writer in
+    // SQLite. Keep the device-local barrier on macOS and the portable path.
+    let ordered = if cfg!(target_os = "linux") {
+        started
+    } else {
+        let mut pending = File::create_new(dir.join("pending"))?;
+        pending.write_all(revision.as_bytes())?;
+        batch.order_marker(&pending)?;
+        Instant::now()
+    };
     let Scan {
         candidates,
         reused,
@@ -1204,7 +1208,7 @@ pub(super) fn snapshot(
     };
     let saved = pin(dir, revision, root, bytes, omitted)?;
     let pinned = Instant::now();
-    sync_delta(&batch, &repo, quota.shared.as_ref(), old, root)?;
+    let writeback_files = sync_delta(&batch, &repo, quota.shared.as_ref(), old, root)?;
     let refs = dir.join("store.git/refs/hocket");
     batch.path(refs.join(&saved.revision))?;
     batch.path(refs)?;
@@ -1219,6 +1223,7 @@ pub(super) fn snapshot(
             quota: quota_time,
             tree: pinned - walked,
             sync: pinned.elapsed(),
+            writeback_files,
         },
     })
 }
@@ -1232,10 +1237,13 @@ fn sync_delta(
     shared: Option<&Repository>,
     old: ObjectId,
     new: ObjectId,
-) -> Result<()> {
+) -> Result<usize> {
     if old == new {
-        return Ok(());
+        return Ok(0);
     }
+    const GROUP: usize = 8;
+    let mut group = Vec::with_capacity(GROUP);
+    let mut submitted = 0;
     let root = repo.git_dir().join("objects");
     let mut dirs = BTreeSet::new();
     let mut synced = BTreeSet::new();
@@ -1271,14 +1279,19 @@ fn sync_delta(
         if !file.try_exists()? && shared.is_some_and(|base| base.has_object(id)) {
             continue;
         }
-        batch.path(file)?;
+        group.push(file);
+        if group.len() == GROUP {
+            submitted += batch.objects(&group)?;
+            group.clear();
+        }
         dirs.insert(dir);
     }
+    submitted += batch.objects(&group)?;
     for dir in dirs {
         batch.path(dir)?;
     }
     batch.path(root)?;
-    Ok(())
+    Ok(submitted)
 }
 
 fn pin(
@@ -1307,7 +1320,11 @@ pub(super) fn discard(dir: &Path, pending: &str) -> Result<()> {
             fs::remove_file(pin)?;
         }
     }
-    run(git(&bare).args(["prune", "--expire=now"]))
+    run(git(&bare).args(["prune", "--expire=now"]))?;
+    // Make the removal durable before forgetting the recovery record,
+    // including retries after an interrupted directory sync.
+    File::open(bare.join("refs/hocket"))?.sync_all()?;
+    Ok(())
 }
 
 // Ordinary text edits can be reviewed without launching a process. Leave

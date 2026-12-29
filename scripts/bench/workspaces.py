@@ -213,6 +213,11 @@ def leg(arm, sessions=2, upstream=None, *, daemon_path=DAEMON):
                         pattern = " ".join(rf"{key}=(\d+)" for key in fields)
                         (values,) = re.findall(rf'task="?{tid}"? {pattern}', log)
                         row.update(zip(fields, map(int, values), strict=True))
+                    hints = re.findall(rf'task="?{tid}"? marker_us=\d+ .*?writeback_files=(\d+)', log)
+                    if hints:
+                        (submitted,) = hints
+                        assert row["edit"]
+                        row["writeback_files"] = int(submitted)
             assert row["submitted_ns"] <= row["first_ns"] <= row["exit_ns"] <= row["terminal_ns"]
             assert row["terminal_ns"] <= row["before_persist_ns"] <= row["readable_ns"]
         retained = root / ("carry" if arm == CLIENT else "spaces")

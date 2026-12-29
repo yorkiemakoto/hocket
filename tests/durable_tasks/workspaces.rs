@@ -727,6 +727,94 @@ async fn expiry_cannot_remove_a_checkout_in_use() {
 }
 
 #[tokio::test]
+async fn retry_reclaims_a_failed_save_without_a_restart() {
+    let dir = fixture();
+    let root = dir.path();
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (path, r0) = d.create().await;
+    let refs = root
+        .join("spaces")
+        .join(&path[1..])
+        .join("store.git/refs/hocket");
+    d.stop().await;
+    // Make the provisional name predictable without reading the exclusively
+    // locked database during the two failures and retry.
+    let rev = "12345678-1234-4abc-8000-000000000002";
+    let db = root.join("tasks.db");
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER fixed_revision AFTER INSERT ON workspace_saves BEGIN
+           UPDATE workspace_saves SET revision='{rev}' WHERE workspace=NEW.workspace;
+         END;"
+        ))
+        .unwrap();
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let bad = json!({"revision":r0,"save":true,"commands":[],"include_new":["missing"]});
+    for _ in 0..2 {
+        let id = d.job(&path, &bad, "").await;
+        d.wait(&id, "failed").await;
+        // Model failure after the ref write. The next save must remove
+        // this name before it can create a private pin with create_new.
+        assert!(!refs.join(rev).exists());
+        fs::copy(refs.join(&r0), refs.join(rev)).unwrap();
+        assert_eq!(d.request(&path, None, "", 200).await["head"], r0);
+    }
+    let req = json!({"revision":r0,"save":true,"commands":[]});
+    let id = d.job(&path, &req, "").await;
+    let result = d.wait(&id, "completed").await;
+    assert_eq!(result["workspace"]["saved"]["revision"], rev);
+    d.stop().await;
+    assert_eq!(
+        Connection::open(db)
+            .unwrap()
+            .query_one("SELECT count(*) FROM workspace_saves", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert!(refs.join(r0).is_file());
+}
+
+#[tokio::test]
+async fn upgrade_preserves_published_refs_and_discards_legacy_orphans() {
+    let dir = fixture();
+    let root = dir.path();
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (a, saved) = d.create().await;
+    let (b, original) = d.create().await;
+    d.stop().await;
+    let first = root.join("spaces").join(&a[1..]);
+    let second = root.join("spaces").join(&b[1..]);
+    let private = "12345678-1234-4abc-8000-000000000001";
+    let refs = second.join("store.git/refs/hocket");
+    fs::copy(refs.join(&original), refs.join(private)).unwrap();
+    fs::write(first.join("pending"), &saved).unwrap();
+    fs::write(second.join("pending"), private).unwrap();
+    let db = root.join("tasks.db");
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch("DROP TABLE workspace_saves; PRAGMA user_version=3;")
+        .unwrap();
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    assert!(!first.join("pending").exists() && !second.join("pending").exists());
+    assert!(first.join("store.git/refs/hocket").join(saved).is_file());
+    assert!(!refs.join(private).exists());
+    assert!(refs.join(&original).is_file());
+    let req = json!({"revision":original,"save":true,"commands":[]});
+    let id = d.job(&b, &req, "").await;
+    d.wait(&id, "completed").await;
+    d.stop().await;
+    assert_eq!(
+        Connection::open(db)
+            .unwrap()
+            .query_one("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        4
+    );
+}
+
+#[tokio::test]
 async fn interrupted_publication_does_not_commit_a_partial_head() {
     let dir = fixture();
     let root = dir.path();
@@ -750,9 +838,21 @@ async fn interrupted_publication_does_not_commit_a_partial_head() {
             .unwrap(),
         1
     );
+    let save: String = conn
+        .query_one(
+            "SELECT revision FROM workspace_saves WHERE workspace=? AND abandoned=0",
+            [&path[1..]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let space = root.join("spaces").join(&path[1..]);
+    let pin = space.join("store.git/refs/hocket").join(save);
+    assert!(pin.is_file());
+    assert_eq!(space.join("pending").exists(), !cfg!(target_os = "linux"));
     conn.execute_batch("DROP TRIGGER no_space").unwrap();
     drop(conn);
     let d = Daemon::with_flags(root, None, FLAGS).await;
+    assert!(!pin.exists());
     assert_eq!(d.request(&path, None, "", 200).await["head"], r0);
     assert_eq!(id, d.job(&path, &req, "once").await);
     let failed = d.wait(&id, "failed").await;
@@ -763,6 +863,14 @@ async fn interrupted_publication_does_not_commit_a_partial_head() {
     let next = d.job(&path, &req, "new").await;
     d.wait(&next, "completed").await;
     d.stop().await;
+    assert_eq!(
+        Connection::open(db)
+            .unwrap()
+            .query_one("SELECT count(*) FROM workspace_saves", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
 }
 
 #[cfg(not(feature = "cgroup"))]
@@ -1100,7 +1208,8 @@ async fn upgrade_counts_published_v2_blobs_and_keeps_legacy_pins() {
     Connection::open(root.join("tasks.db"))
         .unwrap()
         .execute_batch(
-            "DROP INDEX workspace_base_users;
+            "DROP TABLE workspace_saves;
+         DROP INDEX workspace_base_users;
          ALTER TABLE workspaces DROP COLUMN base_id;
          DROP TABLE workspace_bases;
          DROP TABLE workspace_blobs;

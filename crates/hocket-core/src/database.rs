@@ -83,7 +83,7 @@ impl Database {
                 )?;
                 tx.execute("INSERT INTO settings VALUES (?)", [cwd])?;
             }
-            1..=3 => {
+            1..=4 => {
                 // Task specs and log paths may be relative to this directory.
                 let original: String =
                     tx.query_one("SELECT cwd FROM settings", [], |r| r.get(0))?;
@@ -292,6 +292,26 @@ mod tests {
         let mut t = Task::new(uuid(), spec);
         t.workspace = Some(binding);
         db.admit(&t, Some("save"), None).unwrap();
+        // An admitted v3 writer has no provisional name. Migration must
+        // supply it without accepting a mismatched terminal checkpoint.
+        {
+            let mut conn = lock(&db.0);
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch("DROP TABLE workspace_saves; PRAGMA user_version=3;")
+                .unwrap();
+            store.migrate(&tx, 3).unwrap();
+            tx.commit().unwrap();
+        }
+        t.workspace.as_mut().unwrap().saved = Some(Checkpoint {
+            revision: uuid(),
+            ..initial.clone()
+        });
+        t.state = TaskState::Completed;
+        assert!(db
+            .save(&t, &Charges::new())
+            .unwrap_err()
+            .to_string()
+            .contains("lost provisional"));
         // Force SQLITE_FULL during the last write without consuming host disk.
         lock(&db.0)
             .execute_batch(
@@ -302,16 +322,31 @@ mod tests {
              PRAGMA max_page_count = 1;",
             )
             .unwrap();
+        let revision: String = lock(&db.0)
+            .query_row(
+                "SELECT revision FROM workspace_saves WHERE workspace=?",
+                [&ws.id],
+                |r| r.get(0),
+            )
+            .unwrap();
         t.workspace.as_mut().unwrap().saved = Some(Checkpoint {
-            revision: uuid(),
+            revision: revision.clone(),
             ..initial
         });
-        t.state = TaskState::Completed;
         let added = Charges::from([(gix::ObjectId::empty_blob(gix::hash::Kind::Sha1), 1)]);
         let err = db.save(&t, &added).unwrap_err().to_string();
         assert!(err.contains("full"), "{err}");
         assert_eq!(db.workspace(&ws.id).unwrap().head, ws.head);
         let conn = lock(&db.0);
+        assert_eq!(
+            conn.query_row(
+                "SELECT revision FROM workspace_saves WHERE workspace=?",
+                [&ws.id],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            revision
+        );
         assert_eq!(
             conn.query_row("SELECT count(*) FROM workspace_blobs", [], |r| r
                 .get::<_, usize>(0))

@@ -78,6 +78,9 @@ def load(results, require_overlayfs=False):
                 assert arm == SAVED and t["edit"]
                 for k in ("save_us", "maintenance_wait_us"):
                     assert type(t.get(k)) is int and t[k] >= 0
+            if "writeback_files" in t:
+                assert arm == SAVED and t["edit"] and "sync_us" in t
+                assert type(t["writeback_files"]) is int and t["writeback_files"] >= 0
             if any(k in t for k in SAVE_PHASES + COMMIT_PHASES):
                 assert arm == SAVED
                 for k in COMMIT_PHASES:
@@ -113,6 +116,8 @@ def load(results, require_overlayfs=False):
         edits = [t for t in tasks if t["edit"]]
         if any("save_us" in t for t in edits):
             assert all("save_us" in t for t in edits), "incomplete workspace save timings"
+        if any("writeback_files" in t for t in edits):
+            assert all("writeback_files" in t for t in edits), "incomplete writeback counts"
     return rows
 
 
@@ -195,6 +200,23 @@ def report(rows):
         lines.append(f"| {build} | {len(edits)} | {terminal:.1f} | {readable:.1f} | {diff} | {save} | {wait} |")
     lines += ["", "Terminal is observed by the client. The next interval includes the log read and diff request. "
               "Save and permit wait can overlap. Each p95 is ranked separately."]
+    if any("writeback_files" in t for r in rows for t in r["tasks"]):
+        lines += ["", "| Save | Marker p95 ms | Sync median ms | Sync p95 ms | DB commit p95 ms | Files hinted |",
+                  "| --- | ---: | ---: | ---: | ---: | ---: |"]
+        for build in BUILDS:
+            saved = [t for r in rows if r["build"] == build and r["arm"] == SAVED
+                     for t in r["tasks"] if t["edit"]]
+            if not all("sync_us" in t for t in saved):
+                lines.append(f"| {build} | n/a | n/a | n/a | n/a | n/a |")
+                continue
+            hinted = sum(t["writeback_files"] for t in saved) if "writeback_files" in saved[0] else "n/a"
+            lines.append(f"| {build} | {p95(t['marker_us'] for t in saved) / 1e3:.2f} | "
+                         f"{statistics.median(t['sync_us'] for t in saved) / 1e3:.2f} | "
+                         f"{p95(t['sync_us'] for t in saved) / 1e3:.2f} | "
+                         f"{p95(t['db_commit_us'] for t in saved) / 1e3:.2f} | {hinted} |")
+        lines += ["", "Marker covers the separate on-disk marker only. The Linux catalog reservation "
+                  "is part of admission. Files hinted counts successful writeback requests. "
+                  "Sync includes waiting for the files, directories and private ref."]
     head = [r for r in candidate if r["arm"] == SAVED]
     edits = [t for r in head for t in r["tasks"] if t["edit"]]
     if all("db_commit_us" in t for t in edits):

@@ -253,12 +253,16 @@ task roots and database. Stop the daemon and back up the database and
 workspace root together before upgrading. Keep the same paths, working
 directory and task roots when you restart.
 
-Enabling workspaces upgrades SQLite to schema version 3. On a version 2
+Enabling workspaces upgrades SQLite to schema version 4. On a version 2
 store the first start walks published trees to rebuild quota usage. Allow
 extra startup time for long histories. Existing workspaces keep standalone
 objects and retain their revision IDs. New workspaces share bases. A missing
 object needed for migration aborts the upgrade. Older daemons cannot open
 the upgraded database. To roll back, restore the matching backup.
+
+The upgrade assigns provisional revision IDs to outstanding writers.
+Startup still reads older `pending` files. It keeps published revisions
+and removes private refs left by interrupted saves.
 
 A task can stay in `running` with no command slots while it saves. Saves and
 cleanup share two background permits. On Linux a successful command needs
@@ -294,22 +298,31 @@ their share between batches, with at least one writer per checkout.
 The share returns when staging finishes, including on error. The main
 cleanup thread keeps removing files throughout.
 
-Hocket orders the recovery marker before scanning the checkout. The walk
+The writer reserves a private revision ID in the same SQLite transaction
+that admits the task (`synchronous=FULL`). Linux uses that durable record
+for recovery, saving a separate marker file and directory sync. The walk
 retains only paths and metadata for potential changes. Hocket opens one
 candidate at a time and checks its identity and timestamps before and
 after reading.
 
 Before publishing, Hocket syncs new Git objects, the private ref and their
-directories. On macOS it orders the recovery marker before new writes, syncs
+directories. On Linux it can ask the kernel to start
+[writeback](https://man7.org/linux/man-pages/man2/sync_file_range.2.html)
+on up to eight loose objects at a time. Each open file still requires a
+successful `fsync`. If hints are unavailable the same syncs run directly.
+On macOS it orders the recovery marker before new writes, syncs
 the changed files and directories on one device and requests one final
 [device flush](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/fcntl.2)
 per synced object store or save. A failed sync stops publication. Other
 systems retain the per-file and per-directory syncs.
 
 One SQLite transaction records the revision, parent and new blob charges,
-advances the head, marks the task complete and releases the writer.
+advances the head, clears the reservation, marks the task complete and
+releases the writer.
 Terminal events follow that commit.
-A failed or cancelled task publishes no revision. Successful checkout cleanup
+A failed or cancelled task publishes no revision. Its provisional ID stays
+in the catalog until restart or a retry cleans up the unpublished pin.
+Successful checkout cleanup
 runs separately. Restart reconciles unpublished pins and pending cleanup.
 Missing objects cause explicit failures.
 [Durable task recovery](reference.md#durable-tasks) applies to interrupted work.
@@ -475,13 +488,13 @@ artifact directory to `python scripts/bench/workspaces_linux.py`.
 Open [Actions → Benchmark](https://github.com/yorkiemakoto/hocket/actions/workflows/benchmark.yml),
 choose **Run workflow**, select the revision to test and set **mode** to
 `overlayfs`. The default `workspace_base` is `f78e5dd`, just before the
-OverlayFS change. To test a branch containing this workflow from the CLI,
-set `ref` to that branch.
+OverlayFS change. To isolate the change to snapshot flushing, compare
+with `6a44661` and set `ref` to the branch under test.
 
 ```bash
 ref=main
 gh workflow run benchmark.yml --repo yorkiemakoto/hocket --ref "$ref" \
-  -f mode=overlayfs -f workspace_base=f78e5dd74417af7e325660fccc781bfbf0152ca7
+  -f mode=overlayfs -f workspace_base=6a446613795d23ef60c5181aef66457af6a229c7
 ```
 
 Both release binaries run in the same offline Ubuntu container (4 CPUs,
@@ -523,7 +536,10 @@ refer to independently ranked observations.
 
 For builds with stage timings, the report shows individual p95s and the
 stages of the single edit at the handoff p95. Use the latter to investigate
-one slow handoff. Preparation spans marker sync and the checkout walk.
+one slow handoff. Preparation spans any separate marker sync and the
+checkout walk. On Linux with schema 4 the separate marker time is zero.
+The wall time includes the admission transaction. The writeback count
+measures accepted requests. It cannot tell how much data reached disk.
 Tree work includes candidate reads, quota accounting and the provisional
 pin. Sync covers the changed objects, ref and directories. The terminal
 transaction reports its lock wait, writes and commit separately. Adding

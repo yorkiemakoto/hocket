@@ -99,6 +99,7 @@ pub(crate) struct SaveTiming {
     pub quota: Duration,
     pub tree: Duration,
     pub sync: Duration,
+    pub writeback_files: usize,
 }
 
 impl WorkspaceTask {
@@ -436,6 +437,7 @@ impl Store {
     pub(crate) fn stage(
         &self,
         db: &Database,
+        task: &str,
         input: &Binding,
         path: &Path,
         baseline: Baseline,
@@ -450,9 +452,18 @@ impl Store {
             .verify(path.parent().ok_or_else(|| invalid("invalid checkout"))?)?;
         let (ws, tree) = db.revision(&input.id, &input.revision, true)?;
         let (dir, base) = self.paths(db, &ws)?;
-        self.reconcile_save(db, &ws.id, &dir)?;
+        let (revision, abandoned) = db.reserved_save(task, input)?;
+        self.reconcile_save(db, &ws.id, &dir, abandoned.then_some(revision.as_str()))?;
         let quota = objects::Quota::new(db, &ws, self.config.max_bytes, base.as_deref())?;
-        objects::snapshot(&dir, &tree, path, &input.include_new, quota, baseline)
+        objects::snapshot(
+            &dir,
+            &tree,
+            path,
+            &input.include_new,
+            quota,
+            baseline,
+            revision,
+        )
     }
 
     #[cfg(target_os = "linux")]

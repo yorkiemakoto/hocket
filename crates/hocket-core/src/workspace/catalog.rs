@@ -88,6 +88,22 @@ impl Store {
                 }
             }
         }
+        if version < 4 {
+            // A reservation and its provisional ref name survive the same
+            // FULL commit. No extra transaction is needed at admission.
+            tx.execute_batch(
+                "CREATE TABLE workspace_saves(
+                    workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+                    revision TEXT NOT NULL, abandoned INTEGER NOT NULL DEFAULT 0 CHECK(abandoned IN (0,1))
+                 ) STRICT, WITHOUT ROWID;
+                 PRAGMA user_version = 4;",
+            )?;
+            // Pristine admitted tasks can resume after upgrading an older DB.
+            let mut writers = tx.prepare("SELECT workspace FROM workspace_uses WHERE writer=1")?;
+            for id in writers.query_map([], |row| row.get::<_, String>(0))? {
+                reserve_save(tx, &id?)?;
+            }
+        }
         Ok(())
     }
 
@@ -118,10 +134,19 @@ impl Store {
             } else {
                 let dir = self.dir(id)?;
                 cow::reset(&dir)?;
-                if dir.join("pending").try_exists()? {
+                let abandoned = db.abandoned_save(id)?;
+                if abandoned.is_some() || dir.join("pending").try_exists()? {
                     let shared = db.base_id(id)?.map(|key| self.dir(&key)).transpose()?;
                     objects::check_alternate(&dir, shared.as_deref())?;
-                    self.reconcile_save(db, id, &dir)?;
+                    self.reconcile_save(db, id, &dir, abandoned.as_deref())?;
+                    if abandoned.is_some() {
+                        // A later admitted writer may still need this reservation.
+                        lock(&db.0).execute(
+                            "DELETE FROM workspace_saves WHERE workspace=?1 AND abandoned=1
+                             AND NOT EXISTS(SELECT 1 FROM workspace_uses WHERE workspace=?1 AND writer=1)",
+                            [id],
+                        )?;
+                    }
                 }
             }
         }
@@ -150,19 +175,56 @@ impl Store {
         self.expire(db)
     }
 
-    pub(super) fn reconcile_save(&self, db: &Database, id: &str, dir: &Path) -> Result<()> {
+    pub(super) fn reconcile_save(
+        &self,
+        db: &Database,
+        id: &str,
+        dir: &Path,
+        abandoned: Option<&str>,
+    ) -> Result<()> {
+        // Also handle the old on-disk marker during upgrades. A legacy
+        // writer may have died after creating a pin unknown to schema 4.
         if dir.join("pending").try_exists()? {
             let pending = fs::read_to_string(dir.join("pending"))?;
-            if !db.published(id, &pending)? {
+            if Some(pending.as_str()) != abandoned && !db.published(id, &pending)? {
                 objects::discard(dir, &pending)?;
             }
             fs::remove_file(dir.join("pending"))?;
+        }
+        if let Some(rev) = abandoned {
+            check_id(rev)?;
+            if db.published(id, rev)? {
+                return Err(storage("abandoned save points to a published revision"));
+            }
+            objects::discard(dir, rev)?;
         }
         Ok(())
     }
 }
 
 impl Database {
+    fn abandoned_save(&self, id: &str) -> Result<Option<String>> {
+        Ok(lock(&self.0)
+            .query_row(
+                "SELECT revision FROM workspace_saves WHERE workspace=? AND abandoned=1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(super) fn reserved_save(&self, task: &str, input: &Binding) -> Result<(String, bool)> {
+        let (revision, abandoned): (String, bool) = lock(&self.0).query_row(
+            "SELECT s.revision,s.abandoned FROM workspace_saves s
+             JOIN workspace_uses u ON u.workspace=s.workspace
+             WHERE u.task=? AND u.workspace=? AND u.revision=? AND u.writer=1",
+            params![task, input.id, input.revision],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        check_id(&revision)?;
+        Ok((revision, abandoned))
+    }
+
     pub(crate) fn cleaned(&self, task: &str) -> Result<()> {
         lock(&self.0).execute("DELETE FROM workspace_cleanup WHERE task=?", [task])?;
         Ok(())
@@ -358,6 +420,20 @@ fn workspace(db: &Connection, id: &str, pinned: bool) -> Result<Workspace> {
     .ok_or(Error::MissingWorkspace)
 }
 
+fn reserve_save(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    // Keep the name of a failed attempt until the next writer has removed
+    // the unpublished ref. Even repeated cancellations use at most one row.
+    if tx.execute(
+        "INSERT INTO workspace_saves(workspace,revision) VALUES (?,?)
+         ON CONFLICT(workspace) DO UPDATE SET abandoned=1 WHERE abandoned=1",
+        params![id, Uuid::new_v4().to_string()],
+    )? != 1
+    {
+        return Err(storage("unexpected active workspace save"));
+    }
+    Ok(())
+}
+
 pub(crate) fn reserve(tx: &Transaction<'_>, task: &Task) -> Result<()> {
     let Some(input) = &task.workspace else {
         return Ok(());
@@ -389,6 +465,9 @@ pub(crate) fn reserve(tx: &Transaction<'_>, task: &Task) -> Result<()> {
             Error::MissingWorkspace
         });
     }
+    if input.save {
+        reserve_save(tx, &input.id)?;
+    }
     Ok(())
 }
 
@@ -404,6 +483,13 @@ pub(crate) fn finish(tx: &Transaction<'_>, task: &Task, added: &Charges) -> Resu
             .saved
             .as_ref()
             .ok_or_else(|| storage("missing staged revision"))?;
+        if tx.execute(
+            "DELETE FROM workspace_saves WHERE workspace=? AND revision=?",
+            params![input.id, saved.revision],
+        )? != 1
+        {
+            return Err(storage("lost provisional workspace revision"));
+        }
         tx.execute(
             "INSERT INTO revisions VALUES (?,?,?,?)",
             params![input.id, saved.revision, input.revision, saved.tree],
@@ -416,6 +502,13 @@ pub(crate) fn finish(tx: &Transaction<'_>, task: &Task, added: &Charges) -> Resu
         {
             return Err(storage("workspace head changed under reserved writer"));
         }
+    } else if input.save
+        && tx.execute(
+            "UPDATE workspace_saves SET abandoned=1 WHERE workspace=?",
+            [&input.id],
+        )? != 1
+    {
+        return Err(storage("lost workspace recovery record"));
     }
     if tx.execute(
         "DELETE FROM workspace_uses WHERE task=? AND workspace=? AND revision=? AND writer=?",

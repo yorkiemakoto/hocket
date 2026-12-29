@@ -973,12 +973,13 @@ impl TaskScheduler {
                 }
                 let scheduler = self.clone();
                 let path = checkout.clone();
+                let task = id.clone();
                 let began = Instant::now();
                 let result = tokio::task::spawn_blocking(move || {
                     let (store, db) = scheduler.workspace_store()?;
                     let path = path.ok_or_else(|| storage("missing workspace checkout"))?;
                     let baseline = baseline.ok_or_else(|| storage("missing workspace baseline"))?;
-                    store.stage(db, &input, &path, baseline)
+                    store.stage(db, &task, &input, &path, baseline)
                 })
                 .await
                 .map_err(|e| HocketError::UncertainCheckout(e.to_string()))
@@ -1008,7 +1009,8 @@ impl TaskScheduler {
                             marker_us = ?t.marker.as_micros(), scan_us = ?t.scan.as_micros(),
                             preparation_us = ?t.preparation.as_micros(),
                             quota_us = ?t.quota.as_micros(), tree_us = ?t.tree.as_micros(),
-                            sync_us = ?t.sync.as_micros(), "workspace snapshot stages");
+                            sync_us = ?t.sync.as_micros(), writeback_files = t.writeback_files,
+                            "workspace snapshot stages");
                         saved = Some(version);
                     }
                     Err(err) => failure = Some(err),
