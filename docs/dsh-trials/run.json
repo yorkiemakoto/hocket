@@ -1,0 +1,24 @@
+{
+  "freeze": {
+    "configs": [
+      "b7fbf55f0e761bc3e06ca1a51df76d721526f0246d6f4c9cf3c39ec91ab07b66",
+      "c24b8b56a8c79592919b20a30e8f1a78407d8509277403d228407e123b12cc7e"
+    ],
+    "files": {
+      "run.py": "78f09dea1b3c4b6ad7cee45befa4e1e158538935566e41a9c06b577398f5c819",
+      "gate.py": "9475b5d278ce5f72c843a6c65147f059b8f3f63296270c7aa0a4aa21cb310264",
+      "prepare.py": "0d04ab925f70ef3ebdfbaf2d4475930854c8786c07e5349f35aa921810096a1d",
+      "balance.mjs": "f065fe13ffd4cc1f2921b37864a6717f9c9a7b7fa1eeee4568413033f22116b2",
+      "driver.mjs": "50139ad7c10185709999dd17eec9a591ed76cbe0544b9c687a70ffddabd4d512",
+      "cases.json": "aab44ab7f36f1f903dd233dbe9d2a9767eeccde898cfded98fdb7ab4883a1f28",
+      "plan.json": "694dbe2d27fa490fab2011a79d4d5fabe67bad3d4db04c56bb35d5de9eaf0c2d"
+    },
+    "version": "1fc2c0bda39a3e7b146ab4ff60e8a39ed224d44d",
+    "start": 1798648730.669376
+  },
+  "billing": {
+    "delta_cny": "0.05",
+    "requests": 88,
+    "end": 1798649084.725326
+  }
+}

@@ -26,13 +26,21 @@ jobs:
         run: shellcheck scripts/bench-tools.sh scripts/bench/workspaces_overlay.sh
       - name: Python syntax
         run: |
-          for file in scripts/bench/monty_latency.py scripts/bench/wasi_latency.py scripts/bench/workspaces*.py scripts/check_readme_links.py; do
+          for file in scripts/bench/dsh/*.py scripts/bench/monty_latency.py scripts/bench/wasi_latency.py scripts/bench/workspaces*.py scripts/check_readme_links.py; do
             python3 -c 'import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text())' "$file"
           done
       - name: Node syntax
-        run: node --check scripts/bench/pyodide_latency.mjs
+        run: |
+          for file in scripts/bench/dsh/*.mjs scripts/bench/pyodide_latency.mjs; do
+            node --check "$file"
+          done
+      - name: Recalculate the stored DSH results offline
+        run: |
+          node --test scripts/bench/dsh/label.test.mjs
+          python3 -B scripts/bench/dsh/test_report.py
+          python3 -B scripts/bench/dsh/report.py
       - name: Markdown links and anchors
         run: |
-          for file in README.md CONTRIBUTING.md docs/*.md; do
+          for file in README.md CONTRIBUTING.md docs/*.md scripts/bench/dsh/*.md; do
             python3 scripts/check_readme_links.py "$file"
           done
