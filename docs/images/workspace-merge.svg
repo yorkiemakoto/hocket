@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="266" viewBox="0 0 720 266"
+     role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, sans-serif"
+     font-size="22" text-anchor="middle" fill="#172f48">
+  <title id="title">Merge a trial with a new local test</title>
+  <desc id="desc">From the same tracked files, the developer adds a test and
+    the agent fixes the queue in minimal. A clean merge creates checked with
+    both edits. Only the fix differs from the developer's current checkout.</desc>
+  <rect x="1" y="1" width="718" height="264" rx="18" fill="#f5f8fc" stroke="#c2cfdd" stroke-width="2"/>
+  <g fill="none" stroke-width="3">
+    <path d="M160 103C203 103 189 54 232 54M442 54C487 54 482 92 528 92" stroke="#395570"/>
+    <path d="M160 103C203 103 189 152 232 152M442 152C487 152 482 114 528 114" stroke="#006e61"/>
+  </g>
+  <path d="M222 47l14 7-14 7M515 85l14 7-14 7" fill="#395570"/>
+  <path d="M222 145l14 7-14 7M515 107l14 7-14 7" fill="#006e61"/>
+  <circle cx="159" cy="103" r="6" fill="#395570"/>
+  <text x="85" y="97" font-weight="bold">Start</text>
+  <text x="85" y="126" fill="#395570">Tracked files</text>
+  <rect x="238" y="17" width="204" height="74" rx="12" fill="#fff" stroke="#395570" stroke-width="2"/>
+  <text x="340" y="48" font-weight="bold">Your checkout</text>
+  <text x="340" y="76">New test</text>
+  <rect x="238" y="115" width="204" height="74" rx="12" fill="#ddf3ef" stroke="#006e61" stroke-width="2"/>
+  <g fill="#005b50">
+    <text x="340" y="146" font-family="monospace" font-weight="bold">minimal</text>
+    <text x="340" y="174">Queue fix</text>
+  </g>
+  <rect x="532" y="61" width="164" height="84" rx="12" fill="#172f48"/>
+  <g fill="#fff">
+    <text x="614" y="96" font-family="monospace" font-weight="bold">checked</text>
+    <text x="614" y="126">Fix + test</text>
+  </g>
+  <path d="M24 206H696" stroke="#c2cfdd" stroke-width="2"/>
+  <text x="24" y="243" text-anchor="start" font-weight="bold">Diff against your checkout</text>
+  <text x="696" y="243" text-anchor="end" fill="#005b50">Queue fix only</text>
+</svg>

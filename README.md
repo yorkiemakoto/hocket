@@ -1,17 +1,21 @@
 # Hocket
 
 [![CI status on main](https://github.com/yorkiemakoto/hocket/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/yorkiemakoto/hocket/actions/workflows/ci.yml)
+[![DSH plugin status on main](https://github.com/yorkiemakoto/hocket/actions/workflows/dsh.yml/badge.svg?branch=main)](https://github.com/yorkiemakoto/hocket/actions/workflows/dsh.yml)
 [![Python SDK status on main](https://github.com/yorkiemakoto/hocket/actions/workflows/sdk-python.yml/badge.svg?branch=main)](https://github.com/yorkiemakoto/hocket/actions/workflows/sdk-python.yml)
 [![Web SDK status on main](https://github.com/yorkiemakoto/hocket/actions/workflows/sdk-web.yml/badge.svg?branch=main)](https://github.com/yorkiemakoto/hocket/actions/workflows/sdk-web.yml)
 [![Apache License 2.0](https://img.shields.io/badge/license-Apache%202.0-23607e)](LICENSE)
 
 **Hocket runs tasks for trusted coding agents on one host.** A Rust daemon
 queues commands, limits concurrent work and keeps logs after cleanup.
-Each task gets a fresh Git worktree by default. Enable persistent workspaces
-to save a fix, review it after a restart and try alternatives from the
-exact files you approved.
+Each task gets a fresh Git worktree by default. Persistent workspaces keep
+saved revisions available for review and testing across restarts.
 
-[Website](https://yorkiemakoto.github.io/hocket/) · [Quickstart](#quickstart) · [Workspaces](#fork-a-reviewed-fix) · [DSH plugin](plugins/dsh/README.md) · [Python](sdk/python/README.md) · [Web](sdk/web/README.md) · [HTTP API](docs/reference.md#http-api) · [CLI](docs/reference.md#cli) · [Benchmarks](#how-it-compares)
+Keep editing while DeepSeek Harness (DSH) tries two fixes in parallel.
+Use Workspace Merge to test your preferred fix with your latest edits
+before applying it.
+
+[Website](https://yorkiemakoto.github.io/hocket/) · [Quickstart](#quickstart) · [DSH plugin](#deepseek-harness-plugin) · [Workspace Merge](#workspace-merge) · [Fork](#fork-a-reviewed-fix) · [Python](sdk/python/README.md) · [Web](sdk/web/README.md) · [HTTP API](docs/reference.md#http-api) · [CLI](docs/reference.md#cli) · [Benchmarks](#how-it-compares)
 
 - **Between tasks**, a saved revision holds no execution slots. Forking a
   reviewed edit in the 13,244-file Go repository took **9.41 ms median**
@@ -65,21 +69,75 @@ A complete. Stop the daemon with Ctrl-C.
 to see a failing check, a replayed response and a verified patch. This
 eight-repair example runs locally without a benchmark archive.
 
+## DeepSeek Harness plugin
+
+[Install from source](plugins/dsh/README.md#install-from-source) · [简体中文](plugins/dsh/README.zh-CN.md) · [Try the queue example](https://yorkiemakoto.github.io/hocket/dsh/#project)
+
+A full queue still accepts jobs. Compare a one-line fix with a refactor
+in the same DSH conversation, each in its own workspace.
+
+> **Commands run outside the DSH sandbox** as the daemon user. Use a trusted
+> host and review the proposed code and test command before each approval.
+> The plugin can send code excerpts to your model in up to two additional
+> requests. Your provider may charge for them.
+
+Stop the quickstart daemon and [enable workspaces](https://yorkiemakoto.github.io/hocket/dsh/#install).
+Run `dsh web` at your project's Git root with workspace writes and approval
+prompts enabled. Start two trials from one snapshot of the tracked files,
+including unstaged edits.
+
+```text
+/hocket start minimal refactor
+```
+
+Ask the agent to work in those trials.
+
+> Read `queue_limit.py` with `hocket_run` in `minimal`. Use `hocket_parallel`
+> to fix the boundary check in `minimal` and extract a helper in `refactor`.
+> Run `python3 -m unittest` on both. Leave my checkout alone.
+
+Both approaches run in parallel by default. With [`strategy: "adaptive"`](plugins/dsh/README.md#stop-when-one-fix-passes)
+and excerpts from just one file, DSH tries the first approach and skips
+the second if the check passes. A failed check can trigger the alternative.
+[Compare the two strategies on 20 issues](https://yorkiemakoto.github.io/hocket/dsh/#strategy).
+
+Run `/hocket diff minimal` and `/hocket diff refactor` separately in DSH.
+If your checkout is unchanged, review the patch and run the full
+`/hocket apply` line printed by the diff you choose. If you kept editing,
+merge first.
+
+## Workspace Merge
+
+Suppose you added a test locally while `minimal` fixed the queue. Hocket
+uses the starting snapshot as the common ancestor for a three-way merge.
+The daemon needs Git 2.38+. Stage any new test file so Git tracks it,
+then run this in DSH.
+
+```text
+/hocket merge minimal checked
+```
+
+![From the same tracked snapshot, you add a test and the agent fixes the queue in minimal. A clean merge creates checked with both edits. The checkout and minimal stay intact.](docs/images/workspace-merge.svg)
+
+The new trial `checked` contains both edits. Its diff shows only the fix
+because your checkout already has the test. On conflict, Hocket lists the
+affected paths, keeps both inputs intact and creates no merged trial.
+
+1. Ask DSH to run `hocket_run` on `checked` with `verify=true` and
+   `command="python3 -m unittest"`. Approve the check and confirm the new
+   test ran. Earlier tests on `minimal` cannot verify the combined files.
+2. After the check passes, run `/hocket diff checked` yourself. Inspect the
+   patch. To accept it, run the printed `/hocket apply checked REVISION`
+   command with the exact revision ID. Your Git index stays intact.
+3. Check `git diff` and `git status`. Once finished, remove the session's
+   trials with `/hocket drop all`.
+
+If HEAD or tracked files changed again, apply stops. Merge under a fresh
+name and repeat verification and review before applying.
+
+[Walk through a conflict](https://yorkiemakoto.github.io/hocket/workspaces/#conflicts) · [Merge via HTTP or Python](docs/workspaces.md#merge-a-fork) · [Run locally without a model key](https://yorkiemakoto.github.io/hocket/workspaces/#python)
+
 ## Fork a reviewed fix
-
-**Using DeepSeek Harness?** [Install Hocket for DSH](plugins/dsh/README.md)
-([简体中文](plugins/dsh/README.zh-CN.md))
-and enter `/hocket start minimal refactor`. Ask `hocket_parallel` to try
-two fixes from the same tracked edits and run the same test on both.
-Approve the two extra model requests and each host command separately.
-Commands run outside the DSH sandbox. Review the diffs and bring one
-patch back without changing your Git index.
-
-**Kept editing while the agent worked?** Run `/hocket merge minimal checked`.
-Hocket combines the saved fix with your latest tracked files in a separate
-trial. [Retest and review the result](plugins/dsh/README.md#merge-with-your-latest-edits)
-before applying it. If both sides changed the same lines, Hocket reports
-the conflicting files and leaves your checkout alone.
 
 Suppose a reviewer approved revision `r1` and the original agent has already
 saved `r2`. A test can still read `r1`. To try another fix, fork `r1` and
@@ -192,6 +250,8 @@ differs. [See timing boundaries and ten-command results](docs/comparison.md#meas
 
 | I want to… | Start here |
 | --- | --- |
+| Try two fixes in DeepSeek Harness | [DSH plugin](plugins/dsh/README.md) · [简体中文](plugins/dsh/README.zh-CN.md) · [Parallel and adaptive trials](https://yorkiemakoto.github.io/hocket/dsh/#strategy) |
+| Bring a fix into a checkout I kept editing | [Workspace Merge](https://yorkiemakoto.github.io/hocket/workspaces/) · [DSH commands](plugins/dsh/README.md#merge-with-your-latest-edits) · [Flask case study](https://yorkiemakoto.github.io/hocket/workspaces/#flask) |
 | Save, test or fork a reviewed change | [Workspace guide](docs/workspaces.md) · [Python example](sdk/python/examples/workspace.py) · [Storage limits](docs/workspaces.md#storage-limits) |
 | Size execution slots and monitor backlog | [Tuning guide](docs/repair-sessions.md#choose-a-slot-count) · [Metrics](docs/reference.md#metrics) |
 | Watch or cancel a task in the browser | [Web example](sdk/web/README.md#run-the-browser-example) |
