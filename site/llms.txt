@@ -4,6 +4,16 @@
 
 The daemon runs commands as its user. Keep it on loopback with trusted clients and code. Hocket does not provide authentication, a sandbox or hard CPU and memory limits. Clients own agent sessions and real model calls. The daemon's optional model step is a mock wait.
 
+## DeepSeek Harness and persistent workspaces
+
+The DSH plugin lets DeepSeek Harness try two fixes from one tracked snapshot. Hocket runs approved commands outside the DSH sandbox. Model requests can incur fees. Workspace Merge combines a saved trial with current tracked edits in a new workspace. Conflicts leave both inputs intact. DSH requires fresh verification, human diff review and explicit apply for a merged trial.
+
+- [Hocket for DeepSeek Harness]({{base}}dsh/) covers installation, a failing Python test, parallel and adaptive trials, review and cleanup.
+- [中文插件指南]({{repo}}/blob/main/plugins/dsh/README.zh-CN.md)
+- [Workspace Merge in DSH]({{base}}workspaces/#merge) walks through adding a local test, retesting a combined revision and resolving conflicts.
+- [Fork and merge with Python]({{base}}workspaces/#python) runs locally without a model key.
+- [Workspace API and storage limits]({{docs}}workspaces.md) explains revision IDs, quotas, expiry and recovery.
+
 ## Guides
 
 - [Overview and common questions]({{base}}): architecture, scope and quickstart
@@ -19,6 +29,8 @@ The daemon runs commands as its user. Keep it on loopback with trusted clients a
 
 ## Measurement sources
 
+- [DSH parallel and adaptive trial]({{base}}dsh/#strategy) compares two strategies with DeepSeek Flash on 20 public issues, once per issue per mode, with selected excerpts, tests and scripted approvals.
+- [Flask #5010 merge replay]({{base}}workspaces/#flask) used a saved patch and a local edit with no model calls.
 - [64-session benchmark]({{base}}benchmarks/): single-host offline replay with scripted edits and independent tests. Each configuration ran once for a ten-second arrival window. The results do not establish sustained capacity.
 - [Explore all 20 runs]({{base}}benchmarks/#runs): per-run Git latency, progress, failures, machine time and illustrative host cost for 8, 32 or 64 sessions
 - [Methods and exact builds]({{docs}}repair-sessions.md): the candidate used d9b36ed plus the #39 worktree changes. The measured SDK predates #36.

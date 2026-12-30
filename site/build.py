@@ -18,13 +18,23 @@ DOCS = REPO + "/blob/main/docs/"
 PAGES = {
     "": (
         "home", "Hocket — Single-host execution kernel for coding agents",
-        "Run trusted coding agent tasks in separate Git worktrees on one host. "
-        "Share CPU and I/O slots, follow task status and keep command logs with Hocket.",
+        "Run trusted coding agents on one host. Share CPU and I/O slots, try two fixes in "
+        "DeepSeek Harness and use Workspace Merge to test a patch with your latest edits.",
     ),
     "docs/": (
         "docs", "Run your first coding agent task | Hocket documentation",
         "Build Hocket on Linux or macOS, start hocketd and run a Git task. "
         "Learn how to read logs, use the Python and Web SDKs and tune execution slots.",
+    ),
+    "dsh/": (
+        "dsh", "Hocket for DeepSeek Harness (DSH) — Try two fixes in parallel",
+        "Install the Hocket plugin for DeepSeek Harness. Run two fixes from the same local files, "
+        "choose parallel or adaptive trials and review the tested patch before applying it.",
+    ),
+    "workspaces/": (
+        "workspaces", "Workspace Merge — Test an agent fix with your latest edits | Hocket",
+        "Merge a saved trial with your latest tracked edits in a new Hocket workspace. "
+        "Handle conflicts, retest and review in DSH, or use Python and the HTTP API.",
     ),
     "examples/": (
         "examples", "Repair a Python bug in two Git worktrees | Hocket examples",
@@ -154,7 +164,7 @@ def schema(page, title, description, url):
         data.update({"@type": "SoftwareSourceCode", "name": "Hocket", "codeRepository": REPO,
                      "programmingLanguage": "Rust", "license": "https://www.apache.org/licenses/LICENSE-2.0",
                      "runtimePlatform": ["Linux", "macOS"]})
-    elif page in {"docs", "examples", "operations"}:
+    elif page in {"docs", "dsh", "workspaces", "examples", "operations"}:
         data.update({"@type": "TechArticle", "about": {"@type": "SoftwareSourceCode", "url": BASE, "name": "Hocket"}})
     else:
         data.update({"@type": "Dataset", "citation": DOCS + "repair-sessions.md", "distribution": [
@@ -218,11 +228,13 @@ def build():
         digest = hashlib.sha256((OUT / "assets" / filename).read_bytes()).hexdigest()
         versions["assets/" + filename] = "assets/" + filename + "?v=" + digest[:10]
     pages = {}
-    partials = dict(setup=render("setup.html"), diff=render("diff.html"), **results())
+    partials = dict(setup=render("setup.html"), diff=render("diff.html"),
+                    merge_demo=render("merge-demo.html"), **results())
     for path, (name, title, description) in PAGES.items():
         root = "../" if path else "./"
         nav = []
-        for dest, label in [("", "Overview"), ("docs/", "Docs"), ("examples/", "Examples"),
+        for dest, label in [("", "Overview"), ("docs/", "Docs"), ("dsh/", "DSH plugin"),
+                            ("workspaces/", "Workspaces"), ("examples/", "Examples"),
                             ("operations/", "Operations"), ("benchmarks/", "Benchmarks")]:
             active = ' aria-current="page"' if dest == path else ""
             nav.append(f'<a href="{root}{dest}"{active}>{label}</a>')

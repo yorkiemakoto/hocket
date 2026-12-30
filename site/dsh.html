@@ -1,0 +1,129 @@
+<div class="wrap subpage">
+  <div class="eyebrow">DSH plugin · Parallel trials</div>
+  <h1>Hocket for <em>DeepSeek Harness</em></h1>
+  <p class="lead">Keep your DSH conversation open and try two fixes from the same files. Each trial keeps its own revisions. Compare the tests and patches in DSH, then bring one fix back to your checkout.</p>
+  <div class="columns">
+    <aside aria-label="Plugin guide">
+      <a href="#install">Install the plugin</a>
+      <a href="#project">Set up a failing test</a>
+      <a href="#parallel">Try two fixes</a>
+      <a href="#strategy">Parallel or adaptive?</a>
+      <a href="#review">Review and apply</a>
+      <a href="#cleanup">Resume or clean up</a>
+      <a href="{{root}}workspaces/">Workspace Merge {{icon:arrow}}</a>
+      <a href="{{repo}}/blob/main/plugins/dsh/README.zh-CN.md" lang="zh-CN">简体中文指南 {{icon:out}}</a>
+    </aside>
+    <div class="article">
+      <section id="install">
+        <h2>Install in your DSH Web profile</h2>
+        <p>Use a trusted Linux or macOS machine with the DeepSeek Harness CLI, Git 2.38+, stable Rust, a C compiler, Node.js 22+, npm and pnpm. The example also needs Python 3. See the <a href="{{repo}}/blob/main/plugins/dsh/README.md#install-from-source">plugin requirements</a> or the <a href="{{repo}}/blob/main/plugins/dsh/README.zh-CN.md" lang="zh-CN">简体中文指南</a>.</p>
+        <p><strong>Hocket runs commands outside the DSH sandbox.</strong> Anyone who can reach the daemon can run commands as its user. Keep it on loopback. Review scripts, proposed code and tests before each one-time approval.</p>
+        <div class="codebox">
+          <div class="bar">{{icon:terminal}} Terminal 1 · Build and link</div>
+          <pre><code>git clone https://github.com/yorkiemakoto/hocket.git
+cd hocket
+cargo build --locked -p hocketd
+npm ci --ignore-scripts --prefix plugins/dsh
+dsh web --dump-config &gt; /dev/null
+dsh plugin --profile web add ./plugins/dsh
+dsh web --dump-config | grep dsh-hocket</code></pre>
+        </div>
+        <p>Look for <code>dsh-hocket</code>. Stop any quickstart daemon on port 8787. From the same directory, start a workspace-enabled daemon and leave it running. Keep its private data outside your project.</p>
+        <div class="codebox">
+          <div class="bar">{{icon:terminal}} Terminal 1 · Start hocketd</div>
+          <pre><code>umask 077
+data="$HOME/.local/share/hocket-dsh"
+mkdir -p "$data"
+./target/debug/hocketd --addr 127.0.0.1:8787 \
+  --database "$data/tasks.db" \
+  --workspaces-root "$data/spaces" \
+  --worktrees-root "$data/trees" \
+  --outputs-root "$data/outputs"</code></pre>
+        </div>
+        <p class="note">If you choose another port, set <code>HOCKET_DSH_PORT</code> to match when starting DSH. Back up the database and workspace directory together before <a href="{{docs}}workspaces.md#upgrades-and-recovery">upgrading an existing store</a>.</p>
+      </section>
+      <section id="project">
+        <h2>Start with a failing test</h2>
+        <p>Here’s a small Git project you can throw away. A queue at capacity still accepts a job. The first test should fail. For a walkthrough without a model key, try the <a href="{{root}}workspaces/#python">Python example</a>.</p>
+        <div class="codebox">
+          <div class="bar">{{icon:terminal}} Terminal 2 · Create the project</div>
+          <pre><code>repo=$(mktemp -d)
+cd "$repo"
+git init -q
+cat &gt; queue_limit.py &lt;&lt;'PY'
+def has_room(used, limit):
+    return used &lt;= limit
+PY
+cat &gt; test_queue.py &lt;&lt;'PY'
+import unittest
+from queue_limit import has_room
+
+class QueueTest(unittest.TestCase):
+    def test_full(self):
+        self.assertFalse(has_room(3, 3))
+PY
+git add queue_limit.py test_queue.py
+git -c user.name=Demo -c user.email=demo@example.org \
+  commit --no-gpg-sign -qm "Reproduce full queue bug"
+python3 -B -m unittest</code></pre>
+        </div>
+        <p>Run <code>dsh web</code> in this directory. Open a local session with a configured model, workspace writes and approval prompts enabled. In your own project, start at a Git root with a commit.</p>
+      </section>
+      <section id="parallel">
+        <h2>Try two fixes in parallel</h2>
+        <p>Pause edits during capture. Enter this slash command in DSH to take one snapshot and fork two trials.</p>
+        <div class="codebox">
+          <div class="bar">DSH · Slash command</div>
+          <pre><code>/hocket start minimal refactor</code></pre>
+        </div>
+        <p>Hocket reads the on-disk contents of tracked files, including staged additions and unstaged edits. Untracked files stay out. Sparse entries, symlinks and submodules are unsupported. Once capture finishes, you can keep editing locally.</p>
+        <p>Send this as a chat message. Ask for the Hocket tools explicitly. DSH’s usual file and shell tools still work in your original checkout.</p>
+        <div class="codebox">
+          <div class="bar">DSH · Message to the agent</div>
+          <pre><code>Read queue_limit.py with hocket_run in minimal.
+Use hocket_parallel once to fix the full queue bug.
+In minimal, make the smallest boundary change.
+In refactor, introduce a helper for remaining capacity.
+Keep the tests unchanged. Test both with python3 -m unittest.
+Show both results and diffs. Leave my checkout alone.</code></pre>
+        </div>
+        <p>Check the excerpts, approaches and test command. Approval can send up to two extra paid requests to your DSH model. Keep secrets out of excerpts, commands and logs. Each save and each test requires a separate approval. A failing test leaves the patch available for inspection.</p>
+      </section>
+      <section id="strategy">
+        <h2>When should the second trial start?</h2>
+        <p>Choose <code>strategy: "both"</code> (the default) to compare two answers. For one working fix, ask for <code>strategy: "adaptive"</code>. With excerpts from one file, it tries the first approach and stops on a pass. A failed check or unusable proposal can trigger a different approach from the original files.</p>
+        <p>With multiple files, adaptive starts both by default. Set <code>concurrency: 1</code> to try one first regardless of file count. A skipped or duplicate trial does not count as a pass.</p>
+        <div class="scroll" tabindex="0" role="region" aria-label="DeepSeek Flash trial results">
+          <table>
+            <thead><tr><th>Strategy</th><th>Issues passed</th><th>Requests</th><th>Median time</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">Both</th><td>14 / 20</td><td>40</td><td>3.11 s</td></tr>
+              <tr><th scope="row">Adaptive</th><td>13 / 20</td><td>31</td><td>3.31 s</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="note">We ran DeepSeek Flash once per strategy on each of 20 Flask, pytest and xarray issues. We supplied code excerpts, scripted approvals and chose the tests. Times include workspace creation. Adaptive used 11.7% fewer tokens. Cache hits differed and fees did not fall. <a href="{{repo}}/blob/main/plugins/dsh/README.md#trade-offs-in-a-20-issue-trial">Read the limitations and a missed regression</a>.</p>
+      </section>
+      <section id="review">
+        <h2>Review the patch you want</h2>
+        <p>Wait for both results. Enter each command separately. Only your own <code>/hocket diff</code> records the review. Check the test output and look for changes outside the intended fix.</p>
+        <div class="codebox">
+          <div class="bar">DSH · First trial</div>
+          <pre><code>/hocket diff minimal</code></pre>
+        </div>
+        <div class="codebox">
+          <div class="bar">DSH · Second trial</div>
+          <pre><code>/hocket diff refactor</code></pre>
+        </div>
+        <p><strong>Still editing?</strong> Before applying, <a href="{{root}}workspaces/#merge">add a second test and merge the fix</a>. DSH checks your current HEAD and tracked files. A change since capture blocks direct apply.</p>
+        <p>If the checkout is unchanged and the patch looks right, pause local writers and copy the full <code>/hocket apply</code> command printed by your chosen diff. It names the reviewed revision. Inspect <code>git diff</code> and <code>git status</code> afterward. Your branch and staging area stay unchanged.</p>
+      </section>
+      <section id="cleanup">
+        <h2>Resume or clean up</h2>
+        <p>Resume the same DSH session in the same project with the same daemon data. Use <code>/hocket list</code> to see revisions. To try another edit without changing <code>minimal</code>, run <code>/hocket fork minimal variant</code>. Workspaces expire after 24 hours by default.</p>
+        <p>Once you have finished with every trial in this session, run <code>/hocket drop all</code>. Task records and logs remain. To unlink the plugin, run <code>dsh plugin --profile web remove dsh-hocket</code> in a terminal.</p>
+        <a href="{{repo}}/blob/main/plugins/dsh/README.md#commands">All commands and tool options {{icon:out}}</a>
+      </section>
+    </div>
+  </div>
+</div>

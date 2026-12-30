@@ -1,0 +1,133 @@
+<div class="wrap subpage">
+  <div class="eyebrow">Persistent workspaces · Fork and merge</div>
+  <h1>Workspace <em>Merge</em></h1>
+  <p class="lead">Keep working while an agent tries a fix. Hocket combines a saved revision with your latest edits in a new workspace. Both inputs stay intact, so you can test the combination before you touch your checkout.</p>
+  <div class="columns">
+    <aside aria-label="Workspace guide">
+      <a href="#inputs">Three inputs</a>
+      <a href="#merge">Merge in DSH</a>
+      <a href="#verify">Retest and review</a>
+      <a href="#conflicts">Resolve a conflict</a>
+      <a href="#flask">Flask case study</a>
+      <a href="#python">Run with Python</a>
+      <a href="#api">HTTP and SDK</a>
+      <a href="{{root}}dsh/">Install the DSH plugin {{icon:arrow}}</a>
+    </aside>
+    <div class="article">
+      <section id="inputs">
+        <h2>Three inputs, one new workspace</h2>
+        <p>A workspace keeps immutable file revisions between tasks without holding execution slots. A fork lets another trial start at a saved revision and change its own files independently.</p>
+        <p>In DeepSeek Harness, <code>/hocket start</code> captures the common starting files. The trial changes <code>return used &lt;= limit</code> to reject a full queue. You change the project locally. Switch between two edits to see how a three-way merge combines the starting files, the trial and your current tracked files.</p>
+        {{merge_demo}}
+        <p>The result has its own ID. The diff compares it to your latest tracked files, so you can review just the changes the agent would bring back.</p>
+      </section>
+      <section id="merge">
+        <h2>Merge a fix with a new local test</h2>
+        <p>Continue the <a href="{{root}}dsh/#project">DSH queue example</a> before applying or dropping the trials. Use the saved <code>minimal</code> fix. In your editor, append these lines inside <code>QueueTest</code> in the original <code>test_queue.py</code> and save.</p>
+        <div class="codebox">
+          <div class="bar">test_queue.py · Inside QueueTest</div>
+          <pre><code>    def test_one_slot_left(self):
+        assert has_room(2, 3)</code></pre>
+        </div>
+        <p>DSH reads tracked files from disk. If you add a new file, stage it first so Git tracks it. Pause other writers during capture. In the same DSH session, merge the trial into a fresh one called <code>checked</code>.</p>
+        <div class="codebox">
+          <div class="bar">DSH · Slash command</div>
+          <pre><code>/hocket merge minimal checked</code></pre>
+        </div>
+        <p>Inspect <code>/hocket diff checked</code>. Expect a change to <code>queue_limit.py</code>. The new test already belongs to your local snapshot. At this point DSH asks for verification and withholds the apply command.</p>
+        <p class="note">Use Git 2.38+ on the daemon host. Allow room for two more workspaces during merge. Hocket removes the temporary snapshot afterward. The result counts toward the eight-trial limit in this DSH session.</p>
+      </section>
+      <section id="verify">
+        <h2>Test the exact revision you’ll review</h2>
+        <p>Send this as a message to the agent. Review the command and the code it will execute before granting one-time approval. Commands run as the daemon user outside the DSH sandbox.</p>
+        <div class="codebox">
+          <div class="bar">DSH · Message to the agent</div>
+          <pre><code>Use hocket_run on trial checked with verify=true
+and command "python3 -m unittest". Discard test writes.
+Show the test count, output and task ID.</code></pre>
+        </div>
+        <p>Look for two tests and <code>OK</code>. A zero exit records the task ID but cannot tell you whether the tests covered the change. An earlier run on <code>minimal</code> cannot verify <code>checked</code>.</p>
+        <div class="codebox">
+          <div class="bar">DSH · Review after verification</div>
+          <pre><code>/hocket diff checked</code></pre>
+        </div>
+        <p>Read the patch yourself. To accept it, pause local writers and copy the full <code>/hocket apply checked REVISION</code> line printed by the diff. The revision ID ties the write to your review. The plugin updates the working tree and leaves your branch and index intact.</p>
+        <div class="codebox">
+          <div class="bar">{{icon:terminal}} In the original project</div>
+          <pre><code>git status --short
+git diff
+python3 -B -m unittest</code></pre>
+        </div>
+        <p>When finished, use <code>/hocket drop checked</code> to retire just the merged trial or <code>/hocket drop all</code> to remove this session’s group.</p>
+      </section>
+      <section id="conflicts">
+        <h2>If the merge or apply stops</h2>
+        <dl class="signals">
+          <dt>Both edits touch the same lines</dt>
+          <dd>On conflict Hocket lists paths and publishes no workspace. Your files stay free of conflict markers. Run <code>/hocket fork minimal revised</code>, ask DSH to adjust and save the fix in <code>revised</code>, then merge that trial under a fresh name.</dd>
+          <dt>HEAD or tracked files changed after merge</dt>
+          <dd>Apply stops. Capture the latest state with <code>/hocket merge minimal next</code>, verify <code>next</code> and review its new diff. A new save or an approved recheck also requires fresh review.</dd>
+          <dt>An untracked file is in the way, or a patch is incomplete</dt>
+          <dd>Preserve the local file first. Split large edits into smaller changes. The daemon caps diffs at 1 MiB. Binary notices cannot reproduce the saved tree. Inspect your files manually if a disk error interrupts the final write.</dd>
+        </dl>
+      </section>
+      <section id="flask">
+        <h2>What happened on Flask #5010?</h2>
+        <p>We replayed a saved fix against Flask at <code>7ee9ceb</code>. The upstream regression test failed before the fix. While the trial was open, we edited a different section of the same <code>blueprints.py</code> and added a test for a valid name.</p>
+        <table>
+          <thead><tr><th>Step</th><th>Outcome</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Before the fix</th><td>7 passed, 1 failed</td></tr>
+            <tr><th scope="row">Direct apply after edits</th><td>Blocked</td></tr>
+            <tr><th scope="row">Merged trial</th><td>9 passed</td></tr>
+            <tr><th scope="row">Checkout after apply</th><td>9 passed</td></tr>
+          </tbody>
+        </table>
+        <p>The index stayed byte-for-byte identical. The local edit and untracked file survived. This <a href="{{repo}}/pull/50">offline replay</a> used Python 3.9.6, pytest 7.4.4, scripted approvals and a local daemon. It made no model calls.</p>
+      </section>
+      <section id="python">
+        <h2>Run a merge without a model key</h2>
+        <p>Use the Python SDK directly on a trusted host with <a href="{{root}}docs/#install">the build prerequisites</a>, Git 2.38+ and Python 3.11+. The daemon needs Git and Python 3 on its command path. Make sure port 8787 is free, then run these commands from the Hocket repository root.</p>
+        <div class="codebox">
+          <div class="bar">{{icon:terminal}} Terminal 1 · Local daemon</div>
+          <pre><code>cargo build --locked -p hocketd
+umask 077
+data=$(mktemp -d)
+echo "$data"
+./target/debug/hocketd --addr 127.0.0.1:8787 \
+  --database "$data/tasks.db" \
+  --workspaces-root "$data/spaces" \
+  --worktrees-root "$data/trees" \
+  --outputs-root "$data/outputs"</code></pre>
+        </div>
+        <div class="codebox">
+          <div class="bar">{{icon:terminal}} Terminal 2 · From the Hocket root</div>
+          <pre><code>env_dir=$(mktemp -d)
+python3 -m venv "$env_dir"
+. "$env_dir/bin/activate"
+python -m pip install ./sdk/python
+python sdk/python/examples/workspace.py</code></pre>
+        </div>
+        <p>The <a href="{{repo}}/blob/main/sdk/python/examples/workspace.py">example</a> imports a disposable repository, saves a fix, forks it, adds a parent test and checks the merged files. Look for <code>Verified merged tree</code>. It deletes all three workspaces. Stop the daemon with Ctrl+C. The printed directory still holds logs and the database.</p>
+      </section>
+      <section id="api">
+        <h2>Choose the merge base explicitly</h2>
+        <p>Send <code>POST /v1/workspaces/{id}/merge</code> with the source <code>revision</code>, destination <code>onto_id</code> and <code>onto_revision</code>. To bring over only edits made after a fork, include the source’s initial fork revision as <code>base_revision</code>. Omitting it includes cumulative changes since the source’s pinned import.</p>
+        <div class="codebox">
+          <div class="bar">Python · From the example above</div>
+          <pre><code>result = await client.merge_workspace(
+    child["id"],
+    alternative["workspace"]["saved"]["revision"],
+    base_revision=child["head"],
+    onto_id=wid,
+    onto_revision=latest["workspace"]["saved"]["revision"],
+)
+merged = result["workspace"]
+print(await client.get_workspace_diff(merged["id"], merged["head"]))</code></pre>
+        </div>
+        <p>A clean merge returns <code>201</code> with <code>workspace</code> and <code>tree</code>. Submit a separate task on the returned head to test it. The client controls review and application. A conflict returns <code>409 workspace_conflict</code> with up to 20 paths. Avoid automatic retries because each success creates another workspace.</p>
+        <a href="{{docs}}workspaces.md#merge-a-fork">Workspace API, quotas and recovery {{icon:out}}</a>
+      </section>
+    </div>
+  </div>
+</div>

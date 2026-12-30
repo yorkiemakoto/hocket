@@ -51,7 +51,7 @@ a:hover, button:hover, summary:hover { color: var(--verm) }
 .top { height: 84px; gap: 36px; border-bottom: 1px solid var(--ink); font-size: 15px; font-weight: 490 }
 .brand { font: 400 29px/1 var(--serif); letter-spacing: -.055em; gap: 9px; margin-right: auto }
 .brand img { width: 29px; height: 32px }
-nav { gap: 36px }
+nav { gap: clamp(20px, 2.3vw, 36px) }
 nav [aria-current] { text-underline-offset: 6px; text-decoration: underline; text-decoration-color: var(--verm) }
 .github { gap: 8px; border-left: 1px solid var(--rule); padding-left: 33px }
 .github .icon { height: 15px; width: 15px; margin-left: -4px }
@@ -177,7 +177,30 @@ th:first-child { text-align: left; padding-left: 0 }
 thead th { color: var(--muted); font-size: 14px; font-weight: 550; border-color: var(--ink) }
 
 /* Worked examples and the handbook index. */
-#performance, #faq { border-top: 1px solid var(--rule) }
+#trials, #performance, #faq { border-top: 1px solid var(--rule) }
+#trials .more + .more { margin-top: 12px }
+.merge-demo { align-self: center; border-block: 1px solid var(--ink); padding-block: 21px; font-size: 15px }
+.merge-demo figcaption { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; font: italic 20px var(--serif) }
+.merge-demo figcaption span { font: 14px var(--code); color: var(--muted) }
+.edit-choice { display: flex; flex-wrap: wrap; gap: 4px 24px; margin-top: 16px }
+.edit-choice label { display: flex; align-items: center; gap: 7px; font-size: 14px; cursor: pointer; min-height: 32px }
+.edit-choice input { accent-color: var(--verm); margin: 0 }
+.merge-staff { display: grid; grid-template-columns: min(16%, 80px) 1fr min(16%, 80px); align-items: center; position: relative; margin: 12px 0 20px }
+.merge-staff svg { width: 100%; height: 128px }
+.parts-written { display: grid; gap: 16px }
+.parts-written > div { display: flex; align-items: center; justify-content: center; gap: 12px; min-height: 48px }
+.parts-written > div::before {
+  content: ""; position: absolute; inset-inline: 0; height: 33px; z-index: -1;
+  background: repeating-linear-gradient(to bottom, #dfdacf, #dfdacf 1px, transparent 1px, transparent 8px);
+}
+.parts-written b, .parts-written code { background: var(--paper); padding: 3px 6px }
+.parts-written b { font: italic 20px var(--serif) }
+.parts-written code { font-size: clamp(14px, 1.25vw, 17px) }
+.merge-demo [aria-live] { color: var(--muted); text-wrap: pretty }
+.merge-demo h3 { color: var(--ink); margin: 0 0 6px }
+.merge-demo .conflict h3 { color: var(--verm) }
+.merge-demo:has([value="line"]:checked) .clean,
+.merge-demo:not(:has([value="line"]:checked)) .conflict { display: none }
 .patch { align-self: center; border-block: 1px solid var(--ink); padding: 16px 0 }
 .patch figcaption { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font: italic 20px var(--serif) }
 .patch figcaption span { color: var(--muted); font: 14px var(--code) }
@@ -230,17 +253,27 @@ thead th { color: var(--muted); font-size: 14px; font-weight: 550; border-color:
 aside a:has(.icon) { color: var(--verm) }
 aside .icon { width: 15px; margin-left: 2px }
 
-@media (max-width: 1080px) {
+@media (max-width: 1160px) {
   .wrap { width: 89% }
   .split { grid-template-columns: 39% 56%; gap: 5% }
   .actions { gap: 20px }
   .intro h1 { font-size: 11.3vw }
-  .top, nav { gap: 22px }
-  .github { padding-left: 20px }
+  .top, nav { gap: 18px; font-size: 14px }
+  .github { padding-left: 16px }
+  .bottom { gap: 18px }
+}
+@media (max-width: 960px) {
+  .top { height: auto; min-height: 66px; flex-wrap: wrap; gap: 0 16px }
+  .brand { font-size: 25px; gap: 7px }
+  .brand img { width: 24px }
+  .github { margin-left: auto; font-size: 14px; padding: 0; border: 0 }
+  .toggle:not([hidden]) { display: block }
+  nav { order: 1; width: 100%; display: grid; grid-template-columns: repeat(4, 1fr); gap: 0 14px; padding-bottom: 14px; font-size: 15px }
+  nav a { padding-block: 10px; border-top: 1px solid var(--rule) }
+  .collapsed { display: none }
+  .bottom .brand { width: 100% }
 }
 @media (max-width: 900px) {
-  .top { height: 74px; font-size: 14px }
-  .brand { font-size: 25px; gap: 7px }
   .start { font-size: 15px; padding: 11px 16px; gap: 12px }
   .intro p { font-size: 17px }
   .text-link { font-size: 14px }
@@ -250,21 +283,21 @@ aside .icon { width: 15px; margin-left: 2px }
 }
 @media (max-width: 760px) {
   .wrap { width: min(89%, 558px) }
-  .top { height: auto; min-height: 66px; flex-wrap: wrap; gap: 0 16px }
-  .brand img { width: 24px }
-  .github { margin-left: auto; font-size: 14px; padding: 0; border: 0 }
-  .toggle:not([hidden]) { display: block; margin-right: -6px }
-  nav { order: 1; width: 100%; display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; padding-bottom: 14px; font-size: 15px }
-  nav a { padding-block: 10px; border-top: 1px solid var(--rule) }
+  nav { grid-template-columns: 1fr 1fr }
   .chapters a { grid-template-columns: 30px 1fr auto; gap: 8px }
   .chapters span { font-size: 23px }
   .chapters small { grid-column: 2 }
   .chapters .icon { grid-column: 3; grid-row: 1 }
   .patch figcaption { font-size: 17px }
   .patch figcaption span { font-size: 12px }
+  .merge-demo figcaption { font-size: 17px }
+  .merge-demo figcaption span { font-size: 12px }
+  .edit-choice { column-gap: 14px }
+  .parts-written > div { flex-direction: column; gap: 0 }
+  .parts-written b { font-size: 17px }
+  .parts-written code { font-size: 13px }
   .faders output { font-size: 20px }
   .runs summary { min-height: 24px }
-  .collapsed { display: none }
   .overture { grid-template-columns: 100%; gap: 30px; padding-block: 40px }
   .intro h1 { font-size: clamp(76px, 23vw, 119px) }
   .intro p { font-size: 18px; margin-block: 14px 22px }
@@ -287,8 +320,6 @@ aside .icon { width: 15px; margin-left: 2px }
   .bar { font-size: 13px; padding-inline: 10px; gap: 5px }
   pre { font-size: 14px; padding: 14px }
   summary { font-size: 16px }
-  .bottom { gap: 18px }
-  .bottom .brand { width: 100% }
   .columns { display: block; margin-top: 30px; padding-top: 20px }
   aside { display: flex; position: static; flex-wrap: wrap; gap: 6px 18px; margin-bottom: 36px }
   aside a { padding: 2px 0; border: none; color: var(--verm); font-size: 14px }

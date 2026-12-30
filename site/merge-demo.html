@@ -1,0 +1,39 @@
+<figure class="merge-demo">
+  <figcaption>One bug, two edits <span>queue_limit.py</span></figcaption>
+  <div class="edit-choice" role="group" aria-label="Choose a local edit for this example">
+    <label><input type="radio" name="edit" value="test" checked> Add a test</label>
+    <label><input type="radio" name="edit" value="line"> Edit the same line</label>
+  </div>
+  <div class="merge-staff">
+    <svg viewBox="0 0 80 128" preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <g id="fork-notes" fill="currentColor">
+          <path d="M13 64Q26 31 71 32Q30 25 13 64Z" stroke="currentColor"/>
+          <path class="red" d="M13 64Q26 97 71 96Q30 103 13 64Z" fill="currentColor" stroke="currentColor"/>
+          <ellipse cx="12" cy="64" rx="9" ry="6" transform="rotate(-23 12 64)"/>
+        </g>
+        <g id="voices">
+          <ellipse cx="71" cy="32" rx="8" ry="5" transform="rotate(-23 71 32)" fill="currentColor"/>
+          <ellipse class="red" cx="71" cy="96" rx="8" ry="5" transform="rotate(-23 71 96)" fill="currentColor"/>
+        </g>
+      </defs>
+      <use href="#fork-notes"/>
+      <use href="#voices"/>
+    </svg>
+    <div class="parts-written">
+      <div><b>You</b> <code class="clean">assert has_room(2, 3)</code><code class="conflict">return limit &gt; used</code></div>
+      <div class="red"><b>Trial</b> <code>return used &lt; limit</code></div>
+    </div>
+    <svg viewBox="0 0 80 128" preserveAspectRatio="none" aria-hidden="true">
+      <g transform="translate(80 0) scale(-1 1)">
+        <use href="#voices"/>
+        <use class="clean" href="#fork-notes"/>
+        <path class="conflict" d="M46 54l20 20m0-20L46 74" fill="none" stroke="currentColor" stroke-width="3"/>
+      </g>
+    </svg>
+  </div>
+  <div aria-live="polite" aria-atomic="true">
+    <div class="clean"><h3>Ready to test</h3>The new trial contains both edits. Its diff shows only the fix because your checkout already has the test.</div>
+    <div class="conflict"><h3>Conflict in queue_limit.py</h3>Both edits replace the same return statement. Hocket keeps both inputs and creates no merged trial.</div>
+  </div>
+</figure>
