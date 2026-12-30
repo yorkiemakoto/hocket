@@ -20,7 +20,8 @@ use crate::model::{now_ms, LeaseSummary, Task, TaskId, TaskSpec, TaskState};
 use crate::singleflight::{self, Singleflight};
 use crate::state::TaskStore;
 use crate::workspace::{
-    Baseline, Binding, Staged, Store, Workspace, WorkspaceConfig, WorkspaceTask,
+    Baseline, Binding, MergedWorkspace, Staged, Store, Workspace, WorkspaceConfig, WorkspaceMerge,
+    WorkspaceTask,
 };
 use crate::worktree::WorktreeBackend;
 
@@ -560,6 +561,12 @@ impl TaskScheduler {
     pub fn fork_workspace(&self, id: &str, revision: &str) -> Result<Workspace> {
         let (store, db) = self.workspace_store()?;
         store.fork(db, id, revision)
+    }
+
+    /// Merge two retained snapshots into an independent, reviewable workspace.
+    pub fn merge_workspace(&self, id: &str, spec: &WorkspaceMerge) -> Result<MergedWorkspace> {
+        let (store, db) = self.workspace_store()?;
+        store.merge(db, id, spec)
     }
 
     pub fn workspace(&self, id: &str) -> Result<Workspace> {

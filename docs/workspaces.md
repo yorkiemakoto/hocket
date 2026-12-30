@@ -1,6 +1,6 @@
 # Persistent workspaces
 
-[Try it locally](#try-it-locally) · [API](#client-contract) · [Fork](#fork-a-retained-revision) · [Storage limits](#storage-limits) · [Upgrade](#upgrades-and-recovery) · [Measurements](#measured-overhead)
+[Try it locally](#try-it-locally) · [API](#client-contract) · [Fork](#fork-a-retained-revision) · [Merge](#merge-a-fork) · [Storage limits](#storage-limits) · [Upgrade](#upgrades-and-recovery) · [Measurements](#measured-overhead)
 
 ## Save a fix and test it after a restart
 
@@ -16,6 +16,7 @@ branch moved, another save succeeded or the source disappeared.
 | Retest the approved files | Submit that revision with `save=false` | The task's writes are discarded |
 | Continue the same fix | Submit the current head with `save=true` | Success advances this workspace's head |
 | Try another fix from an older revision | Fork the reviewed revision, then save in the child | The parent keeps its current head |
+| Bring a fix forward after another edit | Merge the fix onto a selected revision | A new workspace on success. Both inputs stay intact |
 
 > **Upgrading an existing daemon?** Back up the database and workspace
 > directory together before enabling [schema 4](#upgrades-and-recovery).
@@ -53,8 +54,10 @@ python sdk/python/examples/workspace.py
 The [example](../sdk/python/examples/workspace.py) imports a temporary repository,
 removes the source, fixes a boundary condition, deletes an obsolete file and
 adds a test. It prints the diff, checks the result in a second task, then
-forks the reviewed revision to try another edit. Look for `Verified revision`
-and `Forked workspace`. The example deletes both workspaces on exit.
+forks the reviewed revision to try another edit. It adds a test to the
+parent and verifies the merged files in a third workspace. Look for
+`Verified merged tree`. The example deletes all three workspaces on exit.
+Merge needs Git 2.38 or newer on the daemon host.
 Stop the daemon with Ctrl-C. The printed data directory still contains
 the database and logs. To test recovery across a restart with a changed
 source branch, run the integration test.
@@ -72,6 +75,7 @@ The daemon returns `501` for workspace operations when the feature is off.
 | --- | --- |
 | `POST /workspaces` with `{"repo":"/path/to/repo","base_ref":"HEAD"}` | `201` with `id`, pinned commit `base`, initial revision `head`, `expires_at_ms` and `retained_bytes`. Use a local path visible to the daemon. |
 | `POST /workspaces/{id}/fork` with `{"revision":"<retained revision ID>"}` | `201` with a new workspace at the selected tree. Use its new `id` and `head` together. |
+| `POST /workspaces/{id}/merge` | [Three-way merge](#merge-a-fork) from the source `id` onto a destination revision. `201` returns `workspace` and the merged Git `tree`. Conflicts return `409`. |
 | `POST /workspaces/{id}/tasks` | `202` with the usual task ID and state. Read logs, follow events and cancel via [task routes](reference.md#http-api). |
 | `GET /workspaces/{id}` | Current head, base, expiry in Unix milliseconds and [distinct blob bytes](#storage-limits) retained. |
 | `GET /workspaces/{id}/revisions/{rev}/diff` | UTF-8 Git diff from the pinned base, capped at 1 MiB. No checkout or task. Binary changes may appear as notices. |
@@ -156,6 +160,50 @@ base plus each distinct extra blob in the selected tree. An older standalone
 workspace can require a one-time import of its base into shared storage.
 See [fork latency and private bytes](#fork-cost-on-linux) for measurements
 on an existing shared base.
+
+## Merge a fork
+
+While a child tries a fix, the parent may gain new tests. To keep them,
+merge the child's saved revision `f1` onto the parent's selected `r2`.
+Use the child's starting revision `f0` as the common ancestor. The result
+has a new ID. The diff shows only what changed relative to `r2`.
+
+```python
+merged = await client.merge_workspace(
+    child["id"], revision,             # f1
+    base_revision=child["head"],       # f0 from the fork response
+    onto_id=parent_id,
+    onto_revision=parent_revision,     # r2
+)
+candidate = merged["workspace"]
+wid, rev = candidate["id"], candidate["head"]
+print(await client.get_workspace_diff(wid, rev))
+check = await client.create_workspace_task(
+    wid, {"revision": rev, "commands": ["python3 -B check.py"]},
+)
+await completed(client, check["id"])
+```
+
+The [runnable example](../sdk/python/examples/workspace.py) also cleans up
+the result. For HTTP, send `revision`, `onto_id` and `onto_revision` in
+the request body. The optional `base_revision` belongs to the **source**
+workspace. Omit it to merge the cumulative change since that workspace's
+original imported commit. For a fork, that may include edits made before
+the fork. Use snapshots of the same project and the same Git object format.
+The caller selects the common ancestor. Hocket does not infer ancestry from
+workspace history or move either input head.
+
+The daemon runs `git merge-tree --write-tree` in a private Git store with
+rename detection disabled and default conflict handling. No worker task
+or checkout is needed. On conflict, `409 workspace_conflict` lists up to
+20 affected paths in `detail` and publishes nothing. Resolve the overlap in
+a separate trial and retry with the saved revision. A clean merge still
+needs tests. Only the client decides whether to apply the result.
+
+When the destination revision equals its pinned import, the result can
+share that base. Otherwise Hocket imports the selected destination files
+as a new immutable base. The usual workspace count and byte limits apply.
+A successful retry creates another workspace. Keep its ID for cleanup.
 
 ## What survives
 

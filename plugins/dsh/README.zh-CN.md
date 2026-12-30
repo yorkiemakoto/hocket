@@ -81,6 +81,37 @@ DSH 自带的 Shell 和文件工具仍指向原工作目录。
 /hocket drop all
 ```
 
+## 把方案合入你最新的修改
+
+假设 `minimal` 在改容量判断，你同时在本地补了回归测试。先保留这个方案。
+如果测试写在新文件里，先将该文件加入 Git 暂存区，让快照能读到它。然后执行以下命令。
+
+```text
+/hocket merge minimal checked
+/hocket diff checked
+```
+
+Hocket 以 `/hocket start` 时的快照为共同起点，将已保存的修复和本地最新的已跟踪文件
+做三方合并，结果放在**新方案** `checked` 中。差异只显示应用后会改动哪些内容。
+你刚写的测试已经在本地，因此不会被列为新增。当前分支、暂存区和工作目录都保持原样。
+
+接着请 DSH 在合并版本上复验。
+
+> 用 hocket_run 在 checked 上执行 `python3 -m unittest`，设置 verify=true。
+> 丢弃测试产生的写入，告诉我结果。
+
+检查并单次批准命令。请选能覆盖本次修改的测试，退出码为零只能说明该命令执行成功。
+插件会记录通过的任务 ID。普通读取、合并前跑过的测试都不能替代这次复验。
+通过后再执行 `/hocket diff checked`，审阅差异并复制末尾的 `/hocket apply checked REVISION`
+确认应用。保存新版本、派生新方案或批准再次复验后，都要对相应版本重新检查和审阅。
+
+如果两边改了同一行，Hocket 会列出冲突文件，保留原方案和本地内容。可以先派生一个方案，
+调整修法后重试。合并后如果本地 HEAD 或已跟踪文件又发生变化，插件会停止应用。
+请换个新名称再次合并。再次合并以该方案自己的起始快照为准。遇到同名未跟踪文件或不完整补丁也会停止。
+
+守护进程所在机器需要 Git 2.38 或更高版本。准备时需预留两个工作区名额。
+合并后插件会删除临时的本地快照，新方案计入每个会话最多八个方案的上限。
+
 ## 只需要一份通过测试的补丁
 
 用 `strategy: "adaptive"` 开启自适应调度。按上面的方法创建两个工作区，然后告诉 DSH。
@@ -164,7 +195,8 @@ DSH 自带的 Shell 和文件工具仍指向原工作目录。
 | `/hocket start a b` | 将当前已跟踪的文件保存为一份快照，再从中派生独立工作区。每个会话可有 1 到 8 个方案，名称可用 `a`、`fix-2` 等。 |
 | `/hocket list` | 查看当前会话的方案名称、版本 ID 和未保存的新文件数量。 |
 | `/hocket fork a c` | 从 `a` 的已保存版本派生 `c`，之后两边的修改互不影响。 |
-| `/hocket diff a` | 查看 `a` 相对最初快照的累计 Git 差异。 |
+| `/hocket merge a checked` | 将 `a` 和本地最新的已跟踪文件合并到新方案 `checked`，应用前需复验。 |
+| `/hocket diff a` | 查看 `a` 相对最初快照或合并时本地快照的累计 Git 差异。 |
 | `/hocket apply a REVISION` | 校验并应用刚审阅的版本。Git 暂存区和当前分支保持原样。 |
 | `/hocket drop a` 或 `/hocket drop all` | 删除指定工作区或整组工作区，解除会话绑定。守护进程仍保留任务记录和日志。 |
 
@@ -185,6 +217,8 @@ DSH 自带的 Shell 和文件工具仍指向原工作目录。
 - `hocket_run({ trial: "a", command: "python3 -m unittest" })` 从记录的版本检出一份干净副本，执行一条前台命令。
   先查看 `state`、`stdout`、`stderr` 和 `error`。结果还包含任务 ID、当前版本和未保存的新文件数量。
   每个输出流最多保留末尾 16,384 个字符，守护进程的输出上限也会生效。
+- `hocket_run({ trial: "checked", command: "python3 -m unittest", verify: true })`
+  在合并方案上复验，丢弃测试写入，不能同时设置 `save: true`。
 - `hocket_run({ trial: "a", command: "echo ready > check.txt", save: true, include_new: ["check.txt"] })`
   在命令成功后保存修改。要保留的新文件需要逐一列入 `include_new`，其余新文件会计入 `omitted`。
   命令失败或使用默认的 `save: false` 时，已记录的版本保持原样。

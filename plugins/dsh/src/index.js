@@ -1,7 +1,7 @@
 import { realpath } from "node:fs/promises";
 import { z } from "zod";
 import { Hocket } from "./client.js";
-import { applyDiff, importSnapshot } from "./git.js";
+import { applyDiff, importSnapshot, mergeSnapshot } from "./git.js";
 import { registerParallel } from "./parallel.js";
 
 export const name = "hocket";
@@ -12,6 +12,9 @@ const oid = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 const trialSchema = z.object({
   name: label, id: z.uuid(), revision: z.uuid(), tree: oid, omitted: z.number().int().nonnegative(),
   reviewed: z.boolean().default(false),
+  // The merged trial has its own local baseline. Verification is valid
+  // only for its immutable revision and never follows a fork or a save.
+  merge: z.object({ head: oid, tree: oid, verifiedTask: z.uuid().optional() }).optional(),
 });
 const groupSchema = z.object({
   repo: z.string(), url: z.string(), head: oid, tree: oid, trials: z.array(trialSchema),
@@ -21,6 +24,7 @@ const help = [
   "/hocket start quick careful   Capture tracked files and create named trials",
   "/hocket list                  Show this session's trials",
   "/hocket fork quick variant    Branch from a saved trial",
+  "/hocket merge quick checked   Combine a trial with current tracked edits in a new trial",
   "/hocket diff quick            Review a saved change and get its apply command",
   "/hocket apply quick REVISION  Apply the reviewed change without staging",
   "/hocket drop quick|all        Delete saved trials",
@@ -36,7 +40,17 @@ function lookup(group, name) {
 
 function describe(trials) {
   return trials.map(t => `${t.name}  ${t.revision}` +
+    (t.merge ? t.merge.verifiedTask ? `  verified by ${t.merge.verifiedTask}` : "  needs verification" : "") +
     (t.omitted ? `  (${t.omitted} new files omitted)` : "")).join("\n");
+}
+
+function verifyHint(name) {
+  return `Ask for hocket_run on ${name} with verify=true and a trusted test command, then review /hocket diff ${name}.`;
+}
+
+function resetChecks(trial) {
+  const merge = trial.merge && { head: trial.merge.head, tree: trial.merge.tree };
+  return { ...trial, merge, reviewed: false };
 }
 
 function checkNames(names, existing = []) {
@@ -112,12 +126,14 @@ export async function apply(ctx) {
     }
   }
 
-  async function create({ id, repo, group, signal, writable }, names, parent) {
+  async function create({ id, repo, group, signal, writable }, names, parent, merge = false) {
     checkNames(names, group?.trials);
     const created = [];
     try {
       let next = group;
-      if (!parent) {
+      if (merge) {
+        created.push(await mergeSnapshot(repo, client, signal, parent, names[0]));
+      } else if (!parent) {
         const { workspace, head, tree } = await importSnapshot(repo, client, signal);
         next = { repo, head, tree, url: client.url, trials: [] };
         parent = { id: workspace.id, revision: workspace.head, name: names[0], tree, omitted: 0 };
@@ -125,11 +141,12 @@ export async function apply(ctx) {
       }
       for (const name of names.slice(created.length)) {
         const child = await client.fork(parent, signal);
-        created.push({ ...parent, name, id: child.id, revision: child.head, reviewed: false });
+        created.push({ ...resetChecks(parent), name, id: child.id, revision: child.head });
       }
       writable();
       const result = groupSchema.parse({ ...next, trials: [...next.trials, ...created] });
       await sessions.put(id, result);
+      if (merge) return describe(created) + "\n" + verifyHint(names[0]);
       return describe(result.trials) + "\nAsk for hocket_parallel to compare two fixes or hocket_run for a single command. Untracked files were excluded.";
     } catch (error) {
       const cleanup = await Promise.allSettled(created.map(t => client.remove(t.id)));
@@ -156,15 +173,19 @@ export async function apply(ctx) {
         const trial = lookup(group, name);
         const diff = await client.diff(trial, signal);
         if (!diff) return "No saved changes.";
+        if (trial.merge && !trial.merge.verifiedTask) {
+          return `${describe([trial])}\n${diff}\n${verifyHint(name)}`;
+        }
         await replace(id, { ...trial, reviewed: true });
         return `${describe([trial])}\n${diff}\n/hocket apply ${name} ${trial.revision}`;
       }
       writable();
-      if (verb === "fork" && args.length === 2) {
-        return create(context, [arg], lookup(group, name));
+      if ((verb === "fork" || verb === "merge") && args.length === 2) {
+        return create(context, [arg], lookup(group, name), verb === "merge");
       }
       if (verb === "apply" && args.length === 2) {
         const trial = lookup(group, name);
+        if (trial.merge && !trial.merge.verifiedTask) throw new Error(verifyHint(name));
         if (!trial.reviewed || trial.revision !== arg) throw new Error("Review /hocket diff " + name + " first.");
         const diff = await client.diff(trial, signal);
         await applyDiff(group, trial, diff, signal, writable);
@@ -187,7 +208,7 @@ export async function apply(ctx) {
   ctx.commands.register({
     name: "hocket",
     description: "Try alternative fixes on independent copies of your tracked files",
-    input: { hint: "start quick careful | list | fork | diff | apply | drop" },
+    input: { hint: "start quick careful | list | fork | merge | diff | apply | drop" },
     async handler(exec) {
       try {
         return { kind: "success", text: await command(exec) };
@@ -218,7 +239,7 @@ export async function apply(ctx) {
     z.strictObject({}), z.array(z.strictObject({ trial: z.string(), revision: z.string() })),
     (_, __, { group }) => group.trials.map(t => ({ trial: t.name, revision: t.revision })));
 
-  tool("hocket_diff", "Get the saved Git diff relative to the initial tracked files for a Hocket trial.",
+  tool("hocket_diff", "Get a trial's Git diff relative to the tracked files at start or merge.",
     z.strictObject({ trial: z.string() }), z.string(),
     ({ trial }, _, { group, signal }) => client.diff(lookup(group, trial), signal));
 
@@ -232,6 +253,7 @@ export async function apply(ctx) {
     z.strictObject({
       trial: z.string(), command: z.string(),
       save: z.boolean().optional().describe("Save on success. Defaults to false and discards writes."),
+      verify: z.boolean().optional().describe("Re-test a merged trial for review. Requires save=false and explicit approval."),
       include_new: z.array(z.string()).optional().describe("Relative new files to keep on save. Others are omitted."),
     }), output, async (args, exec, context) => {
       const trial = lookup(context.group, args.trial);
@@ -245,24 +267,37 @@ export async function apply(ctx) {
     if (!args.command.trim() || args.command.includes("\0") || (!args.save && args.include_new?.length)) {
       throw new Error("Use a nonempty command. include_new requires save=true.");
     }
+    if (args.verify && (!trial.merge || args.save)) {
+      throw new Error("Use verify=true only for a merged trial, without saving changes.");
+    }
     const decision = await ctx.approval.request({
       agent: exec.agent, callId: exec.callId, signal, toolName: "hocket_run",
       reason: `Run outside the DSH sandbox as the hocketd user on trial ${trial.name} ${trial.revision}? ` +
         `${args.save ? "Save tracked edits and " + JSON.stringify(args.include_new ?? []) : "Discard checkout writes"}.` +
-        " Host side effects can persist." + (edits ? "\nProposed edits:\n" + JSON.stringify(edits, null, 2) : "") +
+        " Host side effects can persist." +
+        (args.verify ? " A successful exit will mark this merged revision verified for human review." : "") +
+        (edits ? "\nProposed edits:\n" + JSON.stringify(edits, null, 2) : "") +
         "\n" + args.command,
     });
     writable();
     if (decision !== "allowed-once") throw new Error("Hocket command was not approved.");
+    // A failed, cancelled or interrupted recheck must not leave an earlier
+    // approval usable. Plain reads (including a successful cat) never count.
+    if (args.verify) await replace(id, resetChecks(trial));
     const task = await client.run(trial, args, signal);
     let current = trial;
     if (args.save && task.status.state === "completed") {
       const saved = task.workspace.saved;
-      current = trialSchema.parse({ ...trial, revision: saved.revision, tree: saved.tree,
-        omitted: saved.omitted_files, reviewed: false });
+      current = trialSchema.parse({ ...resetChecks(trial), revision: saved.revision, tree: saved.tree,
+        omitted: saved.omitted_files });
       await replace(id, current);
     }
     const [stdout, stderr] = await Promise.all(["stdout", "stderr"].map(stream => client.log(task.id, stream, signal)));
+    if (args.verify && task.status.state === "completed") {
+      writable();
+      current = trialSchema.parse({ ...trial, reviewed: false, merge: { ...trial.merge, verifiedTask: task.id } });
+      await replace(id, current);
+    }
     return { current, output: { task: task.id, state: task.status.state, revision: current.revision,
       omitted: current.omitted, stdout, stderr, error: task.status.error ?? "" } };
   }

@@ -710,6 +710,73 @@
         "description": "Pin the original base and start a fresh history at the selected tree. A new workspace and head are allocated on every success. No task or checkout is created."
       }
     },
+    "/v1/workspaces/{id}/merge": {
+      "parameters": [
+        {
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "in": "path"
+        }
+      ],
+      "post": {
+        "summary": "Merge two retained revisions into a new workspace",
+        "operationId": "mergeWorkspace",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceMerge"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Independent workspace based on the selected destination tree and the exact merged Git tree ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MergedWorkspace"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "404": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "409": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "413": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "415": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "500": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "501": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "503": {
+            "$ref": "#/components/responses/WorkspaceError"
+          },
+          "507": {
+            "$ref": "#/components/responses/WorkspaceError"
+          }
+        },
+        "description": "Use the source import or an explicit source base_revision as the common ancestor. Apply the source change to onto_revision. A conflict returns 409 with paths and creates no workspace. Success leaves both inputs unchanged and uses no task or checkout. Every success allocates a new workspace."
+      }
+    },
     "/v1/workspaces/{id}/tasks": {
       "parameters": [
         {
@@ -1259,6 +1326,57 @@
         },
         "required": [
           "revision"
+        ],
+        "additionalProperties": false
+      },
+      "WorkspaceMerge": {
+        "type": "object",
+        "properties": {
+          "revision": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Selected revision in the source workspace."
+          },
+          "onto_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Destination workspace ID."
+          },
+          "onto_revision": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Selected destination revision. Its files become the baseline for the result diff."
+          },
+          "base_revision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Common ancestor in the source workspace. Omit to use its pinned import."
+          }
+        },
+        "required": [
+          "revision",
+          "onto_id",
+          "onto_revision"
+        ],
+        "additionalProperties": false
+      },
+      "MergedWorkspace": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "$ref": "#/components/schemas/Workspace"
+          },
+          "tree": {
+            "type": "string",
+            "description": "Git tree ID of the merged revision."
+          }
+        },
+        "required": [
+          "workspace",
+          "tree"
         ],
         "additionalProperties": false
       },

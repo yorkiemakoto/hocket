@@ -148,6 +148,7 @@ pub fn router(state: AppState) -> Router {
             get(workspaces::get).delete(workspaces::delete),
         )
         .route("/v1/workspaces/{id}/fork", post(workspaces::fork))
+        .route("/v1/workspaces/{id}/merge", post(workspaces::merge))
         .route("/v1/workspaces/{id}/tasks", post(workspaces::submit))
         .route(
             "/v1/workspaces/{id}/revisions/{rev}/diff",
@@ -561,6 +562,7 @@ mod tests {
             "/v1/tasks/{id}/cancel",
             "/v1/tasks/{id}/events",
             "/v1/tasks/{id}/logs/{stream}",
+            "/v1/workspaces/{id}/merge",
             "/v1/healthz",
             "/metrics",
             "/openapi.json",

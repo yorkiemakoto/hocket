@@ -46,6 +46,11 @@ class Workspace(TypedDict):
     retained_bytes: int
 
 
+class MergedWorkspace(TypedDict):
+    workspace: Workspace
+    tree: str
+
+
 class WorkspaceTask(TypedDict):
     revision: str
     commands: list[str]

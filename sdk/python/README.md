@@ -240,6 +240,7 @@ The SDK includes a `py.typed` marker.
 | `await client.create_workspace(repo, base_ref="HEAD")` | `Workspace` with a pinned commit and initial head. |
 | `await client.get_workspace(workspace_id)` | Current head, expiry and retained bytes. |
 | `await client.fork_workspace(workspace_id, revision)` | Create an independent workspace at the selected tree. Use the returned `head` for the first task. |
+| `await client.merge_workspace(workspace_id, revision, onto_id=target, onto_revision=selected, base_revision=start)` | Return a `MergedWorkspace` with a new `workspace` and merged Git `tree`. Overlapping changes raise `HocketError` with status 409. |
 | `await client.create_workspace_task(workspace_id, spec, idempotency_key=key)` | Submit a `WorkspaceTask` with `revision` and `commands`. Optionally set `save` and `include_new`. |
 | `await client.get_workspace_diff(workspace_id, revision)` | Text diff against the imported commit. |
 | `await client.delete_workspace(workspace_id)` | Retire the workspace. In-use workspaces return HTTP 409. |
@@ -250,7 +251,12 @@ After a successful save, keep `task["workspace"]["saved"]["revision"]`
 with the workspace ID. Pass the same revision to a test task with
 `"save": False` in its spec, or [fork the reviewed files](../../docs/workspaces.md#fork-a-retained-revision)
 to save a different fix. The child gets its own ID and head. Every
-successful `fork_workspace` call creates a child, so avoid automatic retries.
+successful fork or merge creates a workspace, so avoid automatic retries.
+
+To [merge a fork](../../docs/workspaces.md#merge-a-fork) after the parent
+changes, pass the fork's initial `head` as `base_revision`. Omitting it uses
+the source's pinned import. Review and test the returned workspace at its
+new `head`. Its diff is relative to `onto_revision`. Neither input advances.
 
 Keep the loop inside the stream's `async with` block. Exiting the block
 closes the response even after `break`, an exception or asyncio cancellation.

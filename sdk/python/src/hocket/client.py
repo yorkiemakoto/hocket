@@ -12,6 +12,7 @@ from httpx_sse import ServerSentEvent, aconnect_sse
 from .models import (
     CreateTaskResponse,
     LogStream,
+    MergedWorkspace,
     ProblemDetails,
     TaskListResponse,
     TaskResource,
@@ -133,6 +134,32 @@ class AsyncHocketClient:
             f"/v1/workspaces/{_segment(workspace_id)}/fork", json={"revision": revision}
         )
         return cast(Workspace, response.json())
+
+    async def merge_workspace(
+        self,
+        workspace_id: str,
+        revision: str,
+        *,
+        onto_id: str,
+        onto_revision: str,
+        base_revision: str | None = None,
+    ) -> MergedWorkspace:
+        """Create a separate workspace or raise HocketError (409 on conflict).
+
+        The common ancestor defaults to the source import. To merge only
+        changes since a fork, pass the initial revision of the source fork.
+        """
+        spec = {
+            "revision": revision,
+            "onto_id": onto_id,
+            "onto_revision": onto_revision,
+        }
+        if base_revision is not None:
+            spec["base_revision"] = base_revision
+        response = await self._http.post(
+            f"/v1/workspaces/{_segment(workspace_id)}/merge", json=spec
+        )
+        return cast(MergedWorkspace, response.json())
 
     async def get_workspace(self, workspace_id: str) -> Workspace:
         response = await self._http.get(f"/v1/workspaces/{_segment(workspace_id)}")

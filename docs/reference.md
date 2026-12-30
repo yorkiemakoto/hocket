@@ -59,8 +59,12 @@ a `workspace` field with its pinned input and any saved result.
 Use `POST /v1/workspaces/{id}/fork` to start an independent workspace
 from a [retained revision](workspaces.md#fork-a-retained-revision).
 Pass `{"revision":"<saved revision ID>"}`. A successful `201` response
-contains the child's `id` and `head`. Creation and fork requests have
-no retry key. Repeating a successful fork creates another child.
+contains the child's `id` and `head`. To [merge selected revisions](workspaces.md#merge-a-fork),
+send `revision`, `onto_id`, `onto_revision` and optionally `base_revision`
+to `POST /v1/workspaces/{id}/merge`. A clean result returns `201` with
+`workspace` and `tree`. Conflicts return `409` and preserve both inputs.
+Create, fork and merge requests have no retry key. Each success creates a
+new workspace.
 
 For task submission retries, send the optional `Idempotency-Key` header with a nonempty
 ASCII value of up to 255 bytes.

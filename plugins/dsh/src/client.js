@@ -54,6 +54,12 @@ export class Hocket {
       { body: { revision: trial.revision } }));
   }
 
+  async merge(trial, onto, signal) {
+    signal.throwIfAborted();
+    return z.object({ workspace, tree: z.string() }).parse(await this.request(`/workspaces/${trial.id}/merge`,
+      { body: { revision: trial.revision, onto_id: onto.id, onto_revision: onto.head } }));
+  }
+
   remove(id) {
     return this.request(`/workspaces/${id}`, { method: "DELETE", missing: true });
   }

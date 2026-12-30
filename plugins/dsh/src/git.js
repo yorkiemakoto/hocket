@@ -58,38 +58,73 @@ async function withSnapshot(repo, signal, use) {
   }
 }
 
+async function upload({ dir, head, tree, temp }, client, signal) {
+  // Stable identity lets identical snapshots share a Hocket base.
+  const base = await temp(["-c", "user.name=Hocket", "-c", "user.email=hocket@localhost",
+    "commit-tree", tree, "-m", "DSH snapshot of " + head], "", {
+    GIT_AUTHOR_DATE: "@1000000000 +0000", GIT_COMMITTER_DATE: "@1000000000 +0000",
+  });
+  return client.create(dir, base, signal);
+}
+
 export async function importSnapshot(repo, client, signal) {
-  return withSnapshot(repo, signal, async ({ dir, head, tree, temp }) => {
-    // Stable identity lets identical snapshots share a Hocket base.
-    const base = await temp(["-c", "user.name=Hocket", "-c", "user.email=hocket@localhost",
-      "commit-tree", tree, "-m", "DSH snapshot of " + head], "", {
-      GIT_AUTHOR_DATE: "@1000000000 +0000", GIT_COMMITTER_DATE: "@1000000000 +0000",
-    });
-    const workspace = await client.create(dir, base, signal);
-    return { head, tree, workspace };
+  return withSnapshot(repo, signal, async snapshot => ({
+    head: snapshot.head, tree: snapshot.tree, workspace: await upload(snapshot, client, signal),
+  }));
+}
+
+const applyArgs = ["apply", "--whitespace=nowarn"];
+
+async function checkPatch({ tree, temp, admin }, trial, patch) {
+  if (!patch || trial.tree === tree) throw new Error("No changes to apply.");
+  // A binary notice, partial patch or skipped path must never pass.
+  const check = { GIT_INDEX_FILE: join(admin, "check-index") };
+  await copyFile(join(admin, "index"), check.GIT_INDEX_FILE);
+  await temp([...applyArgs, "--cached"], patch, check);
+  if (await temp(["write-tree"], "", check) !== trial.tree) {
+    throw new Error("Patch did not reproduce the saved tree. No files applied.");
+  }
+  // --index checks preimages including modes. This index is private.
+  await temp([...applyArgs, "--index", "--check"], patch);
+}
+
+export async function mergeSnapshot(repo, client, signal, trial, name) {
+  return withSnapshot(repo, signal, async snapshot => {
+    const onto = await upload(snapshot, client, signal);
+    let result;
+    try {
+      try {
+        const { workspace, tree } = await client.merge(trial, onto, signal);
+        result = { id: workspace.id, revision: workspace.head, name, tree, omitted: trial.omitted,
+          merge: { head: snapshot.head, tree: snapshot.tree } };
+        if (workspace.base !== onto.base) throw new Error("Unexpected merge base.");
+      } finally {
+        await client.remove(onto.id).catch(error => {
+          throw new Error(`Check cleanup for ${onto.id}. ${error.message}`);
+        });
+      }
+      // Catch collisions and unrepresentable diffs before asking for tests.
+      await checkPatch(snapshot, result, await client.diff(result, signal));
+      return result;
+    } catch (error) {
+      if (result) await client.remove(result.id).catch(() => {
+        throw new Error(`${error.message} Check cleanup for ${result.id}.`);
+      });
+      throw error;
+    }
   });
 }
 
 export async function applyDiff(session, trial, patch, signal, writable) {
-  if (!patch || trial.tree === session.tree) throw new Error("No changes to apply.");
-  return withSnapshot(session.repo, signal, async ({ tree, head, temp, admin }) => {
-    if (tree !== session.tree || head !== session.head) {
-      throw new Error("Local HEAD or tracked files changed. Preserve your edits and review again.");
+  const base = trial.merge ?? session;
+  return withSnapshot(session.repo, signal, async snapshot => {
+    if (snapshot.tree !== base.tree || snapshot.head !== base.head) {
+      throw new Error("Local HEAD or tracked files changed. Use /hocket merge " + trial.name + " NEW_NAME and verify again.");
     }
-    // Check the entire diff against the daemon's saved tree before writing
-    // files. A binary notice, partial patch or skipped path must never pass.
-    const check = { GIT_INDEX_FILE: join(admin, "check-index") };
-    await copyFile(join(admin, "index"), check.GIT_INDEX_FILE);
-    const args = ["apply", "--whitespace=nowarn"];
-    await temp([...args, "--cached"], patch, check);
-    if (await temp(["write-tree"], "", check) !== trial.tree) {
-      throw new Error("Patch did not reproduce the saved tree. No files applied.");
-    }
-    // --index checks preimages including modes. This index is private.
-    await temp([...args, "--index", "--check"], patch);
+    await checkPatch(snapshot, trial, patch);
     writable();
     // Finish the local write even if the UI disconnects during git apply.
-    await git(session.repo, ["--git-dir=" + admin, "--work-tree=" + session.repo,
-      ...args, "--index"], undefined, patch);
+    await git(session.repo, ["--git-dir=" + snapshot.admin, "--work-tree=" + session.repo,
+      ...applyArgs, "--index"], undefined, patch);
   });
 }
