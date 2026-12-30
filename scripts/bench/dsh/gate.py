@@ -1,7 +1,8 @@
 import os, sys, json, tempfile, subprocess as sp, re
 from pathlib import Path
 
-root = Path(__file__).resolve().parent
+junit = len(sys.argv) == 4 and sys.argv[2] == "junit"
+root = Path(sys.argv[3]).resolve() if junit else Path(__file__).resolve().parent
 n = sys.argv[1]
 d = json.loads((root / "state" / (n + ".json")).read_text())
 check = root.parent / "checks/bin/python"
@@ -10,7 +11,7 @@ assert cwd.is_relative_to(root), cwd
 assert not (cwd / "src").is_symlink()
 prefix = cwd / "src" if d["repo"] != "pydata/xarray" else cwd
 tests = d["fail"] + d["guard"]
-if sys.argv[2:] == ["audit"]:
+if junit or sys.argv[2:] == ["audit"]:
     tests += d["held"]
 with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:
     out = Path(scratch)
@@ -66,6 +67,8 @@ with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:
         *(["-p", "pytester"] if d["repo"] == "pytest-dev/pytest" else []),
         *tests,
     ]
+    if junit:
+        args.append("--junitxml=" + str(out / "actual.xml"))
     result = sp.run(
         (
             args
@@ -77,6 +80,20 @@ with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:
         stderr=sp.STDOUT,
         timeout=34,
     )
+    if junit:
+        from xml.etree import ElementTree
+
+        suite = ElementTree.parse(out / "actual.xml")
+        cases = suite.findall(".//testcase")
+        passed = (
+            result.returncode == 0
+            and len(cases) == len(tests)
+            and not any(
+                suite.findall(".//" + kind) for kind in ("failure", "error", "skipped")
+            )
+        )
+        print(json.dumps(dict(passed=passed, count=len(cases))))
+        sys.exit(0)
     body = result.stdout.decode("utf8", "replace")
     outcomes = []
     for test in tests:

@@ -111,6 +111,7 @@ Run in the same shell and use a new output directory.
 "$runner" -B "$bench/run.py" "$work/study" --live
 python3 -B "$bench/report.py" --export "$work/study" --data "$work/report"
 python3 -B "$bench/report.py" --data "$work/report"
+python3 -B "$bench/recheck.py" "$work/study"
 ```
 
 The runner records the input hashes and commit, then refuses to overwrite
@@ -118,3 +119,12 @@ a started live batch. Preserve partial runs and disclose interruptions.
 Model sampling, prompt cache state and service latency can change the results.
 Keep the private logs, worktrees and patches local. Only the allowlisted export
 is intended for review and sharing.
+
+
+The last command copies the actual delivered files into fresh source trees
+and reads pytest JUnit XML independently of the patch replay's console parser.
+It requires the retained local worktrees. The measured drivers are pinned in
+[the original commit](https://github.com/yorkiemakoto/hocket/tree/1fc2c0bda39a3e7b146ab4ff60e8a39ed224d44d/scripts/bench/dsh).
+After sampling we added this optional XML check and changed the auxiliary
+model-label reader to read the opening stream event before cancellation.
+The archived response labels remain unknown. No model requests were repeated.

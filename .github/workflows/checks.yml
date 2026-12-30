@@ -36,6 +36,7 @@ jobs:
           done
       - name: Recalculate the stored DSH results offline
         run: |
+          node --test scripts/bench/dsh/label.test.mjs
           python3 -B scripts/bench/dsh/test_report.py
           python3 -B scripts/bench/dsh/report.py
       - name: Markdown links and anchors

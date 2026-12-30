@@ -1,3 +1,4 @@
+import { modelLabel } from "./label.mjs";
 import { readFileSync, appendFileSync, writeFileSync, existsSync, realpathSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -85,20 +86,14 @@ globalThis.fetch = async function (url, init) {
   const response = await originalFetch(url, init);
   send.status = response.status;
   streams.push(
-    response
-      .clone()
-      .text()
-      .then((text) => {
-        for (const line of text.split("\n")) {
-          if (!line.startsWith("data:") || !line.includes("message_start")) continue;
-          const data = JSON.parse(line.slice(5));
-          if (data.type === "message_start") send.served = data.message.model;
-        }
-        send.end = now();
-      })
-      .catch(() => {
+    modelLabel(response).then(
+      (label) => {
+        send.served = label;
+      },
+      () => {
         send.readError = true;
-      }),
+      },
+    ),
   );
   return response;
 };
