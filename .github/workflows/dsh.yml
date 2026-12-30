@@ -1,0 +1,51 @@
+name: DSH plugin
+
+on:
+  pull_request:
+    paths: &dsh-paths
+      - 'plugins/dsh/**'
+      - '.github/workflows/dsh.yml'
+      - 'sdk/web/example/daemon.mjs'
+      - 'crates/hocket-core/**'
+      - 'crates/hocketd/**'
+      - 'Cargo.*'
+      - 'openapi.json'
+  push:
+    branches: [main]
+    paths: *dsh-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plugin:
+    name: DSH bundle and workspace trials
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: plugins/dsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - run: npm pack --dry-run
+      - name: Check English and Chinese guide links
+        run: |
+          python3 ../../scripts/check_readme_links.py README.md
+          python3 ../../scripts/check_readme_links.py README.zh-CN.md
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p hocketd
+      - run: npm run test:integration
+      - name: Install the test host outside the plugin
+        run: |
+          npm install --prefix "$RUNNER_TEMP/host" --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.4.0-rc.2 pnpm@12.23.0
+          echo "$RUNNER_TEMP/host/node_modules/.bin" >> "$GITHUB_PATH"
+      - run: npm run test:profile

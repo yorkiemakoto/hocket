@@ -11,7 +11,7 @@ Each task gets a fresh Git worktree by default. Enable persistent workspaces
 to save a fix, review it after a restart and try alternatives from the
 exact files you approved.
 
-[Website](https://yorkiemakoto.github.io/hocket/) · [Quickstart](#quickstart) · [Workspaces](#fork-a-reviewed-fix) · [Python](sdk/python/README.md) · [Web](sdk/web/README.md) · [HTTP API](docs/reference.md#http-api) · [CLI](docs/reference.md#cli) · [Benchmarks](#how-it-compares)
+[Website](https://yorkiemakoto.github.io/hocket/) · [Quickstart](#quickstart) · [Workspaces](#fork-a-reviewed-fix) · [DSH plugin](plugins/dsh/README.md) · [Python](sdk/python/README.md) · [Web](sdk/web/README.md) · [HTTP API](docs/reference.md#http-api) · [CLI](docs/reference.md#cli) · [Benchmarks](#how-it-compares)
 
 - **Between tasks**, a saved revision holds no execution slots. Forking a
   reviewed edit in the 13,244-file Go repository took **9.41 ms median**
@@ -66,6 +66,14 @@ to see a failing check, a replayed response and a verified patch. This
 eight-repair example runs locally without a benchmark archive.
 
 ## Fork a reviewed fix
+
+**Using DeepSeek Harness?** [Install Hocket for DSH](plugins/dsh/README.md)
+([简体中文](plugins/dsh/README.zh-CN.md))
+and enter `/hocket start minimal refactor`. Ask `hocket_parallel` to try
+two fixes from the same tracked edits and run the same test on both.
+Approve the two extra model requests and each host command separately.
+Commands run outside the DSH sandbox. Review the diffs and bring one
+patch back without changing your Git index.
 
 Suppose a reviewer approved revision `r1` and the original agent has already
 saved `r2`. A test can still read `r1`. To try another fix, fork `r1` and

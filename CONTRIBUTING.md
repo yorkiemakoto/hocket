@@ -14,6 +14,7 @@ out, how to build and test it, and what CI runs on a change.
 | `crates/hocket-tests` | harness package that owns the integration test targets |
 | `tests/` | integration tests, wired into `hocket-tests` |
 | `sdk/` | [Web client and browser example](sdk/web/README.md) and [Python client and agent script](sdk/python/README.md) |
+| `plugins/dsh/` | [DeepSeek Harness bundle](plugins/dsh/README.md) for local workspace trials |
 | `scripts/` | `bench-tools.sh` and the three measurement drivers behind [Comparison](docs/comparison.md) |
 | `openapi.json` | the OpenAPI 3.1 contract the daemon serves at `/openapi.json` |
 | `site/` | [Website](#website) templates, local assets and static build |
@@ -81,7 +82,7 @@ suite needs no network access or elevated privileges.
 ```sh
 (
   set -e
-  for file in README.md CONTRIBUTING.md docs/*.md sdk/*/README.md; do
+  for file in README.md CONTRIBUTING.md docs/*.md sdk/*/README.md plugins/*/README.md; do
     python3 scripts/check_readme_links.py "$file"
   done
 )
@@ -138,6 +139,7 @@ All workflows in `.github/workflows/` also support manual runs.
 | `checks.yml` | push to `main`, pull requests | `shellcheck` on `scripts/bench-tools.sh`, Python and Node syntax checks, and `scripts/check_readme_links.py` on the Markdown docs |
 | `sdk-python.yml` | matching paths on push to `main` and pull requests | build and install the local wheel, test the Python SDK and agent example against `hocketd`, and check README links |
 | `sdk-web.yml` | matching paths on push to `main` and pull requests | Web SDK unit tests, TypeScript checks, integration tests against `hocketd` and the browser example |
+| `dsh.yml` | matching paths on push to `main` and pull requests | [DSH plugin tests](plugins/dsh/README.md#test-locally), including a temporary DSH profile and local daemon |
 
 Benchmarks never gate a change: a slow machine, or a toolchain that fails to
 download, changes the numbers rather than the exit code.

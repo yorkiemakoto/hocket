@@ -7,7 +7,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 // Give the example and each test their own Git source, data and ephemeral port.
-export async function startDaemon() {
+export async function startDaemon({ workspaces = false } = {}) {
   const binary = process.env.HOCKETD_BIN
     ? resolve(process.env.HOCKETD_BIN)
     : fileURLToPath(new URL("../../../target/debug/hocketd", import.meta.url));
@@ -33,6 +33,7 @@ export async function startDaemon() {
     ], { env });
     child = spawn(binary, [
       "--addr", "127.0.0.1:0",
+      ...(workspaces ? ["--database", join(root, "tasks.db"), "--workspaces-root", join(root, "spaces")] : []),
       "--worktrees-root", join(root, "worktrees"),
       "--outputs-root", join(root, "outputs"),
     ], { cwd: root, env, stdio: ["ignore", "pipe", "inherit"] });
