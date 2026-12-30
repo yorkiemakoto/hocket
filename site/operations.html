@@ -81,12 +81,14 @@
       <section id="files">
         <h2>Keep the output you need</h2>
         <p>By default, success and cancellation remove the checkout under <code>.hocket/worktrees/</code>. Save a patch before exit or request <code>--keep-worktree</code> and arrange cleanup yourself. Check failed tasks for leftover directories.</p>
+        <p><a href="{{root}}workspaces/">Persistent workspaces</a> retain saved revisions after checkout cleanup. Monitor disk space and <a href="{{docs}}workspaces.md#storage-limits">workspace quotas</a>. A DSH merge needs space for a temporary snapshot and a new trial. <a href="{{root}}dsh/#cleanup">Dropping a trial</a> leaves task records and logs in place.</p>
         <p>Look under <code>.hocket/outputs/&lt;id&gt;/</code> for <code>stdout.log</code>, <code>stderr.log</code>, the task’s <code>home/</code> and, after a successful mock step, <code>llm.txt</code>. Keep these files private. Command strings appear in logs and task records.</p>
         <p>Only run trusted code on loopback. Anyone with access can submit commands as the daemon user. Worktrees separate edits but provide no sandbox, authentication or hard resource limits.</p>
       </section>
       <section id="retries">
         <h2>Recover a lost response</h2>
         <p>Send an <code>Idempotency-Key</code> on the first POST. If you lose the response, retry with the same key and identical task fields, including the exact repository path. You get the original ID and current state while the key exists. A changed request with that key returns 409.</p>
+        <p>This retry key applies to task submissions. Avoid automatic retries of workspace creation, fork and merge. Each success allocates a new workspace.</p>
         <p>By default keys live in memory. For persistence, start the daemon with a local SQLite file from the first submission onward.</p>
         <div class="codebox">
           <div class="bar">{{icon:terminal}} Start with durable task history</div>

@@ -1,7 +1,7 @@
 <div class="wrap overture">
   <div class="intro">
     <h1>Hocket</h1>
-    <p>A single-host execution kernel for coding agents. Each task gets its own Git worktree. Agents share a pool of CPU and I/O slots.</p>
+    <p>A single-host execution kernel for coding agents. Run tasks in separate checkouts, share CPU and I/O slots, and save revisions for later.</p>
     <div class="actions">
       <a class="start" href="#quickstart">Get started {{icon:arrow}}</a>
       <a class="text-link" href="{{root}}docs/">Read the docs {{icon:out}}</a>
@@ -27,6 +27,17 @@
     <figcaption>In a <a href="https://www.dictionary.com/browse/hocket">hocket</a>, one voice sings while another rests.</figcaption>
   </figure>
 </div>
+<section class="wrap section split" id="trials">
+  <div>
+    <div class="eyebrow">DeepSeek Harness · DSH plugin</div>
+    <h2>Keep editing <em>while your agent works</em></h2>
+    <p>Ask DSH to try two fixes for a full queue that still accepts jobs. While the trials run in parallel, add a test locally. Workspace Merge puts your test and the fix you pick in a new trial.</p>
+    <p>Run the test there. Review the patch. You decide when to apply it to your checkout.</p>
+    <a class="more" href="{{root}}dsh/">Try the DSH plugin {{icon:arrow}}</a>
+    <a class="more" href="{{root}}workspaces/">Walk through Workspace Merge {{icon:arrow}}</a>
+  </div>
+  {{merge_demo}}
+</section>
 <section class="wrap movement" id="architecture">
   <div class="movement-head">
     <h2>Two tasks, <em>one slot pair</em></h2>
@@ -101,6 +112,8 @@
   <div class="eyebrow">The Hocket handbook</div>
   <h2>From one command to a busy host</h2>
   <ol class="chapters">
+    <li><a href="{{root}}dsh/#strategy"><span>Try two approaches</span><small>Choose when DSH should start a second attempt and compare results on 20 issues.</small>{{icon:arrow}}</a></li>
+    <li><a href="{{root}}workspaces/#python"><span>Merge a fork</span><small>Combine revisions and test the result in Python without a model key.</small>{{icon:arrow}}</a></li>
     <li><a href="{{root}}docs/#clients"><span>Connect a client</span><small>Submit a Git check in Python or follow task events in a browser.</small>{{icon:arrow}}</a></li>
     <li><a href="{{root}}operations/#metrics"><span>Read the queue</span><small>Tell a full slot pool from a client delay or a wait for a stream.</small>{{icon:arrow}}</a></li>
     <li><a href="{{root}}benchmarks/#runs"><span>Compare the runs</span><small>Explore the latency, backlog and machine time of 20 offline runs.</small>{{icon:arrow}}</a></li>
@@ -113,6 +126,10 @@
     <p>Hocket fits a trusted machine where several agents need independent checkouts. If your workload needs to run untrusted code, arrange a separate isolation boundary first.</p>
   </div>
   <div class="questions">
+    <details>
+      <summary>What if I edit the same file as the agent?</summary>
+      <p><a href="{{root}}workspaces/#merge">Workspace Merge</a> uses a common starting snapshot. Git can combine independent edits in one file. If the edits conflict, Hocket lists affected paths and leaves both versions intact. In DSH a clean result still needs a fresh test and your review.</p>
+    </details>
     <details>
       <summary>When would I use a simple script instead?</summary>
       <p>For a single command in a checkout you already own, a script may be enough. Hocket takes on the work of queuing concurrent jobs, provisioning separate checkouts and keeping a record of each result. See <a href="{{root}}benchmarks/#controls">the asyncio comparison</a>.</p>
@@ -131,7 +148,7 @@
     </details>
     <details>
       <summary>What survives a restart?</summary>
-      <p>With <code>--database</code>, SQLite stores task history and retry keys. A restart marks interrupted tasks as failed. Inspect leftover processes and worktrees before retrying. See <a href="{{docs}}reference.md#durable-tasks">recovery behavior</a>.</p>
+      <p>With <code>--database</code>, SQLite stores task history and retry keys. Add <code>--workspaces-root</code> to keep saved revisions until expiry or deletion. Reuse the same database and roots. A restart marks interrupted tasks as failed. See <a href="{{docs}}reference.md#durable-tasks">recovery behavior</a>.</p>
     </details>
   </div>
 </section>

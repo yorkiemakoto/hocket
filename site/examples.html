@@ -70,6 +70,7 @@ git -C "$repo" worktree list</code></pre>
         </div>
         <p>Find these lines in the command log. The original repository should have clean status and just its original checkout. Hocket removed the task worktrees after success.</p>
         {{diff}}
+        <p>Want to compare two fixes for this bug? <a href="{{root}}dsh/#project">Try it in DSH</a> with a failing unit test. Add another test while the agent works and <a href="{{root}}workspaces/#merge">merge the changes in a new trial</a>.</p>
         <p>The log includes command headers. To save a patch for later application, have the task write <code>git diff</code> to a unique, trusted path outside its checkout before it exits. When you finish, the temporary repository printed by <code>echo "$repo"</code> is yours to remove.</p>
         <a href="{{repo}}/blob/main/sdk/python/README.md#repair-a-local-fixture-offline">Try eight verified repairs with the Python SDK {{icon:out}}</a>
       </section>
