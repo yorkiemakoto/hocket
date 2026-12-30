@@ -21,6 +21,9 @@ const MAX_FILE: u64 = 64 << 20;
 const MAX_DIFF: u64 = 1 << 20;
 type Files = BTreeMap<String, (EntryKind, ObjectId)>;
 
+mod merge;
+pub(super) use merge::merge;
+
 fn git_error(err: impl std::fmt::Display) -> Error {
     Error::Worktree(format!("workspace Git operation failed: {err}"))
 }
@@ -1613,8 +1616,8 @@ pub(super) fn diff(dir: &Path, base: &str, tree: &str) -> Result<String> {
     if let Some(patch) = text_diff(&repo, oid(base)?, oid(tree)?)? {
         return Ok(patch);
     }
-    let mut child = git(&dir.join("store.git"))
-        .args([
+    let (status, bytes) = bounded_output(
+        git(&dir.join("store.git")).args([
             "diff",
             "--no-ext-diff",
             "--no-textconv",
@@ -1623,10 +1626,20 @@ pub(super) fn diff(dir: &Path, base: &str, tree: &str) -> Result<String> {
             base,
             tree,
             "--",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+        ]),
+        "diff",
+    )?;
+    if !status.success() {
+        return Err(git_error(status));
+    }
+    String::from_utf8(bytes).map_err(|_| git_error("diff is not UTF-8"))
+}
+
+fn bounded_output(
+    cmd: &mut Command,
+    operation: &str,
+) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
     let mut bytes = Vec::new();
     let read = child
         .stdout
@@ -1640,12 +1653,9 @@ pub(super) fn diff(dir: &Path, base: &str, tree: &str) -> Result<String> {
     let status = child.wait()?;
     read?;
     if bytes.len() as u64 > MAX_DIFF {
-        return Err(Error::WorkspaceLimit("diff exceeds 1 MiB".into()));
+        return Err(Error::WorkspaceLimit(format!("{operation} exceeds 1 MiB")));
     }
-    if !status.success() {
-        return Err(git_error(status));
-    }
-    String::from_utf8(bytes).map_err(|_| git_error("diff is not UTF-8"))
+    Ok((status, bytes))
 }
 
 #[test]

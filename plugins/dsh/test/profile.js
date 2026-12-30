@@ -23,8 +23,10 @@ test("DSH installs the bundle and dispatches a full trial through its native reg
     }
   };
   const file = join(daemon.repo, "answer");
+  const notes = join(daemon.repo, "notes");
   await writeFile(file, "staged\n");
-  await run("git", "add", "answer");
+  await writeFile(notes, "initial\n");
+  await run("git", "add", "answer", "notes");
   await writeFile(file, "unsaved\n");
   const bundle = fileURLToPath(new URL("../", import.meta.url));
   const probe = fileURLToPath(new URL("./probe.js", import.meta.url));
@@ -33,6 +35,8 @@ test("DSH installs the bundle and dispatches a full trial through its native reg
   await run("dsh", "plugin", "--profile", "trial", "add", bundle);
   assert.match(await run("dsh", "--profile", "trial", "--dump-config"), /name: dsh-hocket/);
   assert.match(await run("dsh", "--profile", "trial", "--patch", patch), /Hocket profile passed/);
-  assert.equal(await readFile(file, "utf8"), "selected\n");
+  assert.equal(await readFile(file, "utf8"), "one\n");
+  assert.equal(await readFile(notes, "utf8"), "newer local edit\n");
   assert.equal(await run("git", "show", ":answer"), "staged\n");
+  assert.equal(await run("git", "show", ":notes"), "initial\n");
 });

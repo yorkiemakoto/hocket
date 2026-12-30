@@ -88,9 +88,39 @@ async def main(url: str) -> None:
                         ],
                     },
                 )
-                await completed(client, trial["id"])
+                alternative = await completed(client, trial["id"])
                 assert (await client.get_workspace(wid))["head"] == revision
                 print("Forked workspace", child["id"])
+
+                # The parent gains another test while the alternative is in review.
+                update = await client.create_workspace_task(
+                    wid,
+                    {
+                        "revision": revision,
+                        "save": True,
+                        "commands": ["echo 'assert has_room(2, 3)' >> check.py"],
+                    },
+                )
+                latest = await completed(client, update["id"])
+                result = await client.merge_workspace(
+                    child["id"],
+                    alternative["workspace"]["saved"]["revision"],
+                    base_revision=child["head"],
+                    onto_id=wid,
+                    onto_revision=latest["workspace"]["saved"]["revision"],
+                )
+                merged = result["workspace"]
+                try:
+                    patch = await client.get_workspace_diff(merged["id"], merged["head"])
+                    assert "+# alternative" in patch and "check.py" not in patch
+                    check = await client.create_workspace_task(
+                        merged["id"],
+                        {"revision": merged["head"], "commands": ["python3 -B check.py"]},
+                    )
+                    await completed(client, check["id"])
+                    print("Verified merged tree", result["tree"])
+                finally:
+                    await client.delete_workspace(merged["id"])
             finally:
                 await client.delete_workspace(child["id"])
         finally:

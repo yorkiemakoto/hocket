@@ -43,6 +43,25 @@ pub struct Workspace {
     pub retained_bytes: u64,
 }
 
+/// Apply the source change to an explicit destination revision. By default
+/// the change starts at the source's pinned import, as for workspace diffs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceMerge {
+    pub revision: String,
+    pub onto_id: String,
+    pub onto_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergedWorkspace {
+    pub workspace: Workspace,
+    /// The exact result, so clients can check a patch before applying it.
+    pub tree: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceTask {
@@ -305,6 +324,41 @@ impl Store {
         let (dir, _) = self.paths(db, &parent)?;
         let source = objects::open_store(&dir.join("store.git"))?;
         self.create_locked(db, &source, objects::oid(&parent.base)?, Some(&tree))
+    }
+
+    pub(crate) fn merge(
+        &self,
+        db: &Database,
+        id: &str,
+        spec: &WorkspaceMerge,
+    ) -> Result<MergedWorkspace> {
+        self.expire(db)?;
+        // The selected revisions are immutable. Keep both stores and their
+        // shared bases alive until the new workspace owns all its objects.
+        let _guard = self.lifecycle.write().map_err(storage)?;
+        let (source, theirs) = db.revision(id, &spec.revision, false)?;
+        let (onto, ours) = db.revision(&spec.onto_id, &spec.onto_revision, false)?;
+        let base = match &spec.base_revision {
+            Some(rev) => db.revision(id, rev, false)?.1,
+            None => source.base.clone(),
+        };
+        db.check_count(self.config.max_workspaces)?;
+        let (src, _) = self.paths(db, &source)?;
+        let (dst, _) = self.paths(db, &onto)?;
+        let key = Uuid::new_v4().to_string();
+        let scratch = self.roots.create(&src, &source.base, &key)?;
+        let result = (|| {
+            let (repo, commit, tree) =
+                objects::merge(&scratch, &src, &base, &theirs, &dst, &onto.base, &ours)?;
+            let workspace = self.create_locked(db, &repo, commit, Some(&tree))?;
+            Ok(MergedWorkspace { workspace, tree })
+        })();
+        // Never turn a published result into a retry. Startup reconciliation
+        // reclaims unpublished UUID directories after interrupted cleanup.
+        if let Err(error) = self.roots.retire(&scratch) {
+            tracing::warn!(%key, %error, "workspace merge scratch cleanup deferred");
+        }
+        result
     }
 
     fn create_locked(

@@ -531,6 +531,142 @@ async fn fork_retains_only_the_selected_tree_and_outlives_its_parent() {
     d.stop().await;
 }
 
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn merge_uses_the_selected_fork_point_and_survives_parent_deletion() {
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::write(root.join("source/.gitattributes"), "limit merge=union\n").unwrap();
+    git(root, &["add", ".gitattributes"]);
+    git(root, &["commit", "-qm", "attributes"]);
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (a, a0) = d.create().await;
+    async fn save(d: &Daemon, path: &str, revision: &str, text: &str) -> String {
+        let task = json!({
+            "revision": revision, "save": true,
+            "commands": [format!("printf '{text}\\n' > limit")]
+        });
+        let job = d.job(path, &task, "").await;
+        d.wait(&job, "completed").await["workspace"]["saved"]["revision"]
+            .as_str()
+            .unwrap()
+            .into()
+    }
+    let common = save(&d, &a, &a0, "first\\ngap\\nlast").await;
+    let (b, b0) = d.fork(&a, &common).await;
+    let selected = save(&d, &a, &common, "agent\\ngap\\nlast").await;
+    let local = save(&d, &b, &b0, "first\\ngap\\nuser").await;
+    let a_head = save(&d, &a, &selected, "later").await;
+    let b_head = save(&d, &b, &local, "later too").await;
+    let url = format!("{a}/merge");
+    let mut spec = json!({"revision":selected, "onto_id":&b[1..], "onto_revision":local});
+    // Both sides replaced the imported file. A tracked union driver must
+    // never suppress the conflict or leave an extra store behind.
+    let stores = || {
+        fs::read_dir(root.join("spaces"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().join("store.git").is_dir())
+            .count()
+    };
+    let before = stores();
+    let conflict = d.request(&url, Some(&spec), "", 409).await;
+    assert!(conflict["detail"].as_str().unwrap().contains("limit"));
+    assert_eq!(stores(), before);
+    spec["base_revision"] = json!(b0);
+    d.request(&url, Some(&spec), "", 404).await;
+    spec["base_revision"] = json!(common);
+    let result = d.request(&url, Some(&spec), "", 201).await;
+    assert_eq!(d.request(&a, None, "", 200).await["head"], a_head);
+    assert_eq!(d.request(&b, None, "", 200).await["head"], b_head);
+    let merged = &result["workspace"];
+    let c = format!("/{}", merged["id"].as_str().unwrap());
+    let rev = merged["head"].as_str().unwrap();
+    d.delete(&a, 204).await;
+    d.delete(&b, 204).await;
+    d.crash().await;
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let patch = d
+        .request(&format!("{c}/revisions/{rev}/diff"), None, "", 200)
+        .await;
+    let patch = patch.as_str().unwrap();
+    assert!(
+        patch.contains("-first\n+agent") && !patch.contains("+user"),
+        "{patch}"
+    );
+    let tree = result["tree"].as_str().unwrap();
+    let task = json!({"revision":rev, "commands":[
+        "git diff --cached --quiet",
+        "printf 'agent\\ngap\\nuser\\n' | cmp - limit",
+        format!("git add -u && test $(git write-tree) = {tree}")
+    ]});
+    let check = d.job(&c, &task, "").await;
+    d.wait(&check, "completed").await;
+    d.delete(&c, 204).await;
+    assert_eq!(stores(), 0);
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn merge_checks_request_and_workspace_count_before_publication() {
+    let tmp = fixture();
+    let d = Daemon::with_flags(
+        tmp.path(),
+        None,
+        &["--workspaces-root", "spaces", "--max-workspaces", "2"],
+    )
+    .await;
+    let (a, rev) = d.create().await;
+    let path = format!("{a}/merge");
+    let mut spec = json!({"revision":rev, "onto_id":&a[1..], "onto_revision":rev});
+    let mut invalid = spec.clone();
+    invalid["save"] = json!(true);
+    d.request(&path, Some(&invalid), "", 400).await;
+    spec["onto_revision"] = json!("HEAD");
+    d.request(&path, Some(&spec), "", 404).await;
+    spec["onto_revision"] = json!(rev);
+    let result = d.request(&path, Some(&spec), "", 201).await;
+    assert_ne!(result["workspace"]["head"], rev);
+    d.request(&path, Some(&spec), "", 507).await;
+    d.stop().await;
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn merge_over_budget_retires_the_unpublished_base_and_result() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let d = Daemon::with_flags(
+        root,
+        None,
+        &["--workspaces-root", "spaces", "--workspace-max-bytes", "25"],
+    )
+    .await;
+    // Each input fits with one extra five-byte file. Together they need 29.
+    let (a, a0) = d.create().await;
+    let (b, b0) = d.fork(&a, &a0).await;
+    let mut revisions = vec![];
+    for (path, rev, file) in [(&a, a0, "agent"), (&b, b0, "local")] {
+        let task = json!({
+            "revision":rev, "save":true, "include_new":[file],
+            "commands":[format!("printf {file} > {file}")]
+        });
+        let job = d.job(path, &task, "").await;
+        revisions.push(d.wait(&job, "completed").await["workspace"]["saved"]["revision"].clone());
+    }
+    let spec = json!({"revision":revisions[0], "onto_id":&b[1..], "onto_revision":revisions[1]});
+    d.request(&format!("{a}/merge"), Some(&spec), "", 507).await;
+    for (path, rev) in [&a, &b].into_iter().zip(revisions) {
+        assert_eq!(d.request(path, None, "", 200).await["head"], rev);
+        d.delete(path, 204).await;
+    }
+    assert!(!fs::read_dir(root.join("spaces"))
+        .unwrap()
+        .flatten()
+        .any(|e| e.path().join("store.git").is_dir()));
+    d.stop().await;
+}
+
 #[tokio::test]
 async fn fork_validates_input_and_rolls_back_catalog_failure() {
     let tmp = fixture();

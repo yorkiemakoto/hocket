@@ -93,6 +93,46 @@ Check `git diff` and `git status`, then remove the trials when done.
 /hocket drop all
 ```
 
+## Merge with your latest edits
+
+Suppose `minimal` fixes the capacity check while you add a regression
+test locally. Keep the trial. If the test is in a new file, stage that
+file first so Git tracks it. Then run this before dropping the trials.
+
+```text
+/hocket merge minimal checked
+/hocket diff checked
+```
+
+Hocket combines the saved fix with your current tracked files, using
+the snapshot from `/hocket start` as their common ancestor. It puts the
+result in a **new trial** named `checked`. The diff shows what would
+change in your current checkout. Your test is already there, so it
+doesn't appear as an addition. Your branch, index and files stay intact.
+
+Ask DSH to run your test suite on the combined revision.
+
+> Run hocket_run on checked with verify=true and command
+> `python3 -m unittest`. Discard test writes and show me the result.
+
+Review the command and approve it once. A successful exit records the
+task ID. Choose a test that exercises the change. A zero exit code only
+confirms that command succeeded. Ordinary reads and previous test runs
+cannot mark a merge verified. Run `/hocket diff checked` again, inspect
+the patch and copy its `/hocket apply checked REVISION` line to accept.
+Saving, forking or starting another approved verification clears the
+check and review for the resulting trial.
+
+If both sides edit the same lines, Hocket lists conflicts and leaves
+the trial and local files intact. Adjust the fix in a fork and try again.
+If local HEAD or tracked files move after the merge, apply stops. Merge
+again under a fresh name. A further merge uses that trial's own starting
+snapshot. Untracked collisions and incomplete patches also stop the operation.
+
+Merge needs Git 2.38+ on the daemon host and room for two extra workspaces
+during preparation. The temporary local snapshot is removed after the
+merge. The new trial counts toward the eight-trial limit.
+
 ## Stop when one fix passes
 
 Use `strategy: "adaptive"` when you want one working patch. Start two trials
@@ -195,7 +235,8 @@ run. Parallelism reduced waiting time here without reducing token use.
 | `/hocket start a b` | Capture the current tracked files once and fork independent trials. Choose one to eight names such as `a` or `fix-2`. |
 | `/hocket list` | Show trial names, recorded revisions and omitted file counts for this session. |
 | `/hocket fork a c` | Start `c` from the saved files in `a`. Later saves in either trial stay separate. |
-| `/hocket diff a` | Show the cumulative Git diff from the starting snapshot. |
+| `/hocket merge a checked` | Combine `a` with the current tracked files in `checked`. Retest before applying. |
+| `/hocket diff a` | Show the cumulative Git diff from the starting snapshot or the local snapshot used for merge. |
 | `/hocket apply a REVISION` | Check the exact reviewed patch and apply it to your working tree. The real index and branch stay unchanged. |
 | `/hocket drop a` or `/hocket drop all` | Delete the selected workspace or the group and forget its session bindings. Task records and logs remain. |
 
@@ -223,6 +264,8 @@ run. Parallelism reduced waiting time here without reducing token use.
   `state`, `stdout`, `stderr` and `error`. The result also includes the task
   ID, current revision and omitted file count. The plugin keeps the last
   16,384 characters per log. Daemon output limits still apply.
+- `hocket_run({ trial: "checked", command: "python3 -m unittest", verify: true })`
+  runs a check on a merged trial and discards writes. It rejects `save: true`.
 - `hocket_run({ trial: "a", command: "echo ready > check.txt", save: true, include_new: ["check.txt"] })`
   saves changes on success. Declare each new file to keep. Other new files
   count toward `omitted`. Failed commands and tests with `save: false` leave

@@ -75,6 +75,12 @@ Approve the two extra model requests and each host command separately.
 Commands run outside the DSH sandbox. Review the diffs and bring one
 patch back without changing your Git index.
 
+**Kept editing while the agent worked?** Run `/hocket merge minimal checked`.
+Hocket combines the saved fix with your latest tracked files in a separate
+trial. [Retest and review the result](plugins/dsh/README.md#merge-with-your-latest-edits)
+before applying it. If both sides changed the same lines, Hocket reports
+the conflicting files and leaves your checkout alone.
+
 Suppose a reviewer approved revision `r1` and the original agent has already
 saved `r2`. A test can still read `r1`. To try another fix, fork `r1` and
 save in the child. The original workspace stays at `r2`.
@@ -96,7 +102,7 @@ Use `child["id"]` and `child["head"]` for the next task. A fork shares the
 read-only Git base and keeps a private history. The next command gets its
 own checkout. Forks preserve files only, so your client keeps the conversation.
 
-[Run the complete example](docs/workspaces.md#try-it-locally) · [Choose a revision](docs/workspaces.md#fork-a-retained-revision) · [Upgrade an existing store](docs/workspaces.md#upgrades-and-recovery)
+[Run the complete example](docs/workspaces.md#try-it-locally) · [Choose a revision](docs/workspaces.md#fork-a-retained-revision) · [Merge a fork](docs/workspaces.md#merge-a-fork) · [Upgrade an existing store](docs/workspaces.md#upgrades-and-recovery)
 
 ## How it works
 

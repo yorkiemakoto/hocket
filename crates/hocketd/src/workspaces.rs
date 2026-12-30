@@ -1,6 +1,6 @@
 //! Optional workspace endpoints. No Git or SQLite calls on runtime threads.
 use super::*;
-use hocket_core::workspace::{Workspace, WorkspaceTask};
+use hocket_core::workspace::{MergedWorkspace, Workspace, WorkspaceMerge, WorkspaceTask};
 use std::path::PathBuf;
 
 #[derive(Deserialize)]
@@ -62,6 +62,20 @@ pub(super) async fn fork(
     })
     .await?;
     Ok((StatusCode::CREATED, Json(ws)))
+}
+
+pub(super) async fn merge(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<Box<RawValue>>, JsonRejection>,
+) -> Result<(StatusCode, Json<MergedWorkspace>), ApiError> {
+    let Path(id) = path?;
+    let spec: WorkspaceMerge = object(payload)?;
+    let merged = blocking(state, move |scheduler| {
+        scheduler.merge_workspace(&id, &spec)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(merged)))
 }
 
 pub(super) async fn submit(

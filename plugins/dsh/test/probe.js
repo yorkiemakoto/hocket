@@ -2,6 +2,7 @@
 // Supply explicit tool calls, fixture streams and scripted approvals.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { writeFile } from "node:fs/promises";
 import { setTimeout as wait } from "node:timers/promises";
 
 export const name = "hocket-probe";
@@ -96,6 +97,16 @@ async function probe(ctx) {
   assert.equal(streams, 3);
   assert.deepEqual(approvals.slice(5), ["hocket_parallel", "hocket_run", "hocket_run"]);
   assert.equal(await call("hocket_diff", { trial: "alternate" }), "");
+  await writeFile("notes", "newer local edit\n");
+  assert.match(await command("merge local checked"), /verify=true/);
+  assert.doesNotMatch(await command("diff checked"), /hocket apply/);
+  agent.session.append("turn/start", { turn: 4 });
+  const tested = await call("hocket_run", { trial: "checked", verify: true,
+    command: "grep -qx one answer && grep -qx 'newer local edit' notes" });
+  agent.session.append("turn/end", { turn: 4, reason: { kind: "completed" } });
+  assert.equal(tested.state, "completed", tested.error);
+  assert.ok((await command("diff checked")).endsWith("/hocket apply checked " + tested.revision));
+  await command("apply checked " + tested.revision);
   await command("drop all");
 }
 
