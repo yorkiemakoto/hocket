@@ -7,6 +7,10 @@ see [64 concurrent sessions](repair-sessions.md) and the
 [1,024-repair batch](repair-w4.md). The former checks progress every
 2.5 seconds. The latter times short Git checks in a shared client queue.
 
+For real model requests on public issues, see the [three-arm DSH repair
+comparison](dsh-comparison.md). It scores the patch chosen before a separate
+regression check and reports how often another candidate could have passed.
+
 For persistent workspaces, choose the measurement that matches your question.
 
 | Question | Measurement | Reproduce |

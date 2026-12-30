@@ -168,18 +168,23 @@ This saves a check. Both model requests still count. Use deterministic checks.
 
 ### Trade-offs in a 20-issue trial
 
-On the same 20 public Flask, pytest and xarray issues, DeepSeek Flash
-used 31 requests in adaptive mode and 40 in fixed parallel mode. Adaptive
-used 11.7% fewer tokens overall, but median time including workspace
-creation rose from 3.11 to 3.31 seconds. Fixed parallel solved 14 issues
-under the selected tests and adaptive solved 13. We supplied file excerpts,
-scripted approvals and ran each mode once per issue. Cache hits differed
-substantially, so fewer requests did not translate into lower fees here.
+In a [three-way DeepSeek Flash comparison](../../docs/dsh-comparison.md),
+one native DSH attempt passed 13 of 20 issues. Parallel and Adaptive
+passed the same 14 after the selected patches were checked again in clean
+trees. Adaptive made 28 model requests against Parallel's 40 and used
+22% fewer tokens. Total time was similar (108.20 vs 106.82 seconds).
+Native DSH was fastest at 69.63 seconds.
 
-Review the patch even after a pass. For [xarray #3676](https://github.com/pydata/xarray/issues/3676),
-the adaptive fallback handled a `DataArray` but assumed every other
-non-dataset argument also provided `to_dataset()`. A separate compatibility
-check caught a regression on `Dataset.merge({"right": 2})`.
+Use Adaptive to avoid a second request when the first check passes. Use
+Parallel to inspect both fixes. Only [xarray #2097](https://github.com/pydata/xarray/issues/2097)
+separated either mode from the one-shot baseline in this sample.
+Each strategy ran once per issue with supplied excerpts and scripted
+approvals. Actual charges per strategy were unavailable.
+
+Review the patch even after a pass. In an earlier pilot, an adaptive
+fix for [xarray #3676](https://github.com/pydata/xarray/issues/3676)
+broke `Dataset.merge({"right": 2})`. The new comparison included that
+compatibility check before sampling and kept it out of patch selection.
 
 ## Worked example with Requests
 
