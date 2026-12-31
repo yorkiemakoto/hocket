@@ -317,8 +317,12 @@ async fn run(case: Case) {
                 }
             }
             if task.state == TaskState::Running && stream_seen {
-                assert!(released && task.leases.cpu && task.leases.io);
-                resumed = true;
+                if resumed {
+                    assert_eq!(task.leases, LeaseSummary::default(), "teardown");
+                } else {
+                    assert!(released && task.leases.cpu && task.leases.io);
+                    resumed = true;
+                }
             }
             if task.state.is_terminal() {
                 assert_eq!(task.leases, LeaseSummary::default());

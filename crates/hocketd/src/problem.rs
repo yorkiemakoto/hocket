@@ -87,6 +87,12 @@ impl From<HocketError> for ApiError {
         match &err {
             HocketError::IdempotencyConflict => Self::conflict("idempotency_conflict", detail)
                 .with_instance("/v1/tasks"),
+            HocketError::TaskLimit(_) => Self::new(
+                StatusCode::TOO_MANY_REQUESTS, "task_limit", "Too Many Requests", detail,
+            ),
+            HocketError::DiskPressure => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE, "disk_pressure", "Service Unavailable", detail,
+            ),
             HocketError::Storage(_) => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "storage_unavailable",

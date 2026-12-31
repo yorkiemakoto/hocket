@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -117,8 +117,61 @@ pub struct TaskCounts {
     pub failed: usize,
 }
 
+impl TaskCounts {
+    fn bucket(&mut self, state: TaskState) -> Option<&mut usize> {
+        match state {
+            TaskState::Completed => Some(&mut self.completed),
+            TaskState::Cancelled => Some(&mut self.cancelled),
+            TaskState::Failed => Some(&mut self.failed),
+            TaskState::Admitted => Some(&mut self.queued),
+            s if s.is_suspended() => Some(&mut self.suspended),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Registry {
+    tasks: HashMap<TaskId, Task>,
+    order: BTreeSet<(u64, TaskId)>,
+    counts: TaskCounts,
+}
+
+impl Registry {
+    fn put(&mut self, task: Task) {
+        let id = task.id.clone();
+        let created = task.created_at;
+        let state = task.state;
+        if let Some(old) = self.tasks.insert(id.clone(), task) {
+            if old.created_at != created {
+                self.order.remove(&(old.created_at, old.id));
+                self.order.insert((created, id));
+            }
+            if old.state == state {
+                return;
+            }
+            self.unaccount(old.state);
+        } else {
+            self.order.insert((created, id));
+        }
+        self.counts.total += 1;
+        self.counts.active += usize::from(!state.is_terminal());
+        if let Some(count) = self.counts.bucket(state) {
+            *count += 1;
+        }
+    }
+
+    fn unaccount(&mut self, state: TaskState) {
+        self.counts.total -= 1;
+        self.counts.active -= usize::from(!state.is_terminal());
+        if let Some(count) = self.counts.bucket(state) {
+            *count -= 1;
+        }
+    }
+}
+
 struct TaskStoreInner {
-    tasks: RwLock<HashMap<TaskId, Task>>,
+    tasks: RwLock<Registry>,
     events: broadcast::Sender<Task>,
 }
 
@@ -133,7 +186,7 @@ impl Default for TaskStore {
         let (events, _) = broadcast::channel(1024);
         Self {
             inner: Arc::new(TaskStoreInner {
-                tasks: RwLock::new(HashMap::new()),
+                tasks: RwLock::default(),
                 events,
             }),
         }
@@ -158,29 +211,58 @@ impl TaskStore {
 
     /// Insert or replace a task.
     pub fn insert(&self, task: Task) {
-        let snapshot = {
-            let mut tasks = self.write();
-            tasks.insert(task.id.clone(), task.clone());
-            task
-        };
-        self.publish(snapshot);
+        self.write().put(task.clone());
+        self.publish(task);
     }
 
     /// Read a task snapshot.
     pub fn get(&self, id: &str) -> Option<Task> {
-        self.read().get(id).cloned()
+        self.read().tasks.get(id).cloned()
     }
 
     /// Snapshot of every task, ordered by creation time.
     pub fn list(&self) -> Vec<Task> {
-        let mut tasks: Vec<Task> = self.read().values().cloned().collect();
-        tasks.sort_by_key(|t| t.created_at);
-        tasks
+        self.page(None, 0, usize::MAX).0
+    }
+
+    /// Clone only the requested page, with a stable task-id tie break.
+    /// The second value indicates that another matching task exists.
+    pub fn page(
+        &self,
+        filter: Option<TaskState>,
+        offset: usize,
+        limit: usize,
+    ) -> (Vec<Task>, bool) {
+        let registry = self.read();
+        let mut matches = registry
+            .order
+            .iter()
+            .map(|(_, id)| &registry.tasks[id])
+            .filter(|task| filter.is_none_or(|state| state == task.state))
+            .skip(offset);
+        let items = matches.by_ref().take(limit).cloned().collect();
+        (items, matches.next().is_some())
+    }
+
+    pub(crate) fn expired(&self, now: u64) -> Vec<TaskId> {
+        self.read().tasks.values()
+            .filter(|task| task.state.is_terminal() && !task.spec.keep_worktree &&
+                matches!(task.retention, Some(crate::model::TaskRetention::Until(at)) if at <= now))
+            .map(|task| task.id.clone())
+            .collect()
+    }
+
+    pub(crate) fn forget(&self, id: &str) {
+        let mut registry = self.write();
+        if let Some(task) = registry.tasks.remove(id) {
+            registry.order.remove(&(task.created_at, task.id));
+            registry.unaccount(task.state);
+        }
     }
 
     /// Number of tasks in the store.
     pub fn len(&self) -> usize {
-        self.read().len()
+        self.read().counts.total
     }
 
     /// Whether the store holds no tasks.
@@ -190,17 +272,10 @@ impl TaskStore {
 
     /// Mutate a task in place and bump `updated_at`.
     pub fn update(&self, id: &str, f: impl FnOnce(&mut Task)) -> Result<()> {
-        let snapshot = {
-            let mut guard = self.write();
-            let task = guard
-                .get_mut(id)
-                .ok_or_else(|| HocketError::UnknownTask(id.to_string()))?;
+        self.update_with(id, |task| {
             f(task);
-            task.updated_at = now_ms();
-            task.clone()
-        };
-        self.publish(snapshot);
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Like [`TaskStore::update`], but the closure may fail.
@@ -212,13 +287,15 @@ impl TaskStore {
     pub fn update_with(&self, id: &str, f: impl FnOnce(&mut Task) -> Result<()>) -> Result<()> {
         let snapshot = {
             let mut guard = self.write();
-            let task = guard
-                .get_mut(id)
+            let mut next = guard
+                .tasks
+                .get(id)
+                .cloned()
                 .ok_or_else(|| HocketError::UnknownTask(id.to_string()))?;
-            let mut next = task.clone();
             f(&mut next)?;
+            next.id = id.to_owned();
             next.updated_at = now_ms();
-            *task = next.clone();
+            guard.put(next.clone());
             next
         };
         self.publish(snapshot);
@@ -227,62 +304,27 @@ impl TaskStore {
 
     /// Apply a validated state transition.
     pub fn transition(&self, id: &str, next: TaskState) -> Result<TaskState> {
-        let (state, snapshot) = {
-            let mut guard = self.write();
-            let task = guard
-                .get_mut(id)
-                .ok_or_else(|| HocketError::UnknownTask(id.to_string()))?;
-            let state = task.state.transition(next)?;
-            task.state = state;
-            task.updated_at = now_ms();
-            (state, task.clone())
-        };
-        self.publish(snapshot);
-        Ok(state)
+        self.update_with(id, |task| {
+            task.state = task.state.transition(next)?;
+            Ok(())
+        })?;
+        Ok(next)
     }
 
     /// Move a task to `Failed` and record the error. A task that already
     /// reached a terminal state only gets its error recorded.
     pub fn fail(&self, id: &str, error: impl Into<String>) -> Result<()> {
-        let snapshot = {
-            let mut guard = self.write();
-            let task = guard
-                .get_mut(id)
-                .ok_or_else(|| HocketError::UnknownTask(id.to_string()))?;
+        self.update(id, |task| {
             task.error = Some(error.into());
             if !task.state.is_terminal() {
                 task.state = TaskState::Failed;
             }
-            task.updated_at = now_ms();
-            task.clone()
-        };
-        self.publish(snapshot);
-        Ok(())
+        })
     }
 
-    /// Aggregate counts.
+    /// Aggregate counts, updated under the same lock as each snapshot.
     pub fn counts(&self) -> TaskCounts {
-        let guard = self.read();
-        let mut counts = TaskCounts {
-            total: guard.len(),
-            ..TaskCounts::default()
-        };
-        for task in guard.values() {
-            match task.state {
-                TaskState::Completed => counts.completed += 1,
-                TaskState::Cancelled => counts.cancelled += 1,
-                TaskState::Failed => counts.failed += 1,
-                TaskState::Admitted => counts.queued += 1,
-                state if state.is_suspended() => counts.suspended += 1,
-                _ => {}
-            }
-        }
-        counts.active = counts
-            .total
-            .saturating_sub(counts.completed)
-            .saturating_sub(counts.failed)
-            .saturating_sub(counts.cancelled);
-        counts
+        self.read().counts
     }
 
     /// Wait until the task reaches `state`, fails, or the timeout expires.
@@ -330,14 +372,14 @@ impl TaskStore {
         }
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<TaskId, Task>> {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Registry> {
         self.inner
             .tasks
             .read()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<TaskId, Task>> {
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Registry> {
         self.inner
             .tasks
             .write()
@@ -446,6 +488,37 @@ mod tests {
         assert_eq!(counts.completed, 1);
         assert_eq!(counts.active, 0);
         assert!(store.transition(&id, TaskState::Running).is_err());
+    }
+
+    #[test]
+    fn pagination_and_live_counts_follow_replacement_and_collection() {
+        let store = TaskStore::new();
+        for id in ["c", "a", "b"] {
+            let mut task = Task::new(id.into(), spec());
+            task.created_at = 5;
+            store.insert(task);
+        }
+        let (page, more) = store.page(None, 1, 1);
+        assert!(more);
+        assert_eq!(page[0].id, "b");
+        store.fail("b", "failed").unwrap();
+        let mut old = store.get("c").unwrap();
+        old.created_at = 1;
+        store.insert(old);
+        store.forget("b");
+        assert_eq!(
+            store.counts(),
+            TaskCounts {
+                total: 2,
+                active: 2,
+                queued: 2,
+                ..Default::default()
+            }
+        );
+        let (page, more) = store.page(Some(TaskState::Admitted), 0, 2);
+        assert!(!more);
+        assert_eq!([&page[0].id[..], &page[1].id[..]], ["c", "a"]);
+        assert!(store.page(None, usize::MAX, 2).0.is_empty());
     }
 
     #[test]

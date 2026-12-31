@@ -73,7 +73,10 @@ impl AppState {
         })
         .await
         .map_err(|err| HocketError::Worktree(format!("submission failed: {err}")))??;
-        let task = self.scheduler.task(&id).expect("published submission");
+        let task = self
+            .scheduler
+            .task(&id)
+            .ok_or_else(|| HocketError::UnknownTask(id.clone()))?;
         Ok((id, task.state))
     }
 
@@ -84,23 +87,10 @@ impl AppState {
         limit: usize,
         offset: usize,
     ) -> TaskListResponse {
-        let mut tasks = self.scheduler.tasks();
-        if let Some(filter) = filter {
-            tasks.retain(|task| task.state == filter);
-        }
-        let total = tasks.len();
-        let items: Vec<TaskResource> = tasks
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .map(TaskResource::from)
-            .collect();
+        let (tasks, more) = self.scheduler.store().page(filter, offset, limit);
+        let items: Vec<TaskResource> = tasks.into_iter().map(TaskResource::from).collect();
         let next = offset.saturating_add(items.len());
-        let next_cursor = if next < total {
-            Some(next.to_string())
-        } else {
-            None
-        };
+        let next_cursor = if more { Some(next.to_string()) } else { None };
         TaskListResponse { items, next_cursor }
     }
 

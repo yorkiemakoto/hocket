@@ -11,12 +11,14 @@ use tokio::time::Instant;
 
 use crate::database::{storage, Database, Record};
 use crate::error::{HocketError, Result};
-use crate::exec::{append_command_output, CommandExecutor, CommandPolicy, CommandResult};
+use crate::exec::{
+    append_limited, check_log_budget, CommandExecutor, CommandPolicy, CommandResult,
+};
 use crate::ledger::{Lease, LedgerConfig, ResourceLedger};
 use crate::llm::LlmClient;
 use crate::lock;
 use crate::metrics::{Metrics, MetricsSnapshot};
-use crate::model::{now_ms, LeaseSummary, Task, TaskId, TaskSpec, TaskState};
+use crate::model::{now_ms, LeaseSummary, Task, TaskId, TaskRetention, TaskSpec, TaskState};
 use crate::singleflight::{self, Singleflight};
 use crate::state::TaskStore;
 use crate::workspace::{
@@ -24,6 +26,9 @@ use crate::workspace::{
     WorkspaceTask,
 };
 use crate::worktree::WorktreeBackend;
+
+mod retention;
+pub use retention::TaskLimits;
 
 /// Scheduler sizing and paths.
 #[derive(Debug, Clone)]
@@ -130,6 +135,9 @@ pub struct Backends {
 
 struct SchedulerInner {
     config: SchedulerConfig,
+    limits: TaskLimits,
+    disk_roots: Vec<PathBuf>,
+    cleanup: tokio::sync::Semaphore,
     ledger: ResourceLedger,
     store: TaskStore,
     metrics: Metrics,
@@ -269,7 +277,14 @@ impl PreparedSubmission {
 impl TaskScheduler {
     /// Build a scheduler without starting the admission loop.
     pub fn new(config: SchedulerConfig, backends: Backends) -> Self {
-        Self::build(config, backends, None, None)
+        Self::build(
+            config,
+            backends,
+            None,
+            None,
+            TaskLimits::default(),
+            Vec::new(),
+        )
     }
 
     fn build(
@@ -277,6 +292,8 @@ impl TaskScheduler {
         backends: Backends,
         database: Option<Database>,
         workspaces: Option<Store>,
+        limits: TaskLimits,
+        disk_roots: Vec<PathBuf>,
     ) -> Self {
         let metrics = Metrics::new();
         let ledger = ResourceLedger::new(
@@ -291,6 +308,9 @@ impl TaskScheduler {
             inner: Arc::new(SchedulerInner {
                 singleflight: Singleflight::new(metrics.clone()),
                 config,
+                limits,
+                disk_roots,
+                cleanup: tokio::sync::Semaphore::new(2),
                 ledger,
                 store: TaskStore::new(),
                 metrics,
@@ -331,15 +351,45 @@ impl TaskScheduler {
         path: PathBuf,
         workspaces: Option<WorkspaceConfig>,
     ) -> Result<Self> {
+        Self::start_limited(
+            config,
+            backends,
+            Some(path),
+            workspaces,
+            TaskLimits::default(),
+        )
+        .await
+    }
+
+    /// Start a scheduler with admission and retention policies. Recovery honors
+    /// existing admissions even when the new limits are lower.
+    pub async fn start_limited(
+        config: SchedulerConfig,
+        backends: Backends,
+        path: Option<PathBuf>,
+        workspaces: Option<WorkspaceConfig>,
+        limits: TaskLimits,
+    ) -> Result<Self> {
         let scheduler = tokio::task::spawn_blocking(move || {
             // Opening the database can reconcile interrupted tasks. Reject
             // invalid roots first, including for callers outside hocketd.
             config.prepare_roots()?;
+            let disk_roots = limits.disk_roots(&config, path.as_deref(), workspaces.as_ref())?;
+            let Some(path) = path else {
+                if workspaces.is_some() {
+                    return Err(HocketError::InvalidSpec(
+                        "workspaces require a database".into(),
+                    ));
+                }
+                return Ok(Self::build(
+                    config, backends, None, None, limits, disk_roots,
+                ));
+            };
             let store = workspaces
                 .map(|opts| Store::open(opts, &config, &path))
                 .transpose()?;
-            let (db, records) = Database::open_with(&path, store.as_ref())?;
-            let scheduler = Self::build(config, backends, Some(db), store);
+            let (db, records) = Database::open_with(&path, store.as_ref(), limits.retention)?;
+            let scheduler = Self::build(config, backends, Some(db), store, limits, disk_roots);
             for Record {
                 task,
                 key,
@@ -359,6 +409,9 @@ impl TaskScheduler {
                         .push_back(QueuedTask::new(task.id.clone(), deadline));
                 }
                 scheduler.inner.store.insert(task);
+            }
+            if scheduler.inner.limits.retention.is_some() {
+                scheduler.reap()?;
             }
             Ok::<_, HocketError>(scheduler)
         })
@@ -497,6 +550,9 @@ impl TaskScheduler {
         if let Some(id) = key.and_then(|key| retries.get(key)) {
             return self.replay(id, &spec, &binding);
         }
+        // The retry lock serializes all publishers. Reject before reserving
+        // an id, key, workspace writer or durable row.
+        self.check_capacity()?;
         let mut lifecycle = lock(&self.inner.lifecycle);
         if lifecycle.closed {
             return Err(HocketError::ShuttingDown);
@@ -773,6 +829,13 @@ impl TaskScheduler {
 
     async fn admission_loop(self) {
         let mut workers = JoinSet::new();
+        let period = self
+            .inner
+            .limits
+            .retention
+            .map(|ttl| ttl.clamp(Duration::from_secs(1), Duration::from_secs(30)));
+        let mut next_reap = period.map(|d| Instant::now() + d);
+        let reaping = Arc::new(tokio::sync::Semaphore::new(1));
         loop {
             let mut cancellation = None;
             let (waiting, deadline) = {
@@ -825,6 +888,18 @@ impl TaskScheduler {
                 _ = self.inner.wake_admission.notified() => {}
                 _ = self.inner.ledger.wait_for_capacity(), if waiting => {}
                 _ = wait_for_deadline(deadline) => {}
+                _ = wait_for_deadline(next_reap) => {
+                    next_reap = period.map(|d| Instant::now() + d);
+                    if let Ok(permit) = reaping.clone().try_acquire_owned() {
+                        let scheduler = self.clone();
+                        workers.spawn_blocking(move || {
+                            let _permit = permit;
+                            if let Err(err) = scheduler.reap() {
+                                scheduler.stop_on_error(&err);
+                            }
+                        });
+                    }
+                }
                 result = workers.join_next(), if !workers.is_empty() => {
                     if let Some(Err(err)) = result {
                         tracing::error!(error = %err, "task worker failed");
@@ -893,6 +968,7 @@ impl TaskScheduler {
                 "task backend panicked".into(),
             )),
         };
+        let uncertain = matches!(failure, Some(HocketError::UncertainCheckout(_)));
         if let Some(input) = task.workspace {
             self.finish_workspace(&queued, input, baseline, &mut cancel, failure, leases)
                 .await;
@@ -900,6 +976,9 @@ impl TaskScheduler {
             return;
         }
 
+        if uncertain {
+            self.quarantine(id);
+        }
         // Keep the cancellation receiver alive through the terminal write.
         // A request racing the final decision waits for its committed result.
         if let Some(error) = failure {
@@ -912,18 +991,15 @@ impl TaskScheduler {
             }
         }
 
-        // A cancelled LLM call must not hold a stream during filesystem I/O.
-        if leases.llm.take().is_some() {
-            self.record_leases(id, &leases);
-        }
-        // After a storage fault preserve uncertain worktrees for inspection.
-        let cleanup = if self.check_storage().is_ok() {
+        // Keep the worker and cancellation receiver live, but bound teardown
+        // separately from compute, including when waiting for a cleanup slot.
+        leases.release_all();
+        self.record_leases(id, &leases);
+        let cleanup = if !uncertain && self.check_storage().is_ok() {
             self.finish(id, &spec).await
         } else {
             Ok(())
         };
-        leases.release_all();
-
         let cancelled = *cancel.borrow();
         let expired = !cancelled && queued.expired();
         if cancelled || expired {
@@ -1031,6 +1107,9 @@ impl TaskScheduler {
         }
         leases.release_all();
         let quarantine = matches!(failure, Some(HocketError::UncertainCheckout(_)));
+        if quarantine {
+            self.quarantine(id);
+        }
         if queued.expired() || *cancel.borrow() {
             self.cancel_task(id, queued.expired()).await;
         } else if let Some(error) = failure {
@@ -1117,8 +1196,7 @@ impl TaskScheduler {
         if *cancel.borrow() || queued.expired() {
             return Ok(());
         }
-        let output_dir = self.inner.config.outputs_root.join(id);
-        tokio::fs::create_dir_all(&output_dir).await?;
+        let output_dir = self.create_outputs(id).await?;
         // Checkpoints must never be dropped by select! An abandoned blocking
         // write could otherwise finish after the terminal snapshot.
         self.checkpoint(id, TaskState::Running, leases.summary(), None, None)
@@ -1210,7 +1288,12 @@ impl TaskScheduler {
 
         if !was_leader {
             // The leader persisted its own copy; persist the shared result here.
-            append_command_output(output_dir, &result).await?;
+            append_limited(
+                output_dir,
+                &result,
+                self.inner.backends.executor.max_log_bytes(),
+            )
+            .await?;
         }
         check_result(command, &result, timeout)
     }
@@ -1263,6 +1346,12 @@ impl TaskScheduler {
         // held while llm.txt is written.
         leases.llm = None;
         self.record_leases(id, leases);
+        check_log_budget(
+            output_dir,
+            self.inner.backends.executor.max_log_bytes(),
+            text.len(),
+        )
+        .await?;
         tokio::fs::write(output_dir.join("llm.txt"), &text).await?;
 
         let (cpu, io) = self.inner.ledger.acquire_compute().await;
@@ -1284,6 +1373,7 @@ impl TaskScheduler {
     async fn remove_worktree(&self, path: &Path) -> Result<()> {
         let backend = self.inner.backends.worktree.clone();
         let path = path.to_path_buf();
+        let _permit = self.inner.cleanup.acquire().await.expect("cleanup gate");
         tokio::task::spawn_blocking(move || backend.remove(&path))
             .await
             .map_err(|err| HocketError::Worktree(format!("worktree task failed: {err}")))?
@@ -1348,8 +1438,8 @@ impl TaskScheduler {
         }
         task.error = error;
         task.updated_at = now_ms();
-        if state == TaskState::Running {
-            task.output_dir = Some(self.inner.config.outputs_root.join(id));
+        if state.is_terminal() {
+            task.schedule_expiry(self.inner.limits.retention);
         }
         if let Some(db) = &self.inner.database {
             self.check_storage()?;
@@ -2058,6 +2148,76 @@ mod tests {
         fn remove(&self, _path: &Path) -> Result<()> {
             Err(HocketError::Worktree("cannot remove worktree".into()))
         }
+    }
+
+    #[tokio::test]
+    async fn stalled_cleanup_releases_compute_and_shutdown_still_drains() {
+        struct SlowRemove {
+            backend: PlainWorktreeBackend,
+            started: tokio::sync::Notify,
+            gate: Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+        impl WorktreeBackend for SlowRemove {
+            fn create(&self, repo: &Path, base: &str, id: &str) -> Result<PathBuf> {
+                self.backend.create(repo, base, id)
+            }
+
+            fn remove(&self, path: &Path) -> Result<()> {
+                self.started.notify_one();
+                lock(&self.gate)
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+                self.backend.remove(path)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = SchedulerConfig::new(dir.path().join("trees"), dir.path().join("out"));
+        config.cpu_slots = 1;
+        config.io_slots = 1;
+        let (release, gate) = std::sync::mpsc::channel();
+        let backend = Arc::new(SlowRemove {
+            backend: PlainWorktreeBackend::new(&config.worktrees_root).unwrap(),
+            started: tokio::sync::Notify::new(),
+            gate: Mutex::new(gate),
+        });
+        let scheduler = TaskScheduler::start(
+            config,
+            Backends {
+                worktree: backend.clone(),
+                executor: Arc::new(TokioCommandExecutor::new(Arc::new(NoopBackend))),
+                llm: Arc::new(MockLlmClient::new()),
+                policy: Arc::new(AllowAllPolicy),
+            },
+        );
+        let first = scheduler.submit(spec(&[], 0)).unwrap();
+        let wait = Duration::from_secs(5);
+        tokio::time::timeout(wait, backend.started.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            scheduler.task(&first).unwrap().leases,
+            LeaseSummary::default()
+        );
+        let mut second = spec(&[], 0);
+        second.keep_worktree = true;
+        let second = scheduler.submit(second).unwrap();
+        scheduler
+            .wait_for_state(&second, TaskState::Completed, wait)
+            .await
+            .unwrap();
+        assert!(!scheduler.task(&first).unwrap().state.is_terminal());
+        scheduler.begin_shutdown();
+        release.send(()).unwrap();
+        tokio::time::timeout(wait, scheduler.shutdown())
+            .await
+            .unwrap();
+        assert_eq!(scheduler.task(&first).unwrap().state, TaskState::Cancelled);
+        assert!(!scheduler
+            .task(&first)
+            .unwrap()
+            .worktree_path
+            .unwrap()
+            .exists());
     }
 
     struct CreateThenRemoveFails {

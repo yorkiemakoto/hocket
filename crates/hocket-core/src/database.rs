@@ -37,10 +37,14 @@ impl From<rusqlite::Error> for HocketError {
 impl Database {
     #[cfg(test)]
     pub fn open(path: &Path) -> Result<(Self, Vec<Record>)> {
-        Self::open_with(path, None)
+        Self::open_with(path, None, None)
     }
 
-    pub fn open_with(path: &Path, store: Option<&Store>) -> Result<(Self, Vec<Record>)> {
+    pub fn open_with(
+        path: &Path,
+        store: Option<&Store>,
+        retention: Option<Duration>,
+    ) -> Result<(Self, Vec<Record>)> {
         // No SQLite URI options, temporary databases or in-memory aliases.
         let mut db = Connection::open_with_flags(
             path,
@@ -130,6 +134,11 @@ impl Database {
         }
         for record in &mut records {
             if record.reconcile(now_ms())? {
+                if record.task.state == TaskState::Cancelled {
+                    record.task.schedule_expiry(retention);
+                } else {
+                    record.task.retention = Some(crate::TaskRetention::Quarantined);
+                }
                 catalog::finish(&tx, &record.task, &Charges::new())?;
                 update(&tx, &record.task)?;
             }
@@ -140,6 +149,23 @@ impl Database {
             store.reconcile(&db)?;
         }
         Ok((db, records))
+    }
+
+    // Remove the retry key and task in one commit, after checkout and output
+    // cleanup. Workspace revisions have an independent lifetime.
+    pub fn forget(&self, ids: &std::collections::HashSet<&str>, workspaces: bool) -> Result<()> {
+        let mut db = lock(&self.0);
+        let tx = db.transaction()?;
+        for id in ids {
+            if workspaces {
+                tx.execute("DELETE FROM workspace_cleanup WHERE task=?", [id])?;
+            }
+            if tx.execute("DELETE FROM tasks WHERE id=?", [id])? != 1 {
+                return Err(storage("task expiry lost its journal row"));
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn admit(&self, task: &Task, key: Option<&str>, deadline_ms: Option<u64>) -> Result<()> {
@@ -235,6 +261,24 @@ mod tests {
     }
 
     #[test]
+    fn expired_admission_gets_a_retention_window_on_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks");
+        let (db, _) = Database::open(&path).unwrap();
+        db.admit(&task(), Some("queued"), Some(0)).unwrap();
+        drop(db);
+        let (db, records) =
+            Database::open_with(&path, None, Some(Duration::from_secs(42))).unwrap();
+        let cancelled = &records[0].task;
+        let until = Some(crate::TaskRetention::Until(cancelled.updated_at + 42_000));
+        assert_eq!(cancelled.state, TaskState::Cancelled);
+        assert_eq!(cancelled.retention, until);
+        drop(db);
+        let (_, records) = Database::open(&path).unwrap();
+        assert_eq!(records[0].task.retention, until);
+    }
+
+    #[test]
     fn sqlite_full_rolls_back_revision_pin_and_task_together() {
         use crate::workspace::{Checkpoint, Workspace, WorkspaceConfig, WorkspaceTask};
         let tmp = tempfile::tempdir().unwrap();
@@ -254,7 +298,7 @@ mod tests {
             &path,
         )
         .unwrap();
-        let (db, _) = Database::open_with(&path, Some(&store)).unwrap();
+        let (db, _) = Database::open_with(&path, Some(&store), None).unwrap();
         let uuid = || uuid::Uuid::new_v4().to_string();
         let ws = Workspace {
             id: uuid(),

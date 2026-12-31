@@ -11,6 +11,12 @@ pub enum HocketError {
     /// The scheduler no longer accepts new tasks.
     #[error("scheduler is shutting down")]
     ShuttingDown,
+    /// The scheduler cannot admit another task until capacity is available.
+    #[error("task limit reached ({0})")]
+    TaskLimit(&'static str),
+    /// A configured storage root has insufficient or unknown free space.
+    #[error("insufficient free space or storage root unavailable")]
+    DiskPressure,
     /// A submission key already refers to a different spec.
     #[error("Idempotency-Key was reused with a different request body")]
     IdempotencyConflict,

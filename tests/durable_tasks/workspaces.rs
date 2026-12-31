@@ -21,7 +21,7 @@ fn git(root: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().into()
 }
 
-fn fixture() -> tempfile::TempDir {
+pub(super) fn fixture() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     let src = root.path().join("source");
     fs::create_dir(&src).unwrap();
@@ -114,6 +114,44 @@ impl Daemon {
             .unwrap();
         assert_eq!(res.status().as_u16(), code);
     }
+}
+
+#[tokio::test]
+async fn rejected_save_consumes_neither_key_nor_writer_and_expiry_preserves_revision() {
+    let dir = fixture();
+    let root = dir.path();
+    let flags = [
+        "--workspaces-root",
+        "spaces",
+        "--max-in-flight",
+        "1",
+        "--task-retention-secs",
+        "600",
+    ];
+    let d = Daemon::with_flags(root, None, &flags).await;
+    let (path, revision) = d.create().await;
+    let request = json!({"revision":revision,"commands":[],"save":true});
+    let busy = d.submit(&spec(&[], 60_000), "busy").await;
+    d.wait(&busy, "suspended_llm").await;
+    let refused = d
+        .request(&format!("{path}/tasks"), Some(&request), "save", 429)
+        .await;
+    assert_eq!(refused["code"], "task_limit");
+    d.stop().await;
+
+    let d = Daemon::with_flags(root, None, &flags).await;
+    let id = d.job(&path, &request, "save").await;
+    let saved = d.wait(&id, "completed").await["workspace"]["saved"]["revision"].clone();
+    assert_ne!(saved, revision);
+    d.stop().await;
+    limits::expire(root);
+    let d = Daemon::with_flags(root, None, &flags).await;
+    assert_eq!(
+        d.get("").await.json::<Value>().await.unwrap()["items"],
+        json!([])
+    );
+    assert_eq!(d.request(&path, None, "", 200).await["head"], saved);
+    d.stop().await;
 }
 
 #[tokio::test]

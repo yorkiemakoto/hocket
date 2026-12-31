@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -100,6 +100,17 @@ pub struct LeaseSummary {
     pub llm_streams: Vec<String>,
 }
 
+/// Artifact disposition recorded with a terminal checkpoint. Older snapshots
+/// have no disposition and are never implicitly enrolled in cleanup.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskRetention {
+    /// Some process may still be writing. Requires manual review.
+    Quarantined,
+    /// Earliest cleanup time in Unix milliseconds.
+    Until(u64),
+}
+
 /// A task as tracked by the scheduler.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
@@ -116,6 +127,9 @@ pub struct Task {
     pub worktree_path: Option<PathBuf>,
     /// Output directory holding `stdout.log`, `stderr.log` and `llm.txt`.
     pub output_dir: Option<PathBuf>,
+    /// Automatic retention or quarantine, if requested by the scheduler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<TaskRetention>,
     /// Leases currently held by the task future.
     pub leases: LeaseSummary,
     /// Creation time, milliseconds since the UNIX epoch.
@@ -127,6 +141,17 @@ pub struct Task {
 }
 
 impl Task {
+    // Called only at terminal publication, including an unstarted deadline
+    // discovered during recovery. Never infer eligibility from age alone.
+    pub(crate) fn schedule_expiry(&mut self, retention: Option<Duration>) {
+        if let Some(ttl) = retention {
+            if self.state.is_terminal() && !self.spec.keep_worktree && self.retention.is_none() {
+                let ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+                self.retention = Some(TaskRetention::Until(self.updated_at.saturating_add(ms)));
+            }
+        }
+    }
+
     /// Create a task in `Admitted` state.
     pub fn new(id: TaskId, spec: TaskSpec) -> Self {
         let now = now_ms();
@@ -137,6 +162,7 @@ impl Task {
             state: TaskState::Admitted,
             worktree_path: None,
             output_dir: None,
+            retention: None,
             leases: LeaseSummary::default(),
             created_at: now,
             updated_at: now,
