@@ -1,0 +1,21 @@
+# PyPI wheels for CPython 3.13 on macOS and glibc Linux, arm64 and x86_64.
+# Pin the full dependency graph so pip can enforce --require-hashes.
+pydantic-monty==1.7.0 \
+    --hash=sha256:e74fb9dc4f0b28dc600816ffc39a5aae5e67275b5b71152cb9e21a1dfd6e0665
+pydantic-monty-client==1.7.0 \
+    --hash=sha256:1ef44b7883943da6eb4d35168179b51064b2c4122643666eef16bc35ec36674a \
+    --hash=sha256:0a4abbd41ba66069c8d9e3eb1de43d9e028df716a09e64655f006700c5b7b104 \
+    --hash=sha256:fde7a6c55f9ba00a753713d05789a2e4397685c23fd672d809bec36304472dae \
+    --hash=sha256:e625bb7d8c9f76081806d46cb4bd0de05a312d9ff703031887d698c0ab1a51b2
+pydantic-monty-runtime==1.7.0 \
+    --hash=sha256:ebc0d9ece29d99917a2754b48c7ba3ec746011403ab1dc2bd073527c38f8c1fd \
+    --hash=sha256:206a7533bdb1743f6ac1d55dd608dbaca509da7d0c865a9ebc0ea3244d2ca112 \
+    --hash=sha256:061c3fc7a3a66726571b467c76aca4b0994b075332d6ce3915e6f79739df3580 \
+    --hash=sha256:e7636925b62abb56d411ca49c9be243858e2725c70658d8bd8bd87414901024a
+typing-extensions==4.15.0 \
+    --hash=sha256:f0fa19c6845758ab08074a0cfa8b7aecb71c999ca73d62883bc25cc018c4e548
+wasmtime==48.0.0 \
+    --hash=sha256:50e1ea81a3bec537d00e076722dfdc48978a56ea24619d8153aa1f75b11796b9 \
+    --hash=sha256:ea69889a3c51702e9da5f5f441027ca934f7758f8926a4ed167b0d6877f092e8 \
+    --hash=sha256:58544d539053dff7bd4cf30c40d7a540862d683013c0dfa6ba46a063f5b682f7 \
+    --hash=sha256:26fce3613fefbe29a28e9d659dca3326e800593858e5758cad086eb802b3b766

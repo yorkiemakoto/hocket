@@ -215,6 +215,17 @@ cargo run -p hocket-bench --release --locked -- --only compare
 
 For Monty, WASI and Pyodide, run [`scripts/bench-tools.sh`](../scripts/bench-tools.sh)
 first. It installs the optional toolchains under `target/bench-tools/`.
+Before extraction it checks each archive, including any reused download,
+against [pinned SHA-256 values](../scripts/bench/archives.sha256). Pip
+[checks wheel hashes](../scripts/bench/requirements.txt) for Monty,
+Wasmtime and their dependencies. Already installed tools are reused.
+Run `scripts/bench-tools.sh --force` to rebuild them from verified downloads.
+
+When updating the pins, use the release asset digests for CPython and WASI
+and the PyPI wheel digests for CPython 3.13 on macOS and glibc Linux
+(arm64 and x86-64). Verify the Pyodide tarball against npm's
+`dist.integrity` before recording its SHA-256.
+
 Provide Node on `PATH` for Pyodide. `HOCKET_BENCH_TOOLS`,
 `HOCKET_BENCH_SCRIPTS` and `HOCKET_BENCH_NODE` override the tool, driver
 and Node paths. The harness looks for a local Podman or Docker image and
