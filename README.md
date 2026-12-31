@@ -33,7 +33,7 @@ with your latest changes before applying it.
 > or enforced CPU or memory limit. See [operating limits](docs/limitations.md).
 
 To run two tasks with one CPU slot and one I/O slot on Linux or macOS,
-you need stable Rust with Cargo, a C compiler for bundled SQLite, Git, curl
+you need Rust 1.95 or later with Cargo, a C compiler for bundled SQLite, Git, curl
 and jq. No model credentials are needed.
 
 **Terminal 1** — build from source and leave the daemon running.
@@ -232,6 +232,9 @@ With two CPU and two I/O slots, 32 tasks finished in **207 ms** when
 their 200 ms mock waits could overlap. Running `sleep` inside commands
 held the slots and took **3,274 ms** including process overhead.
 [See the synthetic batch results and reproduction steps](docs/benchmarks.md#waiting-for-a-model).
+The separate [0.2 µs median](docs/benchmarks.md#other-scenarios) covers
+only uncontended lease operations. It excludes scheduling, model latency
+and task execution.
 
 ### One command across runtimes
 
