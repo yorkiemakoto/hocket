@@ -136,7 +136,14 @@ impl Store {
                 continue;
             };
             if db.is_base(id)? {
-                cow::reset(&self.dir(id)?)?;
+                let base = self.dir(id)?;
+                cow::reset(&base)?;
+                let cache = base.join(build::DIRECTORY);
+                if let Err(error) = fs::remove_dir_all(cache) {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(%id,%error,"discarded build cache metadata, could not remove files");
+                    }
+                }
             } else if !db.exists(id)? {
                 if let Err(error) = self.roots.retire(&self.config.root.join(id)) {
                     tracing::warn!(%id, %error,"preserving unverified workspace residue");
@@ -271,6 +278,16 @@ impl Database {
             [id],
             |r| r.get(0),
         )?)
+    }
+
+    // The lifecycle writer pins these owners until the import is published.
+    pub(super) fn cas_owners(&self, hash_len: usize) -> Result<Vec<String>> {
+        let conn = lock(&self.0);
+        let mut stmt = conn.prepare(
+            "SELECT id FROM workspace_bases WHERE length(commit_id)=? ORDER BY rowid DESC",
+        )?;
+        let rows = stmt.query_map([hash_len], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub(super) fn shared_base(&self, commit: &str) -> Result<Option<SharedBase>> {

@@ -214,8 +214,8 @@ A successful retry creates another workspace. Keep its ID for cleanup.
 Hocket imports the pinned commit and its file tree into a shallow Git
 repository. Workspaces created from the same commit in the same store
 read that base through Git alternates. The daemon never publishes edits
-to the base. Each workspace has its own objects, refs and head. Two
-commits with identical files still get separate bases.
+to the base. Each workspace has its own objects, refs and head. Different
+commits retain their own identities even when they share file contents.
 
 Each task gets a detached checkout with the index at the base. Saved changes
 appear as ordinary working directory edits. A save captures
@@ -223,23 +223,70 @@ the final files, including executable bits and deletions. Git staging, local
 commits, hooks, filters, empty directories, task logs and the task's home
 directory stay out of the snapshot.
 
+### Cross-commit storage
+
+Every new base first imports and verifies its own objects. Hocket then
+uses Git object IDs and pack checksums to find matching files in live
+bases of the same object format. It compares sealed files byte for byte
+before sharing an inode. Each base keeps its own name for the file.
+Removing one base leaves the others usable, even after a daemon restart
+or removal of the source repository. The last unlink frees the object.
+
+This works for loose objects and matching pack files. On Linux a new base
+with at least 1,024 distinct file blobs groups them by the first hexadecimal
+digit of the blob ID. Trees go into a separate pack. A one-file edit
+typically changes one or two of the sixteen blob packs and the tree pack.
+A large rewrite or different compression can leave fewer matches. Existing
+single-pack bases remain readable. There is no background repacking.
+
+Up to four workers write independent packs, reusing compressed entries
+and expanding deltas. Hocket verifies each checksum, recomputes object IDs,
+checks the index and rebuilds the root tree. Only the daemon's read-only
+objects can share hard links. The source repository and each command's
+writable files keep independent inodes. Allow temporary room for the new
+import before deduplication. [Logical quotas](#storage-limits) still apply.
+
+### Shared build cache
+
+Keep using the same build command. Two forks of the same revision can
+reuse compiler work files after the first successful build finishes
+cleanup. Each command still runs and the compiler decides what is fresh.
+Hocket leaves the environment, toolchain and project configuration alone.
+It requires no wrapper, shared writable target directory or `sccache`.
+
+| Single workspace command | Eligible files |
+| --- | --- |
+| `cargo build`, `cargo check`, `cargo test` | rustc's existing incremental files under `target/{debug,release}/incremental/`. Cargo builds the final binary and runs build scripts in the new checkout. |
+| `zig build` | Local `.zig-cache/` entries outside `tmp/`. |
+
+The pinned base, revision tree and exact command must match for a warm
+start. Hocket skips shell pipelines, command lists, explicit custom output
+paths, tasks with `include_new`, and projects that track the output directory.
+Builds with incremental compilation disabled keep that setting. Unrecognized
+builds still benefit from cross-commit source sharing. Ordinary worktrees
+and existing developer build directories are untouched.
+
+Hocket seals eligible files after a successful task. Identical payloads
+can share disk space across commits, even though a different source tree
+starts cold. A hit restores private copies using file clones when available
+and checks SHA-256 before installing the directory. A missing, damaged or
+oversized entry leaves the task with a fresh checkout. The cache skips links
+outside the output tree and does not follow symlinks.
+
+The daemon keeps up to eight entries with a combined payload limit of
+1 GiB or `--workspace-max-bytes`, whichever is lower. Each scan allows
+32,768 paths and checks disk headroom against `--min-free-bytes`. Concurrent
+builds may start before capture finishes. Restart, eviction and retirement
+of the last workspace on the base discard cached build files. Budget for
+metadata, temporarily staged files and active builds separately. This cache
+can add disk usage to an idle daemon. It never stores a task result.
+
 ### Checkout and save costs
 
-On Linux, a base with at least 1,024 distinct file blobs uses one
-self-contained Git pack for those blobs and their directory trees.
-Up to four workers prepare entries in parallel. They reuse complete
-compressed objects and expand deltas so the new pack needs no external
-base. A single writer records the offsets and checksums while streaming
-each entry to disk. This saves a separate pass to decompress the pack
-and find object boundaries.
-
-Before publishing the base, Hocket verifies the pack checksum, recomputes
-object IDs from the written data, checks the index against the requested
-IDs and rebuilds the root tree. Both pack files are read-only. Private
-snapshots still write loose objects. Existing workspaces need no conversion.
-
 When the storage and task roots support file cloning, Hocket can also build
-a shared, uncompressed copy of the imported tree. On APFS it clones that
+a shared, uncompressed copy of the imported tree. When another base has
+the same blob, Hocket can clone its file even after a rename. It checks the
+bytes against Git and sets the mode from the new tree. On APFS it clones the
 directory with `clonefile`, then removes paths that changed or disappeared.
 On Linux it issues [FICLONE](https://man7.org/linux/man-pages/man2/ioctl_ficlone.2.html)
 for each unchanged regular file. Linux skips this extra copy for trees of
@@ -251,7 +298,7 @@ Unsupported clones and cross-device checkouts use managed Git data.
 Neither path hard-links writable files. The daemon creates a new Git index
 at the base commit for every task.
 
-The cache holds only the original tree. Hocket reads changed paths from
+The checkout cache holds only the original tree. Hocket reads changed paths from
 the requested revision and checks that cloned blobs still exist in Git.
 Restart discards complete and partial caches and rebuilds on demand. Allow
 space for one extra working copy per cached commit, plus any data the
@@ -259,14 +306,14 @@ task changes. For trees of at least 1,024 files, Linux can use up to
 four workers to create files, including on filesystems without reflinks.
 
 On Linux, large direct checkouts can reuse decoded blobs from one shared
-pack and a serialized Git index built from its original tree. Each task
+base and a serialized Git index built from its original tree. Each task
 gets its own writable index file. If the index size estimate exceeds
 4 MiB, Hocket rebuilds the index for each checkout. The cache holds at
 most 128 MiB of index and blob data across all sessions. Budget separately
 for the lookup table, allocator overhead and active checkouts.
 
 Only blob IDs from the original tree qualify. Hocket verifies each blob
-before sharing it and checks the tree ID and both pack files before reuse.
+before sharing it and checks the tree ID and every pack and index before reuse.
 Retiring the last workspace on that base releases the cache. Linux uses
 up to four writers for large direct checkouts. Each occupied maintenance
 slot reduces that limit by one to leave room for saves and cleanup.
@@ -330,7 +377,7 @@ creation, with at most 256 revisions including the initial revision. New request
 at expiry. An admitted task pins its input until it finishes. Expired
 workspaces are collected at startup, before creation and every 30 seconds.
 Deletion and expiry remove private state first. Only the last workspace
-using a base releases its objects and checkout cache.
+using a base releases its links, checkout cache and build cache.
 
 ### Upgrades and recovery
 

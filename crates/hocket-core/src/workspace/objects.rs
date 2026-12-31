@@ -21,6 +21,7 @@ const MAX_FILE: u64 = 64 << 20;
 const MAX_DIFF: u64 = 1 << 20;
 type Files = BTreeMap<String, (EntryKind, ObjectId)>;
 
+pub(super) mod cas;
 mod merge;
 pub(super) mod tracked;
 pub(super) use merge::merge;
@@ -256,7 +257,7 @@ pub(super) fn import(
     dir: &Path,
     id: String,
     limit: u64,
-    clone_checkouts: bool,
+    seeds: Option<&cas::Seeds>,
 ) -> Result<SharedBase> {
     let bare = dir.join("store.git");
     init_git(
@@ -290,9 +291,9 @@ pub(super) fn import(
         paths.push((name.as_str(), kind, id));
     }
     #[cfg(target_os = "linux")]
-    let clone_checkouts = clone_checkouts && !prefer_direct_reads(files.len(), bytes);
+    let seeds = seeds.filter(|_| !prefer_direct_reads(files.len(), bytes));
     let seed = dir.join(cow::BASE);
-    if clone_checkouts {
+    if seeds.is_some() {
         fs::create_dir(&seed)?;
     }
     #[cfg(target_os = "linux")]
@@ -302,27 +303,31 @@ pub(super) fn import(
     #[cfg(not(target_os = "linux"))]
     let packed = None::<Repository>;
     let dest = if let Some(store) = packed {
-        if clone_checkouts {
-            materialize(&store, &seed, &files)?;
+        if let Some(seeds) = seeds {
+            materialize_seed(&store, &seed, &files, seeds)?;
         }
         store
     } else {
         let source = src.clone();
         let store = dest.clone();
+        let seed = &seed;
         file_chunks(&paths, move |chunk| {
             for &(name, kind, id) in chunk {
                 let blob = source.find_blob(id).map_err(git_error)?;
                 if store.write_blob(&blob.data).map_err(git_error)?.detach() != id {
                     return Err(git_error("damaged source blob"));
                 }
-                if clone_checkouts {
-                    write_file(&seed, name, kind, &blob.data)?;
+                if let Some(seeds) = seeds {
+                    seeds.write(seed, name, kind, id, &blob.data)?;
                 }
             }
             Ok(())
         })?;
         dest
     };
+    if let Some(seeds) = seeds {
+        seeds.remember(dir, &files);
+    }
     // Rebuild from validated paths even for packed inputs. The tree editor
     // hashes the entries and skips writing objects that the pack already has.
     if build_tree(&dest, files)? != root
@@ -834,7 +839,26 @@ fn clone_files(
     Ok(done)
 }
 
+fn materialize_seed(
+    src: &Repository,
+    root: &Path,
+    files: &Files,
+    seeds: &cas::Seeds,
+) -> Result<()> {
+    let files: Vec<_> = files.iter().collect();
+    let src = src.clone();
+    file_chunks(&files, move |chunk| {
+        for &(name, &(kind, id)) in chunk {
+            let blob = src.find_blob(id).map_err(git_error)?;
+            seeds.write(root, name, kind, id, &blob.data)?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
 fn restore_files(
+    seeds: &cas::Seeds,
     src: &Repository,
     dir: &Path,
     path: &Path,
@@ -845,9 +869,15 @@ fn restore_files(
     // This also avoids probing every workspace delta directory per base file.
     let owner = open_store(&dir.join("store.git"))?;
     let original = entries(&owner, base)?;
-    if cow::prepare(dir, |dest| materialize(&owner, dest, &original))?
-        && clone_files(&owner, &dir.join(cow::BASE), path, &original, target)?
-    {
+    let mut built = false;
+    let ready = cow::prepare(dir, |dest| {
+        built = true;
+        materialize_seed(&owner, dest, &original, seeds)
+    })?;
+    if built {
+        seeds.remember(dir, &original);
+    }
+    if ready && clone_files(&owner, &dir.join(cow::BASE), path, &original, target)? {
         let mut cloned = 0;
         for (name, &(kind, id)) in target {
             if original.get(name) == Some(&(kind, id)) {
@@ -868,7 +898,7 @@ fn restore_files(
 // Capture this outside the task's writable .git directory. A command can
 // change or replace its own index, reset mtime or stage an arbitrary tree.
 #[derive(PartialEq, Eq)]
-struct Stamp {
+pub(super) struct Stamp {
     dev: u64,
     inode: u64,
     len: u64,
@@ -885,7 +915,7 @@ impl Stamp {
         Ok(Self::new(meta))
     }
 
-    fn new(m: &fs::Metadata) -> Self {
+    pub(super) fn new(m: &fs::Metadata) -> Self {
         Self {
             dev: m.dev(),
             inode: m.ino(),
@@ -984,7 +1014,7 @@ pub(super) fn checkout(
         .filter(|_| seed.is_none() && files.len() >= PARALLEL_FILES)
         .and_then(|dir| store.cache.get(dir, base_tree.detach()));
     let captured = if let Some(seed) = seed {
-        restore_files(&src, seed, path, base_tree.detach(), &files)?;
+        restore_files(&store.seeds, &src, seed, path, base_tree.detach(), &files)?;
         None
     } else {
         fs::create_dir(path)?;

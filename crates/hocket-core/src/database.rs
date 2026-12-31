@@ -296,6 +296,7 @@ mod tests {
             },
             &config,
             &path,
+            None,
         )
         .unwrap();
         let (db, _) = Database::open_with(&path, Some(&store), None).unwrap();

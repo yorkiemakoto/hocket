@@ -1,12 +1,19 @@
 //! Durable, opt-in Git snapshots. The SQLite catalog owns visibility. A checkout
 //! is disposable and never points back to the user's working directory.
+mod build;
 pub(crate) mod catalog;
 mod cow;
 mod objects;
 #[cfg(target_os = "linux")]
 mod retire;
 pub mod trials;
-pub(crate) use objects::Baseline;
+use objects::Baseline;
+
+#[derive(Default)]
+pub(crate) struct CheckoutState {
+    pub baseline: Option<Baseline>,
+    pub build: Option<build::Key>,
+}
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -207,6 +214,8 @@ pub(crate) struct Store {
     tasks: PlainWorktreeBackend,
     checkout_fs: gix::fs::Capabilities,
     clone_checkouts: bool,
+    seeds: objects::cas::Seeds,
+    builds: build::Cache,
     #[cfg(target_os = "linux")]
     cache: objects::cache::Cache,
     #[cfg(target_os = "linux")]
@@ -228,6 +237,7 @@ impl Store {
         mut config: WorkspaceConfig,
         scheduler: &SchedulerConfig,
         database: &Path,
+        min_free_bytes: Option<u64>,
     ) -> Result<Self> {
         if config.max_workspaces == 0 || config.max_bytes == 0 || config.ttl.is_zero() {
             return Err(invalid("workspace limits must be positive"));
@@ -288,6 +298,8 @@ impl Store {
                     .is_ok_and(|fs| fs.filesystem_type() == OVERLAYFS_SUPER_MAGIC)
                     .then(Default::default)
             },
+            seeds: Default::default(),
+            builds: build::Cache::new(min_free_bytes),
             clone_checkouts: cow::supported(&root, &scheduler.worktrees_root)?,
             roots: PlainWorktreeBackend::new(root)?,
             tasks: PlainWorktreeBackend::new(&scheduler.worktrees_root)?,
@@ -429,8 +441,14 @@ impl Store {
                         &path,
                         key,
                         self.config.max_bytes,
-                        self.clone_checkouts,
+                        self.clone_checkouts.then_some(&self.seeds),
                     )?;
+                    let owners: Vec<_> = db
+                        .cas_owners(base_ref.len())?
+                        .iter()
+                        .filter_map(|id| self.dir(id).ok())
+                        .collect();
+                    objects::cas::share(&path, &owners)?;
                     self.roots.sync_owned_tree(&path)?;
                     base
                 }
@@ -466,6 +484,7 @@ impl Store {
         {
             self.roots.retire(&dir)?;
             if let Some(path) = provisional {
+                self.seeds.retire(&path);
                 self.roots.retire(&path)?;
             }
         }
@@ -505,6 +524,8 @@ impl Store {
             let path = self.config.root.join(base);
             #[cfg(target_os = "linux")]
             self.cache.retire(&path);
+            self.builds.retire(&path);
+            self.seeds.retire(&path);
             self.roots.retire(&path)?;
         }
         Ok(())
@@ -523,7 +544,8 @@ impl Store {
         db: &Database,
         task: &str,
         input: &Binding,
-    ) -> Result<(PathBuf, Option<Baseline>)> {
+        commands: &[String],
+    ) -> Result<(PathBuf, CheckoutState)> {
         let start = std::time::Instant::now();
         let (ws, tree) = db.revision(&input.id, &input.revision, true)?;
         let (dir, base) = self.paths(db, &ws)?;
@@ -535,12 +557,45 @@ impl Store {
                     checkout_us = ?start.elapsed().as_micros(), entries_us = ?ready.entries.as_micros(),
                     materialize_us = ?ready.materialize.as_micros(), setup_us = ?ready.setup.as_micros(),
                     "workspace checkout stages");
-                Ok((repo, ready.baseline))
+                let build = base
+                    .as_deref()
+                    .filter(|_| input.include_new.is_empty())
+                    .and_then(|base| build::Key::detect(base, &tree, &repo, commands))
+                    .filter(|key| !self.builds.restore(&repo, key));
+                Ok((
+                    repo,
+                    CheckoutState {
+                        baseline: ready.baseline,
+                        build,
+                    },
+                ))
             }
             Err(e) => {
                 self.tasks.retire(&checkout)?;
                 Err(e)
             }
+        }
+    }
+
+    // Cleanup can run after the last workspace was deleted. Never recreate
+    // a retired base. A slow/contended or invalid cache cannot fail the task.
+    pub(crate) fn remember_build(&self, path: &Path, key: build::Key) {
+        let Ok(_guard) = self.lifecycle.try_read() else {
+            return;
+        };
+        let verified = {
+            let _guard = crate::lock(&self.verifying);
+            self.roots.verify(&key.base).is_ok()
+        };
+        if !verified
+            || !path
+                .parent()
+                .is_some_and(|root| self.tasks.verify(root).is_ok())
+        {
+            return;
+        }
+        if let Err(error) = self.builds.remember(path, key, self.config.max_bytes) {
+            tracing::debug!(%error,"skipped workspace build cache");
         }
     }
 

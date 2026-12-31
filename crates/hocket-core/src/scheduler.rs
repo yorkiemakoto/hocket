@@ -22,8 +22,8 @@ use crate::model::{now_ms, LeaseSummary, Task, TaskId, TaskRetention, TaskSpec, 
 use crate::singleflight::{self, Singleflight};
 use crate::state::TaskStore;
 use crate::workspace::{
-    Baseline, Binding, MergedWorkspace, Staged, Store, Workspace, WorkspaceConfig, WorkspaceMerge,
-    WorkspaceTask,
+    Binding, CheckoutState, MergedWorkspace, Staged, Store, Workspace, WorkspaceConfig,
+    WorkspaceMerge, WorkspaceTask,
 };
 use crate::worktree::WorktreeBackend;
 
@@ -386,7 +386,7 @@ impl TaskScheduler {
                 ));
             };
             let store = workspaces
-                .map(|opts| Store::open(opts, &config, &path))
+                .map(|opts| Store::open(opts, &config, &path, limits.min_free_bytes))
                 .transpose()?;
             let (db, records) = Database::open_with(&path, store.as_ref(), limits.retention)?;
             let scheduler = Self::build(config, backends, Some(db), store, limits, disk_roots);
@@ -957,12 +957,12 @@ impl TaskScheduler {
         let spec = task.spec;
         // Keep the leases and cancellation receiver outside the backend
         // future so a panicking plugin still goes through terminal publication.
-        let mut baseline = None;
+        let mut checkout_state = CheckoutState::default();
         let execution = self.execute(
             &queued,
             &spec,
             task.workspace.as_ref(),
-            &mut baseline,
+            &mut checkout_state,
             &mut leases,
             &mut cancel,
         );
@@ -975,7 +975,7 @@ impl TaskScheduler {
         };
         let uncertain = matches!(failure, Some(HocketError::UncertainCheckout(_)));
         if let Some(input) = task.workspace {
-            self.finish_workspace(&queued, input, baseline, &mut cancel, failure, leases)
+            self.finish_workspace(&queued, input, checkout_state, &mut cancel, failure, leases)
                 .await;
             lock(&self.inner.lifecycle).running.remove(id);
             return;
@@ -1025,12 +1025,13 @@ impl TaskScheduler {
         &self,
         queued: &QueuedTask,
         input: Binding,
-        baseline: Option<Baseline>,
+        state: CheckoutState,
         cancel: &mut watch::Receiver<bool>,
         mut failure: Option<HocketError>,
         mut leases: TaskLeases,
     ) {
         let id = &queued.id;
+        let CheckoutState { baseline, build } = state;
         let checkout = self.task(id).and_then(|t| t.worktree_path);
         let mut saved = None;
         let store = self.inner.workspaces.clone().unwrap();
@@ -1137,10 +1138,17 @@ impl TaskScheduler {
                     .expect("cleanup gate"),
             };
             let db = self.inner.database.clone().unwrap();
+            let build = build.filter(|_| {
+                self.task(id)
+                    .is_some_and(|t| t.state == TaskState::Completed)
+            });
             let id = id.clone();
             let result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let start = std::time::Instant::now();
+                if let Some(key) = build {
+                    store.remember_build(&path, key);
+                }
                 store.cleanup(&path)?;
                 let removed = start.elapsed();
                 db.cleaned(&id)?;
@@ -1164,7 +1172,7 @@ impl TaskScheduler {
         queued: &QueuedTask,
         spec: &TaskSpec,
         workspace: Option<&Binding>,
-        baseline: &mut Option<Baseline>,
+        checkout_state: &mut CheckoutState,
         leases: &mut TaskLeases,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<()> {
@@ -1183,14 +1191,15 @@ impl TaskScheduler {
         let worktree = if let Some(ws) = workspace {
             let scheduler = self.clone();
             let input = ws.clone();
+            let commands = spec.commands.clone();
             let id = id.clone();
             let (path, initial) = tokio::task::spawn_blocking(move || {
                 let (store, db) = scheduler.workspace_store()?;
-                store.restore(db, &id, &input)
+                store.restore(db, &id, &input, &commands)
             })
             .await
             .map_err(storage)??;
-            *baseline = initial;
+            *checkout_state = initial;
             path
         } else {
             self.create_worktree(spec, id).await?

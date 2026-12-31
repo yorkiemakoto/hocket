@@ -13,7 +13,9 @@ HTTP and MCP share one trust domain and one retry-key namespace.
 one trusted host. Use foreground commands only. A process that leaves its
 group can outlive the task and keep writing. The [byte limits](workspaces.md#storage-limits)
 exclude temporary files, caches and metadata. Budget disk space separately.
-Workspaces sharing a base also share its failure domain. Keep commands away
+Different commits can share immutable objects. Corruption of a shared file
+can affect every base using it. The [build cache](workspaces.md#shared-build-cache)
+holds disposable compiler data in the same trust domain. Keep commands away
 from the daemon's files. Anyone with daemon access can inspect and delete
 retained workspaces.
 

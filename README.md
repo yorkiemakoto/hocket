@@ -10,6 +10,9 @@
 queues commands, limits concurrent work and keeps logs after cleanup.
 Each task gets a fresh Git worktree by default. Persistent workspaces keep
 saved revisions available for review and testing across restarts.
+They [share identical Git objects across commits](docs/workspaces.md#cross-commit-storage)
+and can [reuse compiler files](docs/workspaces.md#shared-build-cache) across
+forks with the same build command. Each task writes to its own checkout.
 
 Keep editing while agents try two fixes. Use the [DeepSeek Harness (DSH)
 plugin](#deepseek-harness-plugin) in one conversation or [share a snapshot
