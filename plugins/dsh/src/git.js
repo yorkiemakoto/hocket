@@ -35,8 +35,8 @@ async function withSnapshot(repo, signal, use) {
   const names = (await source("ls-files", "-t", "--stage", "-z")).split("\0");
   names.pop();
   const paths = names.map(entry => {
-    const match = /^H 100(?:644|755) [0-9a-f]+ 0\t/.exec(entry);
-    if (!match) throw new Error("Resolve conflicts and remove sparse entries, symlinks or submodules first.");
+    const match = /^H (?:100644|100755|120000) [0-9a-f]+ 0\t/.exec(entry);
+    if (!match) throw new Error("Resolve conflicts and remove sparse entries or submodules first.");
     return entry.slice(match[0].length) + "\0";
   }).join("");
   const dir = await mkdtemp(join(tmpdir(), "hocket-dsh-"));
@@ -50,6 +50,12 @@ async function withSnapshot(repo, signal, use) {
     const temp = (args, input, env) => git(repo,
       ["--git-dir=" + admin, "--work-tree=" + repo, ...args], signal, input, env);
     await temp(["update-index", "--add", "--remove", "-z", "--stdin"], paths);
+    // Git records the target bytes in a mode-120000 blob. Require exactly
+    // the indexed links, even if a tracked file became a link on disk.
+    // The daemon checks each destination against this snapshot on import.
+    const links = entries => entries.filter(e => e.startsWith("H 120000 ")).join("\0");
+    const captured = (await temp(["ls-files", "-t", "--stage", "-z"])).split("\0");
+    if (links(captured) !== links(names)) throw new Error("Tracked symlinks changed. Check the Git index.");
     const tree = await temp(["write-tree"]);
     if (await source("rev-parse", "--verify", "HEAD") !== head) throw new Error("HEAD changed during capture.");
     return await use({ head, tree, dir, temp, admin });

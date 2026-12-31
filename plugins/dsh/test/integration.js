@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, readlinkSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { startDaemon } from "../../../sdk/web/example/daemon.mjs";
@@ -502,4 +502,25 @@ test("cancellation before a potential fallback stops the group and releases both
   assert.equal(calls, 1);
   assert.equal(host.questions.length, 1);
   assert.equal((await host.command("drop all")).kind, "success");
+});
+
+test("indexed relative links survive capture, save and reviewed apply", async t => {
+  const { host, repo, git, read } = await setup(t);
+  const path = join(repo, "alias");
+  symlinkSync("answer", path);
+  git("add", "alias");
+  const index = git("ls-files", "--stage");
+  unlinkSync(path);
+  symlinkSync("private", path);
+  assert.match((await host.command("start fix")).text, /symlinks changed/);
+  unlinkSync(path);
+  symlinkSync("answer", path);
+  assert.equal((await host.command("start fix")).kind, "success");
+  const job = await host.run({ trial: "fix", command: "test -L alias && echo fixed > alias", save: true });
+  assert.equal(job.state, "completed", job.error);
+  assert.match((await host.command("diff fix")).text, /[+]fixed/);
+  assert.equal((await host.command("apply fix " + job.revision)).kind, "success");
+  assert.equal(readlinkSync(path), "answer");
+  assert.equal(read("answer"), "fixed\n");
+  assert.deepEqual(git("ls-files", "--stage"), index);
 });

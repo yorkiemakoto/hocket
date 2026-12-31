@@ -19,8 +19,10 @@ const PARALLEL_FILES: usize = 1024;
 const MAX_FILES: usize = 100_000;
 const MAX_FILE: u64 = 64 << 20;
 const MAX_DIFF: u64 = 1 << 20;
-type Files = BTreeMap<String, (EntryKind, ObjectId)>;
+pub(super) type Files = BTreeMap<String, (EntryKind, ObjectId)>;
 
+pub(super) mod cas;
+mod links;
 mod merge;
 pub(super) mod tracked;
 pub(super) use merge::merge;
@@ -85,6 +87,7 @@ fn collect_entries(
     mut visit_tree: impl FnMut(ObjectId),
 ) -> Result<Files> {
     let mut files = Files::new();
+    let mut has_links = false;
     let mut pending = vec![(String::new(), tree)];
     while let Some((prefix, id)) = pending.pop() {
         let dir = repo.find_tree(id).map_err(git_error)?;
@@ -103,14 +106,18 @@ fn collect_entries(
             }
             match entry.kind() {
                 EntryKind::Tree => pending.push((format!("{path}/"), entry.object_id())),
-                kind @ (EntryKind::Blob | EntryKind::BlobExecutable) => {
+                kind @ (EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link) => {
+                    has_links |= kind == EntryKind::Link;
                     if files.insert(path, (kind, entry.object_id())).is_some() {
                         return Err(invalid("duplicate tree entry"));
                     }
                 }
-                _ => return Err(invalid("workspaces support regular files only")),
+                _ => return Err(invalid("workspace submodules are unsupported")),
             }
         }
+    }
+    if has_links {
+        links::validate(repo, &files)?;
     }
     Ok(files)
 }
@@ -199,7 +206,7 @@ fn chunks_with_limit<T: Sync, U: Send>(
     join_chunks(files.chunks(files.len().div_ceil(workers)), work)
 }
 
-fn join_chunks<T: Send, U: Send>(
+pub(super) fn join_chunks<T: Send, U: Send>(
     mut chunks: impl Iterator<Item = T>,
     work: impl Fn(T) -> Result<U> + Send + Clone,
 ) -> Result<Vec<U>> {
@@ -256,7 +263,7 @@ pub(super) fn import(
     dir: &Path,
     id: String,
     limit: u64,
-    clone_checkouts: bool,
+    seeds: Option<&cas::Seeds>,
 ) -> Result<SharedBase> {
     let bare = dir.join("store.git");
     init_git(
@@ -290,9 +297,9 @@ pub(super) fn import(
         paths.push((name.as_str(), kind, id));
     }
     #[cfg(target_os = "linux")]
-    let clone_checkouts = clone_checkouts && !prefer_direct_reads(files.len(), bytes);
+    let seeds = seeds.filter(|_| !prefer_direct_reads(files.len(), bytes));
     let seed = dir.join(cow::BASE);
-    if clone_checkouts {
+    if seeds.is_some() {
         fs::create_dir(&seed)?;
     }
     #[cfg(target_os = "linux")]
@@ -302,27 +309,31 @@ pub(super) fn import(
     #[cfg(not(target_os = "linux"))]
     let packed = None::<Repository>;
     let dest = if let Some(store) = packed {
-        if clone_checkouts {
-            materialize(&store, &seed, &files)?;
+        if let Some(seeds) = seeds {
+            materialize_seed(&store, &seed, &files, seeds)?;
         }
         store
     } else {
         let source = src.clone();
         let store = dest.clone();
+        let seed = &seed;
         file_chunks(&paths, move |chunk| {
             for &(name, kind, id) in chunk {
                 let blob = source.find_blob(id).map_err(git_error)?;
                 if store.write_blob(&blob.data).map_err(git_error)?.detach() != id {
                     return Err(git_error("damaged source blob"));
                 }
-                if clone_checkouts {
-                    write_file(&seed, name, kind, &blob.data)?;
+                if let Some(seeds) = seeds {
+                    seeds.write(seed, name, kind, id, &blob.data)?;
                 }
             }
             Ok(())
         })?;
         dest
     };
+    if let Some(seeds) = seeds {
+        seeds.remember(dir, &files);
+    }
     // Rebuild from validated paths even for packed inputs. The tree editor
     // hashes the entries and skips writing objects that the pack already has.
     if build_tree(&dest, files)? != root
@@ -776,6 +787,9 @@ fn clone_files(
     // Apply the base-to-revision delta to the new copy only. Remove before
     // adding, including empty ancestors for directory-to-file transitions.
     for (name, value) in base {
+        if value.0 == EntryKind::Link {
+            continue;
+        }
         if target.get(name) == Some(value) {
             check_blob(src, value.1)?;
             continue;
@@ -834,7 +848,26 @@ fn clone_files(
     Ok(done)
 }
 
+fn materialize_seed(
+    src: &Repository,
+    root: &Path,
+    files: &Files,
+    seeds: &cas::Seeds,
+) -> Result<()> {
+    let files: Vec<_> = files.iter().collect();
+    let src = src.clone();
+    file_chunks(&files, move |chunk| {
+        for &(name, &(kind, id)) in chunk {
+            let blob = src.find_blob(id).map_err(git_error)?;
+            seeds.write(root, name, kind, id, &blob.data)?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
 fn restore_files(
+    seeds: &cas::Seeds,
     src: &Repository,
     dir: &Path,
     path: &Path,
@@ -845,9 +878,15 @@ fn restore_files(
     // This also avoids probing every workspace delta directory per base file.
     let owner = open_store(&dir.join("store.git"))?;
     let original = entries(&owner, base)?;
-    if cow::prepare(dir, |dest| materialize(&owner, dest, &original))?
-        && clone_files(&owner, &dir.join(cow::BASE), path, &original, target)?
-    {
+    let mut built = false;
+    let ready = cow::prepare(dir, |dest| {
+        built = true;
+        materialize_seed(&owner, dest, &original, seeds)
+    })?;
+    if built {
+        seeds.remember(dir, &original);
+    }
+    if ready && clone_files(&owner, &dir.join(cow::BASE), path, &original, target)? {
         let mut cloned = 0;
         for (name, &(kind, id)) in target {
             if original.get(name) == Some(&(kind, id)) {
@@ -868,7 +907,7 @@ fn restore_files(
 // Capture this outside the task's writable .git directory. A command can
 // change or replace its own index, reset mtime or stage an arbitrary tree.
 #[derive(PartialEq, Eq)]
-struct Stamp {
+pub(super) struct Stamp {
     dev: u64,
     inode: u64,
     len: u64,
@@ -878,6 +917,12 @@ struct Stamp {
 }
 
 impl Stamp {
+    pub(super) fn before(&self, fence: &fs::Metadata) -> bool {
+        self.dev == fence.dev()
+            && self.ctime.1 != 0
+            && self.ctime < (fence.ctime(), fence.ctime_nsec())
+    }
+
     fn private(meta: &fs::Metadata) -> Result<Self> {
         if !meta.is_file() || meta.nlink() != 1 {
             return Err(invalid("invalid workspace checkout"));
@@ -885,7 +930,7 @@ impl Stamp {
         Ok(Self::new(meta))
     }
 
-    fn new(m: &fs::Metadata) -> Self {
+    pub(super) fn new(m: &fs::Metadata) -> Self {
         Self {
             dev: m.dev(),
             inode: m.ino(),
@@ -906,6 +951,7 @@ struct Original {
 pub(crate) struct Baseline {
     // One lookup per tracked path in the post-command walk.
     files: HashMap<String, Original>,
+    has_links: bool,
 }
 
 impl Baseline {
@@ -921,7 +967,6 @@ impl Baseline {
         captured: Option<Vec<Stamp>>,
     ) -> Result<Self> {
         let mut originals = HashMap::with_capacity(files.len());
-        let boundary = (fence.ctime(), fence.ctime_nsec());
         if captured.as_ref().is_some_and(|v| v.len() != files.len()) {
             return Err(git_error("incomplete workspace baseline"));
         }
@@ -933,7 +978,7 @@ impl Baseline {
             };
             // Files in the same timestamp tick as the end of checkout may
             // have indistinguishable writes. Re-read those and coarse clocks.
-            let reusable = stamp.dev == fence.dev() && stamp.ctime.1 != 0 && stamp.ctime < boundary;
+            let reusable = stamp.before(fence);
             originals.insert(
                 name,
                 Original {
@@ -943,7 +988,10 @@ impl Baseline {
                 },
             );
         }
-        Ok(Self { files: originals })
+        Ok(Self {
+            files: originals,
+            has_links: false,
+        })
     }
 }
 
@@ -954,10 +1002,67 @@ pub(super) struct Checkout {
     pub setup: Duration,
 }
 
+// Enumerate the immutable revision before reserving a build slot. The
+// compiler cache and the checkout must see exactly the same file set.
+pub(super) struct CheckoutPlan {
+    tree: String,
+    src: Repository,
+    pub files: Files,
+    pub links: Files,
+    listing: Duration,
+}
+
+impl CheckoutPlan {
+    pub(super) fn size(&self) -> Result<u64> {
+        self.files.values().try_fold(0u64, |sum, &(_, id)| {
+            let size = self.src.find_header(id).map_err(git_error)?.size();
+            Ok(sum.saturating_add(size))
+        })
+    }
+
+    pub(super) fn write(self, path: &Path, store: &Store, base: &Path, commit: &str) -> Result<()> {
+        if store.clone_checkouts && base.join(cow::BASE).is_dir() {
+            let tree = self
+                .src
+                .find_commit(oid(commit)?)
+                .map_err(git_error)?
+                .tree_id()
+                .map_err(git_error)?;
+            return restore_files(
+                &store.seeds,
+                &self.src,
+                base,
+                path,
+                tree.detach(),
+                &self.files,
+            );
+        }
+        fs::create_dir(path)?;
+        materialize(&self.src, path, &self.files)
+    }
+}
+
+pub(super) fn plan(dir: &Path, tree: &str) -> Result<CheckoutPlan> {
+    let start = Instant::now();
+    let mut src = open_store(&dir.join("store.git"))?;
+    src.object_cache_size_if_unset(4 * 1024 * 1024);
+    let mut files = entries(&src, oid(tree)?)?;
+    let links = files
+        .extract_if(.., |_, (kind, _)| *kind == EntryKind::Link)
+        .collect();
+    Ok(CheckoutPlan {
+        tree: tree.to_owned(),
+        src,
+        files,
+        links,
+        listing: start.elapsed(),
+    })
+}
+
 pub(super) fn checkout(
     dir: &Path,
     ws: &Workspace,
-    tree: &str,
+    plan: CheckoutPlan,
     path: &Path,
     store: &Store,
     shared: Option<&Path>,
@@ -966,15 +1071,18 @@ pub(super) fn checkout(
     let start = Instant::now();
     let base = &ws.base;
     let bare = dir.join("store.git");
-    let mut src = open_store(&bare)?;
-    // The revision, original tree and base index share most subtrees.
-    src.object_cache_size_if_unset(4 * 1024 * 1024);
+    let CheckoutPlan {
+        tree,
+        src,
+        files,
+        links,
+        listing,
+    } = plan;
     let base_tree = src
         .find_commit(oid(base)?)
         .map_err(git_error)?
         .tree_id()
         .map_err(git_error)?;
-    let files = entries(&src, oid(tree)?)?;
     let listed = Instant::now();
     let seed = store.clone_checkouts.then(|| shared.unwrap_or(dir));
     #[cfg(target_os = "linux")]
@@ -983,8 +1091,13 @@ pub(super) fn checkout(
     let cached = shared
         .filter(|_| seed.is_none() && files.len() >= PARALLEL_FILES)
         .and_then(|dir| store.cache.get(dir, base_tree.detach()));
-    let captured = if let Some(seed) = seed {
-        restore_files(&src, seed, path, base_tree.detach(), &files)?;
+    let captured = if store.builds.take_source(&ws.id, &tree, path) {
+        for &(_, id) in files.values() {
+            check_blob(&src, id)?;
+        }
+        None
+    } else if let Some(seed) = seed {
+        restore_files(&store.seeds, &src, seed, path, base_tree.detach(), &files)?;
         None
     } else {
         fs::create_dir(path)?;
@@ -1034,12 +1147,26 @@ pub(super) fn checkout(
             .map_err(git_error)?;
         file.flush()?;
     }
-    let baseline = save
+    links::install(&src, path, &links)?;
+    let mut baseline = save
         .then(|| Baseline::capture(path, files, &index_file.metadata()?, captured))
         .transpose()?;
+    if let Some(base) = &mut baseline {
+        base.has_links = !links.is_empty();
+        for (name, entry) in links {
+            base.files.insert(
+                name,
+                Original {
+                    present: AtomicBool::new(false),
+                    entry,
+                    stamp: None,
+                },
+            );
+        }
+    }
     Ok(Checkout {
         baseline,
-        entries: listed - start,
+        entries: listing + (listed - start),
         materialize: written - listed,
         setup: written.elapsed(),
     })
@@ -1164,12 +1291,22 @@ impl Walk<'_> {
                 check_path(name)?;
             }
             let ty = entry.file_type()?;
+            if let Some(old) = original.filter(|old| old.entry.0 == EntryKind::Link) {
+                if !ty.is_symlink() || entry.metadata()?.nlink() != 1 {
+                    return Err(invalid("cannot replace a tracked symbolic link"));
+                }
+                let bytes = links::verify(&entry.path(), old.entry.1)?;
+                charge(&mut scan.bytes, bytes, self.limit)?;
+                old.present.store(true, Ordering::Relaxed);
+                scan.reused += 1;
+                continue;
+            }
             if ty.is_dir() {
                 crate::lock(&self.dirs).push(name.to_owned());
                 continue;
             }
             if !ty.is_file() {
-                return Err(invalid("symlinks and special files cannot be saved"));
+                return Err(invalid("new symlinks and special files cannot be saved"));
             }
             let explicit = self.requested.get(name);
             if let Some(found) = explicit {
@@ -1291,6 +1428,9 @@ fn scan_checkout(
     }
     // After the join only missing tracked paths remain for tree deletion.
     previous.retain(|_, old| !*old.present.get_mut());
+    if previous.values().any(|old| old.entry.0 == EntryKind::Link) {
+        return Err(invalid("cannot remove a tracked symbolic link"));
+    }
     Ok(scan)
 }
 
@@ -1374,6 +1514,7 @@ pub(super) fn snapshot(
     // swapping files and directories works in both directions.
     tracing::debug!(target:"hocket::timing", reused, changed=changes.len(), deleted=previous.len(), "workspace snapshot");
     let old = oid(tree)?;
+    let deleted_paths = !previous.is_empty();
     let root = if previous.is_empty() && changes.is_empty() {
         old
     } else if previous.len() == original_count && changes.is_empty() {
@@ -1390,6 +1531,10 @@ pub(super) fn snapshot(
         }
         edit.write().map_err(git_error)?.detach()
     };
+    // An unchanged link can become dangling if its last target is deleted.
+    if deleted_paths && baseline.has_links {
+        entries(&repo, root)?;
+    }
     let saved = pin(dir, revision, root, bytes, omitted)?;
     let pinned = Instant::now();
     let writeback_files = sync_delta(&batch, &repo, context.shared.as_ref(), old, root)?;

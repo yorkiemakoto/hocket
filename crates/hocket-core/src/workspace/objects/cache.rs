@@ -14,7 +14,7 @@ pub(in crate::workspace) struct Cache(Mutex<Option<Arc<Base>>>);
 
 pub(in crate::workspace) struct Base {
     dir: PathBuf,
-    pack: [Stamp; 2],
+    pack: Vec<(PathBuf, Stamp)>,
     tree: ObjectId,
     pub(super) index: Option<Box<[u8]>>,
     blobs: HashMap<ObjectId, Blob>,
@@ -32,24 +32,32 @@ impl Blob {
     }
 }
 
-fn identity(dir: &Path) -> Option<[Stamp; 2]> {
-    // The importer publishes a single pack-<digest>.pack and matching index.
-    let mut files = dir.join("store.git/objects/pack").read_dir().ok()?;
-    let first = files.next()?.ok()?.path();
-    let second = files.next()?.ok()?.path();
-    if files.next().is_some() || !first.file_name()?.to_str()?.starts_with("pack-") {
+fn identity(dir: &Path) -> Option<Vec<(PathBuf, Stamp)>> {
+    // Include every shard and its index. A missing/replaced file invalidates
+    // the entire decoded generation. Also handles older one-pack imports.
+    let mut files = Vec::new();
+    for entry in dir.join("store.git/objects/pack").read_dir().ok()? {
+        let entry = entry.ok()?;
+        let meta = entry.metadata().ok()?;
+        if !meta.is_file()
+            || !meta.permissions().readonly()
+            || !entry.file_name().to_str()?.starts_with("pack-")
+        {
+            return None;
+        }
+        files.push((entry.path(), Stamp::new(&meta)));
+    }
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let (pairs, trailing) = files.as_chunks::<2>();
+    if pairs.is_empty()
+        || !trailing.is_empty()
+        || pairs.iter().any(|[(index, _), (data, _)]| {
+            index.extension().is_none_or(|e| e != "idx") || *data != index.with_extension("pack")
+        })
+    {
         return None;
     }
-    let pack = first.with_extension("pack");
-    let idx = first.with_extension("idx");
-    if !((first == pack && second == idx) || (first == idx && second == pack)) {
-        return None;
-    }
-    let stamp = |path: &Path| {
-        let m = path.symlink_metadata().ok()?;
-        (m.is_file() && m.permissions().readonly()).then(|| Stamp::new(&m))
-    };
-    Some([stamp(&pack)?, stamp(&idx)?])
+    Some(files)
 }
 
 impl Cache {

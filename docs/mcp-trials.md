@@ -214,8 +214,10 @@ run `codex mcp remove hocket` to disconnect profiles you configured here.
 - The real index selects paths. Hocket captures working file bytes,
   executable bits and tracked deletions. Untracked files and the staged
   versions of files with further edits stay out. Use a checkout with a
-  commit, regular files and UTF-8 paths. Resolve unmerged entries first.
-  Sparse entries, submodules and tracked symlinks are unsupported.
+  commit and UTF-8 paths. Resolve unmerged entries first. A tracked
+  [symbolic link](workspaces.md#tracked-symbolic-links) must match the
+  index and point directly to a tracked file or directory in the tree.
+  Sparse entries and submodules are unsupported.
 - One start accepts 1–8 different names matching `[a-z][a-z0-9_-]{0,31}`.
   The staged path listing is bounded to 32 MiB. Normal
   [workspace limits](workspaces.md#storage-limits) also apply.

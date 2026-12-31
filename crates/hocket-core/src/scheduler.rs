@@ -22,8 +22,8 @@ use crate::model::{now_ms, LeaseSummary, Task, TaskId, TaskRetention, TaskSpec, 
 use crate::singleflight::{self, Singleflight};
 use crate::state::TaskStore;
 use crate::workspace::{
-    Baseline, Binding, MergedWorkspace, Staged, Store, Workspace, WorkspaceConfig, WorkspaceMerge,
-    WorkspaceTask,
+    Binding, CheckoutState, MergedWorkspace, Staged, Store, Workspace, WorkspaceConfig,
+    WorkspaceMerge, WorkspaceTask,
 };
 use crate::worktree::WorktreeBackend;
 
@@ -386,7 +386,7 @@ impl TaskScheduler {
                 ));
             };
             let store = workspaces
-                .map(|opts| Store::open(opts, &config, &path))
+                .map(|opts| Store::open(opts, &config, &path, limits.min_free_bytes))
                 .transpose()?;
             let (db, records) = Database::open_with(&path, store.as_ref(), limits.retention)?;
             let scheduler = Self::build(config, backends, Some(db), store, limits, disk_roots);
@@ -957,12 +957,12 @@ impl TaskScheduler {
         let spec = task.spec;
         // Keep the leases and cancellation receiver outside the backend
         // future so a panicking plugin still goes through terminal publication.
-        let mut baseline = None;
+        let mut checkout_state = CheckoutState::default();
         let execution = self.execute(
             &queued,
             &spec,
             task.workspace.as_ref(),
-            &mut baseline,
+            &mut checkout_state,
             &mut leases,
             &mut cancel,
         );
@@ -975,7 +975,7 @@ impl TaskScheduler {
         };
         let uncertain = matches!(failure, Some(HocketError::UncertainCheckout(_)));
         if let Some(input) = task.workspace {
-            self.finish_workspace(&queued, input, baseline, &mut cancel, failure, leases)
+            self.finish_workspace(&queued, input, checkout_state, &mut cancel, failure, leases)
                 .await;
             lock(&self.inner.lifecycle).running.remove(id);
             return;
@@ -1025,12 +1025,19 @@ impl TaskScheduler {
         &self,
         queued: &QueuedTask,
         input: Binding,
-        baseline: Option<Baseline>,
+        state: CheckoutState,
         cancel: &mut watch::Receiver<bool>,
         mut failure: Option<HocketError>,
         mut leases: TaskLeases,
     ) {
         let id = &queued.id;
+        let CheckoutState {
+            baseline,
+            build,
+            warming,
+            ..
+        } = state;
+        let owner = (!input.save).then(|| input.clone());
         let checkout = self.task(id).and_then(|t| t.worktree_path);
         let mut saved = None;
         let store = self.inner.workspaces.clone().unwrap();
@@ -1126,24 +1133,46 @@ impl TaskScheduler {
         }
         // Cleanup runs after publication without compute leases. A committed
         // success has a durable cleanup record until removal is acknowledged.
+        // The optional preparation owns a maintenance permit. Drain even
+        // on failures and cancellation, before retiring or releasing a slot.
+        let candidate = match warming {
+            Some(preparation) => preparation.await.unwrap_or_default(),
+            None => None,
+        };
         if let Some(path) = checkout.filter(|_| !quarantine && self.check_storage().is_ok()) {
             let permit = match cleanup {
                 Some(permit) => permit,
-                None => store
-                    .maintenance
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .expect("cleanup gate"),
+                None => {
+                    let disposal_only = candidate.is_none()
+                        && build.is_none()
+                        && !path.parent().is_some_and(crate::workspace::is_build_slot);
+                    store.cleanup_permit(disposal_only).await
+                }
             };
             let db = self.inner.database.clone().unwrap();
+            let completed = self
+                .task(id)
+                .is_some_and(|t| t.state == TaskState::Completed);
+            let build = build.filter(|_| completed);
             let id = id.clone();
             let result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let start = std::time::Instant::now();
+                if let Some(key) = build {
+                    store.remember_build(&path, key);
+                }
+                if let Some(owner) = owner.filter(|_| completed) {
+                    if let Err(error) = store.warm_workspace(&db, &path, &owner) {
+                        tracing::debug!(%error, "skipped private workspace preparation");
+                    }
+                }
                 store.cleanup(&path)?;
                 let removed = start.elapsed();
                 db.cleaned(&id)?;
+                if let Some(target) = candidate.filter(|_| completed) {
+                    store.publish_edit(target);
+                }
+                store.release_build(&path, completed);
                 tracing::debug!(target: "hocket::timing", task = %id,
                     cleanup_us = ?removed.as_micros(),
                     ack_us = ?start.elapsed().saturating_sub(removed).as_micros(),
@@ -1164,7 +1193,7 @@ impl TaskScheduler {
         queued: &QueuedTask,
         spec: &TaskSpec,
         workspace: Option<&Binding>,
-        baseline: &mut Option<Baseline>,
+        checkout_state: &mut CheckoutState,
         leases: &mut TaskLeases,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<()> {
@@ -1183,14 +1212,15 @@ impl TaskScheduler {
         let worktree = if let Some(ws) = workspace {
             let scheduler = self.clone();
             let input = ws.clone();
+            let commands = spec.commands.clone();
             let id = id.clone();
             let (path, initial) = tokio::task::spawn_blocking(move || {
                 let (store, db) = scheduler.workspace_store()?;
-                store.restore(db, &id, &input)
+                store.restore(db, &id, &input, &commands)
             })
             .await
             .map_err(storage)??;
-            *baseline = initial;
+            *checkout_state = initial;
             path
         } else {
             self.create_worktree(spec, id).await?
@@ -1206,6 +1236,17 @@ impl TaskScheduler {
         // write could otherwise finish after the terminal snapshot.
         self.checkpoint(id, TaskState::Running, leases.summary(), None, None)
             .await?;
+        // While an editor uses its own sources we can independently
+        // prepare a compiler tree from the preceding immutable build.
+        if let Some(hint) = checkout_state.hint.take() {
+            let store = self.inner.workspaces.clone().unwrap();
+            if let Ok(permit) = store.maintenance.clone().try_acquire_owned() {
+                checkout_state.warming = Some(tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    store.prepare_edit(hint)
+                }));
+            }
+        }
         for command in &spec.commands {
             tokio::select! {
                 biased;

@@ -1,12 +1,21 @@
 //! Durable, opt-in Git snapshots. The SQLite catalog owns visibility. A checkout
 //! is disposable and never points back to the user's working directory.
+mod build;
 pub(crate) mod catalog;
 mod cow;
 mod objects;
 #[cfg(target_os = "linux")]
 mod retire;
 pub mod trials;
-pub(crate) use objects::Baseline;
+use objects::Baseline;
+
+#[derive(Default)]
+pub(crate) struct CheckoutState {
+    pub baseline: Option<Baseline>,
+    pub build: Option<build::Key>,
+    pub hint: Option<build::hot::Hint>,
+    pub warming: Option<tokio::task::JoinHandle<Option<build::hot::Candidate>>>,
+}
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -171,6 +180,26 @@ fn overlaps(a: &Path, b: &Path) -> bool {
 
 const MAINTENANCE_SLOTS: usize = 2;
 
+// Directory clones create a full set of private inodes in one call.
+// Under a burst the two maintenance workers can fall behind unlinking
+// them. Bound extra removals by configured parallelism and host capacity.
+#[cfg(any(target_os = "macos", test))]
+fn extra_removals(cpu: usize, io: usize, host: usize) -> usize {
+    cpu.min(io)
+        .min(host / 2)
+        .min(4)
+        .saturating_sub(MAINTENANCE_SLOTS)
+}
+
+#[test]
+fn retirement_respects_small_hosts_and_task_limits() {
+    assert_eq!(extra_removals(16, 16, 4), 0);
+    assert_eq!(extra_removals(16, 2, 12), 0);
+    assert_eq!(extra_removals(1, 16, 12), 0);
+    assert_eq!(extra_removals(3, 4, 8), 1);
+    assert_eq!(extra_removals(64, 64, 64), 2);
+}
+
 // A helper can still be removing its last subtree after a foreground
 // checkout starts. Keep it visible until it actually returns.
 #[cfg(any(target_os = "linux", test))]
@@ -207,6 +236,8 @@ pub(crate) struct Store {
     tasks: PlainWorktreeBackend,
     checkout_fs: gix::fs::Capabilities,
     clone_checkouts: bool,
+    seeds: objects::cas::Seeds,
+    builds: build::Cache,
     #[cfg(target_os = "linux")]
     cache: objects::cache::Cache,
     #[cfg(target_os = "linux")]
@@ -215,6 +246,8 @@ pub(crate) struct Store {
     // this extra fence across filesystem operations. Admitted tasks have SQL pins.
     lifecycle: RwLock<()>,
     pub(crate) maintenance: Arc<tokio::sync::Semaphore>,
+    #[cfg(target_os = "macos")]
+    removals: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 struct MergeTarget<'a> {
@@ -228,6 +261,7 @@ impl Store {
         mut config: WorkspaceConfig,
         scheduler: &SchedulerConfig,
         database: &Path,
+        min_free_bytes: Option<u64>,
     ) -> Result<Self> {
         if config.max_workspaces == 0 || config.max_bytes == 0 || config.ttl.is_zero() {
             return Err(invalid("workspace limits must be positive"));
@@ -274,6 +308,13 @@ impl Store {
         let token = fs::read_to_string(marker)?;
         check_id(&token)?;
         config.root = root.clone();
+        let clone_checkouts = cow::supported(&root, &scheduler.worktrees_root)?;
+        #[cfg(target_os = "macos")]
+        let extra = extra_removals(
+            scheduler.cpu_slots,
+            scheduler.io_slots,
+            std::thread::available_parallelism().map_or(1, usize::from),
+        );
         Ok(Self {
             config,
             token,
@@ -288,7 +329,12 @@ impl Store {
                     .is_ok_and(|fs| fs.filesystem_type() == OVERLAYFS_SUPER_MAGIC)
                     .then(Default::default)
             },
-            clone_checkouts: cow::supported(&root, &scheduler.worktrees_root)?,
+            seeds: Default::default(),
+            builds: build::Cache::new(min_free_bytes),
+            clone_checkouts,
+            #[cfg(target_os = "macos")]
+            removals: (clone_checkouts && extra > 0)
+                .then(|| Arc::new(tokio::sync::Semaphore::new(extra))),
             roots: PlainWorktreeBackend::new(root)?,
             tasks: PlainWorktreeBackend::new(&scheduler.worktrees_root)?,
             checkout_fs: gix::fs::Capabilities::probe_dir(&scheduler.worktrees_root),
@@ -429,8 +475,14 @@ impl Store {
                         &path,
                         key,
                         self.config.max_bytes,
-                        self.clone_checkouts,
+                        self.clone_checkouts.then_some(&self.seeds),
                     )?;
+                    let owners: Vec<_> = db
+                        .cas_owners(base_ref.len())?
+                        .iter()
+                        .filter_map(|id| self.dir(id).ok())
+                        .collect();
+                    objects::cas::share(&path, &owners)?;
                     self.roots.sync_owned_tree(&path)?;
                     base
                 }
@@ -457,6 +509,10 @@ impl Store {
                     .min(i64::MAX as u128) as u64,
             };
             db.create_workspace(&ws, &base, &tree, &added, trial)?;
+            if selected.is_none() {
+                self.builds
+                    .register(self.config.root.join(&base.id), source.common_dir());
+            }
             Ok(ws)
         })();
         // A failed commit may have reached disk. Reconcile both roots at startup.
@@ -466,6 +522,7 @@ impl Store {
         {
             self.roots.retire(&dir)?;
             if let Some(path) = provisional {
+                self.seeds.retire(&path);
                 self.roots.retire(&path)?;
             }
         }
@@ -498,6 +555,7 @@ impl Store {
     fn retire(&self, db: &Database, id: &str, expiry: bool) -> Result<()> {
         let (removed, unused) = db.retire(id, expiry)?;
         if removed {
+            self.builds.forget_workspace(id);
             self.roots.retire(&self.config.root.join(id))?;
         }
         if let Some(base) = unused {
@@ -505,6 +563,8 @@ impl Store {
             let path = self.config.root.join(base);
             #[cfg(target_os = "linux")]
             self.cache.retire(&path);
+            self.builds.retire(&path);
+            self.seeds.retire(&path);
             self.roots.retire(&path)?;
         }
         Ok(())
@@ -523,24 +583,112 @@ impl Store {
         db: &Database,
         task: &str,
         input: &Binding,
-    ) -> Result<(PathBuf, Option<Baseline>)> {
+        commands: &[String],
+    ) -> Result<(PathBuf, CheckoutState)> {
         let start = std::time::Instant::now();
         let (ws, tree) = db.revision(&input.id, &input.revision, true)?;
         let (dir, base) = self.paths(db, &ws)?;
-        let checkout = self.tasks.create(&dir, &ws.base, task)?;
+        let plan = objects::plan(&dir, &tree)?;
+        let key = base
+            .as_deref()
+            .filter(|_| input.include_new.is_empty() && plan.links.is_empty())
+            .and_then(|base| self.builds.key(base, &tree, commands, &plan.files));
+        let hint = if input.save && key.is_none() && input.include_new.is_empty() {
+            self.builds.predict(&input.id, &tree)
+        } else {
+            None
+        };
+        let slot = key.as_ref().and_then(|key| self.builds.claim(key));
+        let reused = slot.as_ref().and_then(|path| {
+            let name = path.file_name()?.to_str()?;
+            match self.tasks.create(&dir, &ws.base, name) {
+                Ok(checkout) => Some(checkout),
+                Err(_) => {
+                    self.builds.release(path, false);
+                    None
+                }
+            }
+        });
+        let warm = reused.is_some();
+        let checkout = match reused {
+            Some(path) => path,
+            None if key.is_some() => self
+                .tasks
+                .create(&dir, &ws.base, &format!("build-{task}"))?,
+            None => self.tasks.create(&dir, &ws.base, task)?,
+        };
         let repo = checkout.join("repo");
-        match objects::checkout(&dir, &ws, &tree, &repo, self, base.as_deref(), input.save) {
-            Ok(ready) => {
+        // A donor on a different commit can be retired independently.
+        // Protect its identity through publication. Build cold on contention.
+        let donor = warm.then(|| self.lifecycle.try_read().ok()).flatten();
+        // The staging directory is a sibling of repo. Neither operation
+        // sees partial files from the other, even if checkout fails.
+        let (result, prepared) = std::thread::scope(|scope| {
+            let helper = key.as_ref().filter(|_| donor.is_some()).and_then(|key| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, || self.builds.prepare(&checkout, key))
+                    .ok()
+            });
+            let result =
+                objects::checkout(&dir, &ws, plan, &repo, self, base.as_deref(), input.save);
+            if let Ok(ready) = &result {
                 tracing::debug!(target:"hocket::timing", task = %task,
                     checkout_us = ?start.elapsed().as_micros(), entries_us = ?ready.entries.as_micros(),
                     materialize_us = ?ready.materialize.as_micros(), setup_us = ?ready.setup.as_micros(),
                     "workspace checkout stages");
-                Ok((repo, ready.baseline))
+            }
+            let prepared = helper.and_then(|handle| handle.join().ok().flatten());
+            (result, prepared)
+        });
+        match result {
+            Ok(ready) => {
+                let build = key
+                    .filter(|key| key.accepts(&repo))
+                    .filter(|key| !prepared.is_some_and(|files| files.publish(&repo, key)));
+                Ok((
+                    repo,
+                    CheckoutState {
+                        baseline: ready.baseline,
+                        build,
+                        hint,
+                        warming: None,
+                    },
+                ))
             }
             Err(e) => {
+                drop(prepared);
+                self.builds.release(&checkout, false);
                 self.tasks.retire(&checkout)?;
                 Err(e)
             }
+        }
+    }
+
+    pub(crate) fn release_build(&self, path: &Path, completed: bool) {
+        if let Some(root) = path.parent().filter(|root| is_build_slot(root)) {
+            self.builds.release(root, completed);
+        }
+    }
+
+    // Cleanup can run after the last workspace was deleted. Never recreate
+    // a retired base. A slow/contended or invalid cache cannot fail the task.
+    pub(crate) fn remember_build(&self, path: &Path, key: build::Key) {
+        let Ok(_guard) = self.lifecycle.try_read() else {
+            return;
+        };
+        let verified = {
+            let _guard = crate::lock(&self.verifying);
+            self.roots.verify(&key.base).is_ok()
+        };
+        if !verified
+            || !path
+                .parent()
+                .is_some_and(|root| self.tasks.verify(root).is_ok())
+        {
+            return;
+        }
+        if let Err(error) = self.builds.remember(path, key, self.config.max_bytes) {
+            tracing::debug!(%error,"skipped workspace build cache");
         }
     }
 
@@ -588,6 +736,24 @@ impl Store {
         false
     }
 
+    pub(crate) async fn cleanup_permit(
+        &self,
+        _disposal_only: bool,
+    ) -> tokio::sync::OwnedSemaphorePermit {
+        let normal = self.maintenance.clone().acquire_owned();
+        #[cfg(target_os = "macos")]
+        if let Some(extra) = self.removals.as_ref().filter(|_| _disposal_only) {
+            // Keep saves, build-cache publication and warming on the original
+            // gate. A waiting removal can take the first available permit.
+            return tokio::select! {
+                biased;
+                result = normal => result.expect("cleanup gate"),
+                result = extra.clone().acquire_owned() => result.expect("removal gate"),
+            };
+        }
+        normal.await.expect("cleanup gate")
+    }
+
     pub(crate) fn cleanup(&self, checkout: &Path) -> Result<()> {
         let root = checkout
             .parent()
@@ -600,4 +766,11 @@ impl Store {
         }
         self.tasks.retire(root)
     }
+}
+
+pub(crate) fn is_build_slot(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|s| s.strip_prefix("build-"))
+        .is_some_and(|id| check_id(id).is_ok())
 }

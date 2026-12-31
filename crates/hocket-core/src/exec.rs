@@ -360,7 +360,7 @@ const SHELL_RESERVED: &[&str] = &[
 /// Splitting on spaces and tabs is exactly what the shell does when the
 /// command holds no quotes, expansions, redirections, operators or
 /// newlines, so the argv is identical and one `sh` start is saved.
-fn plain_argv(command: &str) -> Option<Vec<String>> {
+pub(crate) fn plain_argv(command: &str) -> Option<Vec<String>> {
     // A newline separates commands for the shell; only spaces and tabs
     // split fields.
     if command

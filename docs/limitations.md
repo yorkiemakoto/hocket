@@ -9,13 +9,26 @@ HTTP and MCP share one trust domain and one retry-key namespace.
 
 ### Persistent workspaces
 
-[Workspace revisions](workspaces.md#what-survives) retain regular files on
-one trusted host. Use foreground commands only. A process that leaves its
+[Workspace revisions](workspaces.md#what-survives) retain regular files and
+[unchanged internal symbolic links](workspaces.md#tracked-symbolic-links)
+on one trusted host. Use foreground commands only. A process that leaves its
 group can outlive the task and keep writing. The [byte limits](workspaces.md#storage-limits)
 exclude temporary files, caches and metadata. Budget disk space separately.
-Workspaces sharing a base also share its failure domain. Keep commands away
-from the daemon's files. Anyone with daemon access can inspect and delete
-retained workspaces.
+Different commits can share immutable objects. Corruption of a shared file
+can affect every base using it. The [build cache](workspaces.md#shared-build-cache)
+holds disposable compiler data in the same trust domain. Compatible Rust
+edits and commits can share incremental state, registry dependencies and
+some unchanged local libraries. Cargo layout and dependency checks limit
+which libraries qualify.
+A reused entry still incurs private checkout, validation and cleanup costs.
+[Private hot workspaces](workspaces.md#private-hot-workspaces) can move
+source preparation into build cleanup and compiler file verification into
+a tracked edit. This uses idle space within the cache budget and can delay
+the next build if the edit finishes before verification.
+The daemon discards each task's writable checkout, including local changes
+that were never saved.
+Keep commands away from the daemon's files. Anyone with daemon access can
+inspect and delete retained workspaces.
 
 ### Host access
 

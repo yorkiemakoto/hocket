@@ -1523,20 +1523,47 @@ async fn packed_linux_base_keeps_private_edits_and_rejects_missing_data() {
         .unwrap()
         .map(|e| e.unwrap().path())
         .collect();
-    assert_eq!(packs.len(), 2);
+    assert_eq!(packs.len(), 2 * 17);
     assert!(packs
         .iter()
         .all(|p| p.metadata().unwrap().permissions().readonly()));
-    let index = packs
+    let indexes: Vec<_> = packs
         .iter()
-        .find(|p| p.extension().unwrap() == "idx")
-        .unwrap();
-    let listing = git(root, &["verify-pack", "-v", index.to_str().unwrap()]);
-    // Each blob must stand on its own. Delta entries have two extra columns.
-    assert!(listing
-        .lines()
-        .filter(|line| line.contains(" blob "))
-        .all(|line| line.split_whitespace().count() == 5));
+        .filter(|p| p.extension().unwrap() == "idx")
+        .collect();
+    assert_eq!(indexes.len(), 17);
+    for index in &indexes {
+        let listing = git(root, &["verify-pack", "-v", index.to_str().unwrap()]);
+        // Each blob must stand on its own. Delta entries have two extra columns.
+        assert!(listing
+            .lines()
+            .filter(|line| line.contains(" blob "))
+            .all(|line| line.split_whitespace().count() == 5));
+    }
+    let index = indexes[0];
+    // One edited file changes at most two blob shards and the tree shard.
+    fs::write(src.join("file-1"), "different\n").unwrap();
+    git(root, &["commit", "-qam", "change one path"]);
+    let (second, second_rev) = d.create().await;
+    let other = base_dir(root, &second).join("store.git/objects/pack");
+    let shared = packs
+        .iter()
+        .filter(|p| {
+            use std::os::unix::fs::MetadataExt;
+            other
+                .join(p.file_name().unwrap())
+                .metadata()
+                .is_ok_and(|m| m.ino() == p.metadata().unwrap().ino())
+        })
+        .count();
+    assert!((2 * 14..2 * 17).contains(&shared), "{shared}");
+    let body = json!({
+        "revision":second_rev,
+        "commands":["grep -qx different file-1 && grep -qx test-0 file-0"]
+    });
+    let check = d.job(&second, &body, "").await;
+    d.wait(&check, "completed").await;
+    d.delete(&second, 204).await;
     let count = d.request(&a, None, "", 200).await["retained_bytes"]
         .as_u64()
         .unwrap();
@@ -1578,5 +1605,693 @@ async fn packed_linux_base_keeps_private_edits_and_rejects_missing_data() {
     fs::remove_file(index.with_extension("pack")).unwrap();
     let task = d.job(&b, &body, "").await;
     d.wait(&task, "failed").await;
+    d.stop().await;
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn immutable_objects_survive_cross_commit_sharing_deletion_and_restart() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = fixture();
+    let root = dir.path();
+    let src = root.join("source");
+    let a = git(root, &["rev-parse", "HEAD"]);
+    let blob = git(root, &["rev-parse", "HEAD:limit"]);
+    let object = |base: &Path| {
+        base.join("store.git/objects")
+            .join(&blob[..2])
+            .join(&blob[2..])
+    };
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (p, _) = d.create().await;
+    let one = base_dir(root, &p);
+    git(root, &["mv", "limit", "renamed"]);
+    fs::write(src.join("old"), "new\n").unwrap();
+    git(root, &["commit", "-qam", "rename and change sibling"]);
+    let b = git(root, &["rev-parse", "HEAD"]);
+    assert_ne!(a, b);
+    let (q, head) = d.create().await;
+    let two = base_dir(root, &q);
+    assert_ne!(one, two);
+    let info = object(&one).metadata().unwrap();
+    assert!(info.permissions().readonly());
+    assert_eq!(info.ino(), object(&two).metadata().unwrap().ino());
+    let user = src.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+    assert_ne!(info.ino(), user.metadata().unwrap().ino());
+    assert_eq!(d.request(&q, None, "", 200).await["retained_bytes"], 17);
+    d.delete(&p, 204).await;
+    assert!(!one.exists());
+    assert_eq!(object(&two).metadata().unwrap().nlink(), 1);
+    d.stop().await;
+    fs::remove_dir_all(src).unwrap();
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let command = format!(
+        "test $(git rev-parse HEAD) = {b} && test ! -e limit && \
+         grep -qx broken renamed && grep -qx new old && echo edit >renamed"
+    );
+    let job = d
+        .job(
+            &q,
+            &json!({"revision":head,"commands":[command],"save":true}),
+            "",
+        )
+        .await;
+    d.wait(&job, "completed").await;
+    let job = d
+        .job(
+            &q,
+            &json!({"revision":head,"commands":["grep -qx broken renamed"]}),
+            "",
+        )
+        .await;
+    d.wait(&job, "completed").await;
+    d.delete(&q, 204).await;
+    assert!(!two.exists());
+    d.stop().await;
+}
+
+#[cfg(not(feature = "cgroup"))]
+async fn wait_for_build_cleanup(root: &Path) {
+    let trees = root.join(".hocket/worktrees");
+    timeout(WAIT, async {
+        // Each fixture runs one build at a time. Wait through the rename to
+        // .retiring and the sweep. The next admission also takes the DB lock.
+        while trees.read_dir().unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("build-")
+        }) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    sleep(Duration::from_millis(25)).await;
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn only_successful_builds_seed_private_forks_and_no_ordinary_command() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fixture();
+    let root = dir.path();
+    fs::write(root.join("source/Cargo.toml"), "project\n").unwrap();
+    git(root, &["add", "Cargo.toml"]);
+    git(root, &["commit", "-qm", "build fixture"]);
+    // A deterministic compiler double checks the state it receives before
+    // writing. No toolchain, network, host cache or inherited environment.
+    let tool = root.join("cargo");
+    fs::write(
+        &tool,
+        r#"#!/bin/sh
+set -eu
+p=target/debug/incremental/crate/state
+test ! -e target/debug/program
+if test -e "$p"; then
+  grep -qx original "$p"
+  echo private >"$p"
+  echo warm
+else
+  mkdir -p target/debug/incremental/crate
+  echo original >"$p"
+  echo cold
+fi
+touch target/debug/program
+test ! -f "$0.fail"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let cmd = format!("{} build", tool.display());
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (p, rev) = d.create().await;
+    let (q, child) = d.fork(&p, &rev).await;
+    let base = base_dir(root, &p);
+    let cache = base.join("build-cache");
+    let build = json!({"revision":rev,"commands":[cmd]});
+    fs::write(tool.with_extension("fail"), "fail").unwrap();
+    let failed = d.job(&p, &build, "").await;
+    d.wait(&failed, "failed").await;
+    wait_for_build_cleanup(root).await;
+    assert!(!cache.exists());
+    fs::remove_file(tool.with_extension("fail")).unwrap();
+    let first = d.job(&p, &build, "").await;
+    d.wait(&first, "completed").await;
+    wait_for_build_cleanup(root).await;
+    assert_eq!(cache.read_dir().unwrap().count(), 1);
+    d.delete(&p, 204).await;
+    for _ in 0..2 {
+        let next = d
+            .job(&q, &json!({"revision":child,"commands":[cmd]}), "")
+            .await;
+        d.wait(&next, "completed").await;
+        wait_for_build_cleanup(root).await;
+        let log = d
+            .get(&format!("/{next}/logs/stdout"))
+            .await
+            .text()
+            .await
+            .unwrap();
+        assert!(log.contains("warm"), "{log}");
+    }
+    let body = json!({
+        "revision":child,
+        "commands":["test ! -e target && echo newer >limit"],
+        "save":true
+    });
+    let edit = d.job(&q, &body, "").await;
+    let changed = d.wait(&edit, "completed").await["workspace"]["saved"]["revision"].clone();
+    let next = d
+        .job(&q, &json!({"revision":changed,"commands":[cmd]}), "")
+        .await;
+    d.wait(&next, "completed").await;
+    let log = d
+        .get(&format!("/{next}/logs/stdout"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(log.contains("cold"), "{log}");
+    wait_for_build_cleanup(root).await;
+    assert_eq!(cache.read_dir().unwrap().count(), 1);
+    d.stop().await;
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    assert!(!cache.exists());
+    d.delete(&q, 204).await;
+    assert!(!base.exists());
+    d.stop().await;
+}
+
+#[cfg(not(feature = "cgroup"))]
+fn native_cargo_build() -> Option<String> {
+    // Use the ordinary command if installed on hocketd's clean PATH. CI's
+    // rustup installation instead needs the toolchain bin directory in PATH.
+    let command = if Path::new("/usr/bin/cargo").exists() && Path::new("/usr/bin/rustc").exists() {
+        "cargo build".to_owned()
+    } else {
+        let o = std::process::Command::new("rustc")
+            .args(["--print", "sysroot"])
+            .output()
+            .unwrap();
+        let root = String::from_utf8(o.stdout).unwrap();
+        let bin = Path::new(root.trim()).join("bin");
+        if !bin.join("cargo").exists()
+            || !bin
+                .to_string_lossy()
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "/.-_+".contains(c))
+        {
+            return None;
+        }
+        format!("env PATH={}:/usr/bin:/bin cargo build", bin.display())
+    };
+    Some(command)
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn native_cargo_rechecks_an_edited_library_after_a_warm_build() {
+    let Some(command) = native_cargo_build() else {
+        return;
+    };
+    let dir = fixture();
+    let root = dir.path();
+    let src = root.join("source");
+    fs::write(
+        src.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['app','leaf']\n",
+    )
+    .unwrap();
+    for (name, deps, content) in [
+        ("leaf", "", "pub const N:usize=1;"),
+        (
+            "app",
+            "[dependencies]\nleaf={path='../leaf'}",
+            "const _: [();1] = [();leaf::N];",
+        ),
+    ] {
+        fs::create_dir_all(src.join(name).join("src")).unwrap();
+        fs::write(
+            src.join(name).join("Cargo.toml"),
+            format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n{deps}\n"),
+        )
+        .unwrap();
+        fs::write(src.join(name).join("src/lib.rs"), content).unwrap();
+    }
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "two offline workspace libraries"]);
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (ws, mut rev) = d.create().await;
+    for (edit, expected) in [
+        ("", "completed"),
+        ("echo '// new dependent' >> app/src/lib.rs", "completed"),
+        // An old leaf fingerprint would incorrectly allow the final build.
+        ("echo 'pub const N:usize=2;' > leaf/src/lib.rs", "failed"),
+    ] {
+        if !edit.is_empty() {
+            let job = d
+                .job(
+                    &ws,
+                    &json!({"revision":rev,"commands":[edit],"save":true}),
+                    "",
+                )
+                .await;
+            rev = d.wait(&job, "completed").await["workspace"]["saved"]["revision"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            wait_for_build_cleanup(root).await;
+        }
+        let job = d
+            .job(&ws, &json!({"revision":rev,"commands":[command]}), "")
+            .await;
+        d.wait(&job, expected).await;
+        wait_for_build_cleanup(root).await;
+        if expected == "failed" {
+            let log = d
+                .get(&format!("/{job}/logs/stderr"))
+                .await
+                .text()
+                .await
+                .unwrap();
+            assert!(log.contains("E0308"), "{log}");
+        }
+    }
+    d.stop().await;
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn native_cargo_rebuilds_the_binary_in_the_new_checkout_with_warm_incremental_files() {
+    let Some(command) = native_cargo_build() else {
+        return;
+    };
+    let dir = fixture();
+    let root = dir.path();
+    let src = root.join("source");
+    fs::write(
+        src.join("Cargo.toml"),
+        "[package]\nname=\"plain_cache_hello\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+    )
+    .unwrap();
+    fs::create_dir(src.join("src")).unwrap();
+    fs::write(
+        src.join("src/main.rs"),
+        r#"
+fn main() {}
+#[test]
+fn built_for_this_checkout() {
+    assert_eq!(std::path::Path::new(env!("CARGO_MANIFEST_DIR")), std::env::current_dir().unwrap());
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join("build.rs"),
+        r#"
+fn main(){
+    let warm=std::fs::read_dir("target/debug/incremental").into_iter().flatten()
+        .flatten().any(|e|e.file_name().to_string_lossy().starts_with("plain_cache_hello-"));
+    assert!(!std::path::Path::new("target/debug/plain_cache_hello").exists());
+    println!("cargo:warning=private build warm={warm}");
+}
+"#,
+    )
+    .unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "offline Rust project"]);
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (p, rev) = d.create().await;
+    let (q, child) = d.fork(&p, &rev).await;
+    for command in [
+        command.as_str(),
+        &command.replace("cargo build", "cargo test"),
+    ] {
+        for (path, revision, warm) in [(&p, &rev, false), (&q, &child, true)] {
+            let job = d
+                .job(path, &json!({"revision":revision,"commands":[command]}), "")
+                .await;
+            d.wait(&job, "completed").await;
+            wait_for_build_cleanup(root).await;
+            let log = d
+                .get(&format!("/{job}/logs/stderr"))
+                .await
+                .text()
+                .await
+                .unwrap();
+            assert!(log.contains(&format!("private build warm={warm}")), "{log}");
+        }
+    }
+
+    // A revision, an independently imported commit and a return to the
+    // original must run their own tests, with one immutable compiler seed.
+    let (fork, at) = d.fork(&p, &rev).await;
+    let body = json!({
+        "revision":at,
+        "commands":["printf '\\n#[test] fn in_saved_revision() { assert_eq!(2+3,5); }\\n' >> src/main.rs"],
+        "save":true
+    });
+    let edit = d.job(&fork, &body, "").await;
+    let saved = d.wait(&edit, "completed").await["workspace"]["saved"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::write(
+        src.join("src/main.rs"),
+        "fn main() {}\n#[test] fn in_next_commit() {}\n",
+    )
+    .unwrap();
+    git(root, &["commit", "-qam", "Rust source only"]);
+    let (other, commit) = d.create().await;
+    let run = command.replace("cargo build", "cargo test");
+    for (ws, revision, expected) in [
+        (&fork, &saved, "in_saved_revision"),
+        (&other, &commit, "in_next_commit"),
+        (&p, &rev, "built_for_this_checkout"),
+    ] {
+        let job = d
+            .job(ws, &json!({"revision":revision, "commands":[run]}), "")
+            .await;
+        d.wait(&job, "completed").await;
+        wait_for_build_cleanup(root).await;
+        let stderr = d
+            .get(&format!("/{job}/logs/stderr"))
+            .await
+            .text()
+            .await
+            .unwrap();
+        let stdout = d
+            .get(&format!("/{job}/logs/stdout"))
+            .await
+            .text()
+            .await
+            .unwrap();
+        assert!(stderr.contains("private build warm=true"), "{stderr}");
+        assert!(
+            stdout.contains(&format!("test {expected} ... ok")),
+            "{stdout}"
+        );
+        assert_eq!(
+            stdout.contains("in_saved_revision"),
+            expected == "in_saved_revision"
+        );
+        assert_eq!(
+            stdout.contains("in_next_commit"),
+            expected == "in_next_commit"
+        );
+    }
+    assert!(!base_dir(root, &other).join("build-cache").exists());
+
+    // A project can turn rustc incremental compilation off. The same command
+    // succeeds, and the daemon retains no binaries or other target files.
+    let body = json!({
+        "revision":child,
+        "commands":["printf '\\n[profile.dev]\\nincremental = false\\n' >> Cargo.toml"],
+        "save":true
+    });
+    let edit = d.job(&q, &body, "").await;
+    let changed = d.wait(&edit, "completed").await["workspace"]["saved"]["revision"].clone();
+    let cache = base_dir(root, &p).join("build-cache");
+    let files = cache.read_dir().unwrap().count();
+    assert!(files > 0);
+    let body = json!({"revision":changed,"commands":[command]});
+    let job = d.job(&q, &body, "").await;
+    d.wait(&job, "completed").await;
+    wait_for_build_cleanup(root).await;
+    assert_eq!(cache.read_dir().unwrap().count(), files);
+    d.stop().await;
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn expiring_a_build_record_never_reaps_the_next_occupant() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fixture();
+    let root = dir.path();
+    fs::write(root.join("source/Cargo.toml"), "project").unwrap();
+    git(root, &["add", "Cargo.toml"]);
+    git(root, &["commit", "-qm", "test build expiry"]);
+    let tool = root.join("cargo");
+    fs::write(
+        &tool,
+        r#"#!/bin/sh
+set -eu
+p=target/debug/incremental/lib
+if test -f "$p/cwd"; then
+    test "$(cat "$p/cwd")" = "$PWD"
+    test ! -e disposable
+    touch running
+    n=0
+    while test ! -e finish; do
+        n=$((n+1))
+        test "$n" -lt 250
+        sleep 0.05
+    done
+    test -f running
+else
+    mkdir -p "$p"
+    pwd > "$p/cwd"
+    touch disposable
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let flags = ["--workspaces-root", "spaces", "--task-retention-secs", "1"];
+    let d = Daemon::with_flags(root, None, &flags).await;
+    let (p, rev) = d.create().await;
+    let body = json!({"revision":rev,"commands":[format!("{} build", tool.display())]});
+    let first = d.job(&p, &body, "").await;
+    d.wait(&first, "completed").await;
+    wait_for_build_cleanup(root).await;
+    let out = root.join(".hocket/outputs").join(&first);
+    assert!(out.exists());
+    let repo = root
+        .join(".hocket/worktrees")
+        .join(format!("build-{first}/repo"));
+    let next = d.job(&p, &body, "").await;
+    timeout(WAIT, async {
+        while !repo.join("running").exists() || out.exists() {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(repo.join("Cargo.toml").is_file());
+    fs::write(repo.join("finish"), "").unwrap();
+    d.wait(&next, "completed").await;
+    wait_for_build_cleanup(root).await;
+    d.stop().await;
+}
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn hot_checkouts_do_not_carry_task_files_or_damaged_preparations() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fixture();
+    let root = dir.path();
+    fs::write(root.join("source/Cargo.toml"), "project\n").unwrap();
+    git(root, &["add", "Cargo.toml"]);
+    git(root, &["commit", "-qm", "hot fixture"]);
+    let tool = root.join("cargo");
+    fs::write(
+        &tool,
+        r#"#!/bin/sh
+set -eu
+test ! -e untracked
+test ! -e .git/left-over
+test ! -e target/debug/program
+p=target/debug/incremental/lib
+if test -f "$p/state"; then
+    grep -qx original "$p/state"
+    echo warm
+else
+    mkdir -p "$p"
+    i=0
+    while test "$i" -lt 16; do
+        dd if=/dev/zero of="$p/$i" bs=65536 count=1 2>/dev/null
+        i=$((i+1))
+    done
+    echo cold
+fi
+echo original > "$p/state"
+echo dirty > limit
+touch untracked .git/left-over target/debug/program
+test ! -f "$0.fail"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let cmd = format!("{} build", tool.display());
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (p, rev) = d.create().await;
+    let (q, child) = d.fork(&p, &rev).await;
+    let cache = base_dir(root, &p).join("build-cache");
+    let build = json!({"revision":rev,"commands":[cmd]});
+    let first = d.job(&p, &build, "").await;
+    d.wait(&first, "completed").await;
+    wait_for_build_cleanup(root).await;
+    let prepared = |name: &str| {
+        cache
+            .read_dir()
+            .unwrap()
+            .map(|e| e.unwrap().path().join("payload").join(name))
+            .find(|p| p.is_file())
+    };
+    let source = prepared("limit");
+    // Do not copy the whole compiler tree on a build without an edit.
+    assert!(prepared("debug/incremental/lib/state").is_none());
+    // Coarse timestamp filesystems can decline speculative preparation.
+    if cfg!(target_os = "macos") {
+        assert!(source.is_some());
+    }
+    let edit = "test ! -e .git/left-over && test ! -e untracked && test ! -e target && grep -qx broken limit && echo private > limit";
+    let sibling = d
+        .job(
+            &q,
+            &json!({"revision":child,"commands":[edit],"save":true}),
+            "",
+        )
+        .await;
+    d.wait(&sibling, "completed").await;
+    if let Some(path) = source {
+        // Saving a sibling cannot have taken the parent's private copy.
+        assert_eq!(fs::read_to_string(&path).unwrap(), "broken\n");
+        fs::write(path, "spoilt\n").unwrap();
+    }
+    let saved = d
+        .job(
+            &p,
+            &json!({"revision":rev,"commands":[edit],"save":true}),
+            "",
+        )
+        .await;
+    d.wait(&saved, "completed").await;
+    // Staging may finish after the edit result. Its cleanup joins the
+    // preparation before retiring the task and publishing a candidate.
+    timeout(WAIT, async {
+        while root.join(".hocket/worktrees").join(&saved).exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    wait_for_build_cleanup(root).await;
+    assert!(prepared("limit").is_none());
+    let target = prepared("debug/incremental/lib/state");
+    if cfg!(target_os = "macos") {
+        assert!(target.is_some());
+    }
+    if let Some(path) = target {
+        fs::write(path, "tampered\n").unwrap();
+    }
+    let restored = d.job(&p, &build, "").await;
+    d.wait(&restored, "completed").await;
+    wait_for_build_cleanup(root).await;
+    let log = d
+        .get(&format!("/{restored}/logs/stdout"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(log.contains("warm"), "{log}");
+    // Both task failure and the idle sweep must drop speculative files.
+    fs::write(tool.with_extension("fail"), "fail").unwrap();
+    let fail = d
+        .job(&q, &json!({"revision":child,"commands":[cmd]}), "")
+        .await;
+    d.wait(&fail, "failed").await;
+    wait_for_build_cleanup(root).await;
+    assert_eq!(cache.read_dir().unwrap().count(), 0);
+    fs::remove_file(tool.with_extension("fail")).unwrap();
+    let restart = d
+        .job(&q, &json!({"revision":child,"commands":[cmd]}), "")
+        .await;
+    d.wait(&restart, "completed").await;
+    wait_for_build_cleanup(root).await;
+    d.stop().await;
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    assert!(!cache.exists());
+    d.stop().await;
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn tracked_links_survive_save_fork_and_reopen_without_entering_templates() {
+    use std::os::unix::fs::symlink;
+
+    let dir = fixture();
+    let root = dir.path();
+    let src = root.join("source");
+    fs::create_dir_all(src.join("doc/icons")).unwrap();
+    symlink("../../limit", src.join("doc/icons/note")).unwrap();
+    symlink("doc/icons", src.join("alias")).unwrap();
+    // A regular blob with identical bytes must remain a regular file.
+    fs::write(src.join("literal"), "../../limit").unwrap();
+    fs::create_dir(src.join("many")).unwrap();
+    for n in 0..1024 {
+        fs::write(src.join(format!("many/f{n}")), format!("payload {n}")).unwrap();
+    }
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "links"]);
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (a, rev) = d.create().await;
+    let initial = d.request(&a, None, "", 200).await;
+    let edit = d.job(&a, &json!({"revision":rev,"save":true,"commands":[
+        "test -L alias && test -L doc/icons/note && test ! -L literal && git diff --quiet && echo fixed > alias/note"
+    ]}), "").await;
+    let task = d.wait(&edit, "completed").await;
+    let saved = &task["workspace"]["saved"];
+    assert_eq!(saved["omitted_files"], 0);
+    assert_eq!(
+        saved["bytes"].as_u64().unwrap(),
+        // The link and literal share one retained blob. "fixed" is a byte shorter.
+        initial["retained_bytes"].as_u64().unwrap() + b"../../limit".len() as u64 - 1
+    );
+    assert_eq!(fs::read(src.join("limit")).unwrap(), b"broken\n");
+    let (b, selected) = d.fork(&a, saved["revision"].as_str().unwrap()).await;
+    d.stop().await;
+    fs::remove_dir_all(src).unwrap();
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let check = d.job(&b, &json!({"revision": selected, "commands":[
+        "test -L alias && test -L doc/icons/note && grep -qx fixed alias/note && test ! -L literal && git diff --quiet -- alias doc/icons/note"
+    ]}), "").await;
+    d.wait(&check, "completed").await;
+    for cmd in [
+        "rm limit",
+        "rm alias",
+        "rm alias && ln -s old alias",
+        "rm alias && touch alias",
+        "ln -s limit new",
+    ] {
+        let bad = d
+            .job(
+                &b,
+                &json!({"revision":selected,"save":true,"commands":[cmd]}),
+                "",
+            )
+            .await;
+        d.wait(&bad, "failed").await;
+        assert_eq!(d.request(&b, None, "", 200).await["head"], selected);
+    }
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn invalid_link_prevents_import() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let src = root.join("source");
+    std::os::unix::fs::symlink("../outside", src.join("escape")).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "escape"]);
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    d.request(
+        "",
+        Some(&json!({"repo":"source","base_ref":"HEAD"})),
+        "",
+        400,
+    )
+    .await;
     d.stop().await;
 }
