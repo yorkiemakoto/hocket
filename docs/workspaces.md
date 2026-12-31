@@ -307,9 +307,9 @@ another full target directory per revision. A long series of edits can
 therefore rebuild more than a single continuously updated target directory.
 A hit prepares private copies alongside source checkout. On APFS, large
 complete entries can use one directory clone. Partial restores and Linux
-use individual file clones or copies. Hocket verifies the file list for a
-directory clone and checks each file's SHA-256 before installation. A
-missing, damaged or oversized entry leaves the task with a fresh checkout.
+use individual file clones or copies. Hocket records the SHA-256 of each
+file when it seals the cache and checks the complete directory layout on
+a tree clone. A failed check falls back to a fresh checkout.
 The cache skips links outside the output tree and does not follow symlinks.
 
 The daemon keeps up to eight entries with a combined payload limit of
@@ -331,15 +331,24 @@ on the new revision.
    tree. The daemon creates a new index and Git metadata. A sibling fork
    cannot consume the parent's copy. No untracked files, modified sources
    or hooks from the preceding command carry over.
-2. The next compatible build can take a private, preverified compiler tree
-   by rename while the daemon checks out the edited sources. A changed
-   local library still requires the filtered restore described above.
-   Each copy goes to one task. Commands never share a writable `target`.
+2. The next compatible build takes a private compiler tree while the
+   daemon checks out the edited sources. A change to a cached local library
+   still requires the filtered restore described above. Each copy goes
+   to one task. Commands never share a writable `target`.
 
-The first preparation runs during cleanup. On a hit it can overlap the
-build under a maintenance permit. It reads the pinned Git tree and the
-immutable compiler cache. Only a successful task with acknowledged cleanup
-releases its slot. The daemon checks the entire prepared file and directory
+For large complete entries on APFS, the daemon clones the read-only
+compiler cache directly. It can reuse the original SHA-256 check when
+the entire source inventory matches both before and after cloning.
+This avoids keeping a second ready copy of the compiler files. If the
+metadata changed, Hocket checks the cloned bytes against their hashes.
+Other eligible builds can take a private copy that was prepared and
+hashed ahead of time. Uncertain copies fall back to normal restoration.
+
+Preparation is available for builds without `save`. The first preparation
+runs during cleanup. On a hit it can overlap the build under a maintenance
+permit. It reads the pinned Git tree and the immutable compiler cache.
+Only a successful task with acknowledged cleanup releases its slot.
+The daemon checks the entire prepared file and directory
 inventory again before handoff, including inode, size, mode, link count and
 change times. An uncertain timestamp or a missing or modified file sends
 the checkout through the normal restore path.
@@ -352,8 +361,8 @@ tree and up to four workspace-specific source copies of at most 4,096 files
 and 16 MiB each. These bytes count toward the same cache limit. The daemon
 can skip preparation under contention or low disk space. With
 `RUST_LOG=hocket::timing=debug`, look for `workspace hot source restored`
-and `workspace hot target restored` to check actual reuse.
-
+for sources. For compiler files look for `workspace hot target cloned` or
+`workspace hot target restored`.
 
 ### Checkout and save costs
 

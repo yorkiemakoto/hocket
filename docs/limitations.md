@@ -25,8 +25,10 @@ part of that work into the preceding build or its cleanup. This consumes
 idle space within the cache budget and may compete for I/O during builds.
 The daemon discards each task's writable checkout, including local changes
 that were never saved.
-Keep commands away from the daemon's files. Anyone with daemon access can
-inspect and delete retained workspaces.
+The fast APFS clone path relies on the integrity of the daemon-owned
+files and high-resolution file metadata. It does not reread every byte
+on an unchanged clone. Keep commands away from the daemon's files.
+Anyone with daemon access can inspect and delete retained workspaces.
 
 ### Host access
 

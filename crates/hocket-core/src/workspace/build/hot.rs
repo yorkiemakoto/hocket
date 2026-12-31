@@ -26,14 +26,22 @@ struct Source {
 // or an in-place write invalidates the whole copy.
 struct Sealed {
     temp: TempDir,
-    stamps: HashMap<PathBuf, Stamp>,
-    bytes: u64,
+    inventory: Inventory,
 }
 
-impl Sealed {
-    fn scan(temp: &TempDir) -> io::Result<(HashMap<PathBuf, Stamp>, u64, usize)> {
+// The read-only compiler store can contain CAS links. Only single-link
+// private files may be moved into an actual checkout.
+#[derive(PartialEq, Eq)]
+pub(super) struct Inventory {
+    stamps: HashMap<PathBuf, Stamp>,
+    bytes: u64,
+    files: usize,
+}
+
+impl Inventory {
+    fn scan(root: &Path, shared: bool) -> io::Result<Self> {
         let mut stamps = HashMap::new();
-        let mut pending = vec![temp.path().join("payload")];
+        let mut pending = vec![root.to_owned()];
         let mut bytes = 0u64;
         let mut files = 0;
         let mut names = 0;
@@ -48,7 +56,13 @@ impl Sealed {
                     }
                     pending.push(child);
                 }
-            } else if meta.is_file() && meta.nlink() == 1 {
+            } else if meta.is_file()
+                && (if shared {
+                    meta.mode() & 0o777 == 0o400
+                } else {
+                    meta.nlink() == 1
+                })
+            {
                 files += 1;
                 bytes = bytes.saturating_add(meta.len());
             } else {
@@ -56,25 +70,40 @@ impl Sealed {
             }
             stamps.insert(path, Stamp::new(&meta));
         }
-        Ok((stamps, bytes, files))
-    }
-
-    fn seal(temp: TempDir, count: usize, size: u64) -> io::Result<Self> {
-        let (stamps, bytes, files) = Self::scan(&temp)?;
-        let fence = File::create_new(temp.path().join("fence"))?.metadata()?;
-        if count != files || size != bytes || !stamps.values().all(|s| s.before(&fence)) {
-            return Err(io::Error::other("uncertain private checkout"));
-        }
         Ok(Self {
-            temp,
             stamps,
             bytes,
+            files,
         })
     }
 
+    pub(super) fn capture(root: &Path, count: usize, size: u64, shared: bool) -> io::Result<Self> {
+        let inventory = Self::scan(root, shared)?;
+        let fence = tempfile::tempfile_in(root.parent().expect("cache directory"))?.metadata()?;
+        if count != inventory.files
+            || size != inventory.bytes
+            || !inventory.stamps.values().all(|s| s.before(&fence))
+        {
+            return Err(io::Error::other("uncertain private checkout"));
+        }
+        Ok(inventory)
+    }
+
+    pub(super) fn matches(&self, root: &Path, shared: bool) -> bool {
+        Self::scan(root, shared).is_ok_and(|snapshot| &snapshot == self)
+    }
+}
+
+impl Sealed {
+    fn seal(temp: TempDir, count: usize, size: u64) -> io::Result<Self> {
+        let inventory = Inventory::capture(&temp.path().join("payload"), count, size, false)?;
+        Ok(Self { temp, inventory })
+    }
+
     fn take(self) -> Option<TempDir> {
-        let (current, ..) = Self::scan(&self.temp).ok()?;
-        (current == self.stamps).then_some(self.temp)
+        self.inventory
+            .matches(&self.temp.path().join("payload"), false)
+            .then_some(self.temp)
     }
 }
 
@@ -82,8 +111,12 @@ impl Entry {
     pub(super) fn charge(&self) -> u64 {
         let hot = crate::lock(&self.hot);
         self.bytes
-            + hot.target.as_ref().map_or(0, |t| t.bytes)
-            + hot.sources.iter().map(|s| s.copy.bytes).sum::<u64>()
+            + hot.target.as_ref().map_or(0, |t| t.inventory.bytes)
+            + hot
+                .sources
+                .iter()
+                .map(|s| s.copy.inventory.bytes)
+                .sum::<u64>()
     }
 
     pub(super) fn take_target(&self, key: &Key) -> Option<TempDir> {
@@ -179,7 +212,11 @@ impl Store {
         let mut spare = MAX_BYTES
             .min(self.config.max_bytes)
             .saturating_sub(entries.iter().map(|e| e.charge()).sum());
-        if spare >= entry.bytes
+        // Large APFS entries already have a verified directory template.
+        // Cloning it on demand avoids a second idle copy and a competing
+        // full read of the cache while the compiler is busy.
+        if entry.template.is_none()
+            && spare >= entry.bytes
             && crate::lock(&entry.hot).target.is_none()
             && room(&pool, entry.bytes, entry.products.len(), cache.reserve)
         {
@@ -295,6 +332,7 @@ mod tests {
             ready: AtomicBool::new(false),
             products: vec![],
             tree: None,
+            template: None,
             bytes: 8,
             hot: Mutex::new(Pool {
                 target: Some(sealed(root)),

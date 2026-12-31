@@ -468,3 +468,56 @@ fn large_tree_clone_is_private_and_unexpected_contents_abort_publication() {
     assert!(!damaged.join("target").exists());
     assert!(!tree.exists());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn same_size_rewrite_of_a_sealed_template_rechecks_file_contents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    if !cow::supported(base, &repo(base, "tasks")).unwrap() {
+        return;
+    }
+    let dir = repo(base, "input");
+    let owner = key(base, "a", &dir);
+    write(&dir);
+    let product = dir.join(PRODUCT);
+    File::create(product.with_file_name("large"))
+        .unwrap()
+        .set_len(32 << 20)
+        .unwrap();
+    for i in 0..126 {
+        fs::write(product.with_file_name(i.to_string()), i.to_string()).unwrap();
+    }
+    let cache = Cache::default();
+    cache.remember(&dir, owner, 64 << 20).unwrap();
+    let tree = {
+        let entries = crate::lock(&cache.entries);
+        let entry = &entries[0];
+        let path = entry.tree.as_ref().unwrap().path();
+        assert!(entry.template.as_ref().unwrap().matches(path, true));
+        path.to_owned()
+    };
+    let output = repo(base, "first");
+    assert!(cache.restore(&output, &key(base, "a", &output)));
+    let restored = output.join(PRODUCT).metadata().unwrap();
+    let original = product.metadata().unwrap();
+    assert_eq!(restored.mode(), original.mode());
+    assert_eq!(restored.modified().unwrap(), original.modified().unwrap());
+    let path = tree.join("debug/incremental/crate/obj");
+    let time = path.metadata().unwrap().modified().unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&path, b"tampered").unwrap();
+    let f = File::open(&path).unwrap();
+    f.set_modified(time).unwrap();
+    f.set_permissions(fs::Permissions::from_mode(0o400))
+        .unwrap();
+    assert!(!crate::lock(&cache.entries)[0]
+        .template
+        .as_ref()
+        .unwrap()
+        .matches(&tree, true));
+    let next = repo(base, "second");
+    assert!(!cache.restore(&next, &key(base, "a", &next)));
+    assert!(!next.join("target").exists());
+    assert!(!tree.exists());
+}
