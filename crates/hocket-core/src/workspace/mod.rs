@@ -475,6 +475,10 @@ impl Store {
                     .min(i64::MAX as u128) as u64,
             };
             db.create_workspace(&ws, &base, &tree, &added, trial)?;
+            if selected.is_none() {
+                self.builds
+                    .register(self.config.root.join(&base.id), source.common_dir());
+            }
             Ok(ws)
         })();
         // A failed commit may have reached disk. Reconcile both roots at startup.
@@ -549,10 +553,11 @@ impl Store {
         let start = std::time::Instant::now();
         let (ws, tree) = db.revision(&input.id, &input.revision, true)?;
         let (dir, base) = self.paths(db, &ws)?;
+        let plan = objects::plan(&dir, &tree)?;
         let key = base
             .as_deref()
             .filter(|_| input.include_new.is_empty())
-            .and_then(|base| build::Key::parse(base, &tree, commands));
+            .and_then(|base| self.builds.key(base, &tree, commands, &plan.files));
         let slot = key.as_ref().and_then(|key| self.builds.claim(key));
         let reused = slot.as_ref().and_then(|path| {
             let name = path.file_name()?.to_str()?;
@@ -573,15 +578,20 @@ impl Store {
             None => self.tasks.create(&dir, &ws.base, task)?,
         };
         let repo = checkout.join("repo");
-        match objects::checkout(&dir, &ws, &tree, &repo, self, base.as_deref(), input.save) {
+        match objects::checkout(&dir, &ws, plan, &repo, self, base.as_deref(), input.save) {
             Ok(ready) => {
                 tracing::debug!(target:"hocket::timing", task = %task,
                     checkout_us = ?start.elapsed().as_micros(), entries_us = ?ready.entries.as_micros(),
                     materialize_us = ?ready.materialize.as_micros(), setup_us = ?ready.setup.as_micros(),
                     "workspace checkout stages");
-                let build = key
-                    .filter(|key| key.accepts(&repo))
-                    .filter(|key| !warm || !self.builds.restore(&repo, key));
+                let build = key.filter(|key| key.accepts(&repo)).filter(|key| {
+                    // A donor on a different commit can be retired independently.
+                    !warm
+                        || !self
+                            .lifecycle
+                            .try_read()
+                            .is_ok_and(|_guard| self.builds.restore(&repo, key))
+                });
                 Ok((
                     repo,
                     CheckoutState {

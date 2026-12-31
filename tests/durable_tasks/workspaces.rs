@@ -1864,6 +1864,65 @@ fn main(){
         }
     }
 
+    // A revision, an independently imported commit and a return to the
+    // original must run their own tests, with one immutable compiler seed.
+    let (fork, at) = d.fork(&p, &rev).await;
+    let body = json!({
+        "revision":at,
+        "commands":["printf '\\n#[test] fn in_saved_revision() { assert_eq!(2+3,5); }\\n' >> src/main.rs"],
+        "save":true
+    });
+    let edit = d.job(&fork, &body, "").await;
+    let saved = d.wait(&edit, "completed").await["workspace"]["saved"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::write(
+        src.join("src/main.rs"),
+        "fn main() {}\n#[test] fn in_next_commit() {}\n",
+    )
+    .unwrap();
+    git(root, &["commit", "-qam", "Rust source only"]);
+    let (other, commit) = d.create().await;
+    let run = command.replace("cargo build", "cargo test");
+    for (ws, revision, expected) in [
+        (&fork, &saved, "in_saved_revision"),
+        (&other, &commit, "in_next_commit"),
+        (&p, &rev, "built_for_this_checkout"),
+    ] {
+        let job = d
+            .job(ws, &json!({"revision":revision, "commands":[run]}), "")
+            .await;
+        d.wait(&job, "completed").await;
+        wait_for_build_cleanup(root).await;
+        let stderr = d
+            .get(&format!("/{job}/logs/stderr"))
+            .await
+            .text()
+            .await
+            .unwrap();
+        let stdout = d
+            .get(&format!("/{job}/logs/stdout"))
+            .await
+            .text()
+            .await
+            .unwrap();
+        assert!(stderr.contains("private build warm=true"), "{stderr}");
+        assert!(
+            stdout.contains(&format!("test {expected} ... ok")),
+            "{stdout}"
+        );
+        assert_eq!(
+            stdout.contains("in_saved_revision"),
+            expected == "in_saved_revision"
+        );
+        assert_eq!(
+            stdout.contains("in_next_commit"),
+            expected == "in_next_commit"
+        );
+    }
+    assert!(!base_dir(root, &other).join("build-cache").exists());
+
     // A project can turn rustc incremental compilation off. The same command
     // succeeds, and the daemon retains no binaries or other target files.
     let body = json!({

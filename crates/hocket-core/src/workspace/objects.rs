@@ -19,7 +19,7 @@ const PARALLEL_FILES: usize = 1024;
 const MAX_FILES: usize = 100_000;
 const MAX_FILE: u64 = 64 << 20;
 const MAX_DIFF: u64 = 1 << 20;
-type Files = BTreeMap<String, (EntryKind, ObjectId)>;
+pub(super) type Files = BTreeMap<String, (EntryKind, ObjectId)>;
 
 pub(super) mod cas;
 mod merge;
@@ -200,7 +200,7 @@ fn chunks_with_limit<T: Sync, U: Send>(
     join_chunks(files.chunks(files.len().div_ceil(workers)), work)
 }
 
-fn join_chunks<T: Send, U: Send>(
+pub(super) fn join_chunks<T: Send, U: Send>(
     mut chunks: impl Iterator<Item = T>,
     work: impl Fn(T) -> Result<U> + Send + Clone,
 ) -> Result<Vec<U>> {
@@ -984,10 +984,30 @@ pub(super) struct Checkout {
     pub setup: Duration,
 }
 
+// Enumerate the immutable revision before reserving a build slot. The
+// compiler cache and the checkout must see exactly the same file set.
+pub(super) struct CheckoutPlan {
+    src: Repository,
+    pub files: Files,
+    listing: Duration,
+}
+
+pub(super) fn plan(dir: &Path, tree: &str) -> Result<CheckoutPlan> {
+    let start = Instant::now();
+    let mut src = open_store(&dir.join("store.git"))?;
+    src.object_cache_size_if_unset(4 * 1024 * 1024);
+    let files = entries(&src, oid(tree)?)?;
+    Ok(CheckoutPlan {
+        src,
+        files,
+        listing: start.elapsed(),
+    })
+}
+
 pub(super) fn checkout(
     dir: &Path,
     ws: &Workspace,
-    tree: &str,
+    plan: CheckoutPlan,
     path: &Path,
     store: &Store,
     shared: Option<&Path>,
@@ -996,15 +1016,16 @@ pub(super) fn checkout(
     let start = Instant::now();
     let base = &ws.base;
     let bare = dir.join("store.git");
-    let mut src = open_store(&bare)?;
-    // The revision, original tree and base index share most subtrees.
-    src.object_cache_size_if_unset(4 * 1024 * 1024);
+    let CheckoutPlan {
+        src,
+        files,
+        listing,
+    } = plan;
     let base_tree = src
         .find_commit(oid(base)?)
         .map_err(git_error)?
         .tree_id()
         .map_err(git_error)?;
-    let files = entries(&src, oid(tree)?)?;
     let listed = Instant::now();
     let seed = store.clone_checkouts.then(|| shared.unwrap_or(dir));
     #[cfg(target_os = "linux")]
@@ -1069,7 +1090,7 @@ pub(super) fn checkout(
         .transpose()?;
     Ok(Checkout {
         baseline,
-        entries: listed - start,
+        entries: listing + (listed - start),
         materialize: written - listed,
         setup: written.elapsed(),
     })

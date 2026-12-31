@@ -181,3 +181,133 @@ fn only_one_build_claims_a_name_after_cleanup_and_failure_retires_it() {
     assert!(cache.claim(&other).is_none());
     assert!(crate::lock(&cache.entries).is_empty());
 }
+
+fn revision(path: &str, content: u8) -> Files {
+    Files::from([(
+        path.into(),
+        (
+            gix::objs::tree::EntryKind::Blob,
+            gix::ObjectId::Sha1([content; 20]),
+        ),
+    )])
+}
+
+#[test]
+fn only_rust_source_edits_with_the_same_build_inputs_can_borrow_a_slot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = Cache::default();
+    let base = tmp.path().join("one");
+    let next = tmp.path().join("two");
+    let recipe = |dir: &Path, files: &Files, cmd: &str, tree: &str| {
+        cache.key(dir, tree, &[cmd.to_owned()], files).unwrap()
+    };
+    let src = "member/src/nested/lib.rs";
+    let before = revision(src, 1);
+    let after = revision(src, 2);
+    let first = recipe(&base, &before, "cargo build", "a");
+    assert!(first.compatible(&recipe(&base, &after, "cargo build", "b")));
+    assert!(!first.compatible(&recipe(&base, &after, "cargo test", "b")));
+    assert!(!first.compatible(&recipe(&next, &after, "cargo build", "b")));
+    for name in [
+        "Cargo.lock",
+        "Cargo.toml",
+        "member/Cargo.toml",
+        "build.rs",
+        "src/build.rs",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "src/data.txt",
+        "vendor/bytes/src/lib.rs",
+    ] {
+        let mut original = before.clone();
+        original.extend(revision(name, 1));
+        let mut updated = after.clone();
+        updated.extend(revision(name, 2));
+        let key = recipe(&base, &original, "cargo build", "a");
+        assert!(
+            !key.compatible(&recipe(&base, &updated, "cargo build", "b")),
+            "{name}"
+        );
+    }
+    let mut added = after.clone();
+    added.extend(revision("member/src/other.rs", 1));
+    assert!(!first.compatible(&recipe(&base, &added, "cargo build", "b")));
+    let zig = recipe(&base, &before, "zig build", "a");
+    assert!(!zig.compatible(&recipe(&base, &after, "zig build", "b")));
+
+    cache.register(base.clone(), tmp.path());
+    cache.register(next.clone(), tmp.path());
+    let same = recipe(&base, &before, "cargo build", "a");
+    let pending = recipe(&next, &after, "cargo build", "b");
+    assert!(same.compatible(&pending));
+    assert!(cache.current_origin(&pending));
+    let different = tempfile::tempdir().unwrap();
+    cache.register(next.clone(), different.path());
+    assert!(!cache.current_origin(&pending));
+    assert!(!same.compatible(&recipe(&next, &after, "cargo build", "b")));
+    cache.retire(&base);
+    assert!(!crate::lock(&cache.origins).contains_key(&base));
+}
+
+#[test]
+fn registry_seeds_exclude_local_and_ambiguous_units_in_both_layouts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repo(tmp.path(), "source");
+    write(&dir);
+    let lock = dir.join("Cargo.lock");
+    let registry = |name: &str| {
+        format!("[[package]]\nname='{name}'\nsource='registry+https://example.org/index'\nchecksum='{}'\n","a".repeat(64))
+    };
+    fs::write(
+        &lock,
+        format!(
+            "{}{}[[package]]\nname='ambiguous'\n[[package]]\nname='local'\n",
+            registry("dep-lib"),
+            registry("ambiguous")
+        ),
+    )
+    .unwrap();
+    let root = dir.join("target");
+    let allowed = [
+        "debug/build/dep-lib/0123456789abcdef/out/libdep.rlib",
+        "debug/build/dep-lib/0123456789abcdef/fingerprint/lib-dep",
+        "debug/build/dep-lib-0123456789abcdef/output",
+        "debug/.fingerprint/dep-lib-0123456789abcdef/lib-dep",
+        "debug/deps/libdep-0123456789abcdef.rlib",
+    ];
+    let skipped = [
+        "debug/build/local/0123456789abcdef/fingerprint/lib-local",
+        "debug/build/ambiguous/0123456789abcdef/out/libambiguous.rlib",
+        "debug/deps/libdep-0123456789abcdee.rlib",
+        "debug/deps/program-0123456789abcdef",
+        "release/deps/libdep-0123456789abcdef.rlib",
+        "debug/.fingerprint/local-0123456789abcdee/lib-local",
+        "debug/build/dep-lib/not-a-hash/out/binary",
+        "debug/build/dep-lib/0123456789abcdef/unknown/binary",
+    ];
+    for name in allowed.iter().chain(&skipped) {
+        let p = root.join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, "unit").unwrap();
+    }
+    let read = |limit| {
+        inventory(&root, Layout::Cargo, limit)
+            .unwrap()
+            .unwrap()
+            .files
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect::<std::collections::HashSet<_>>()
+    };
+    let files = read(1000);
+    assert!(allowed.iter().all(|n| files.contains(Path::new(n))));
+    assert!(skipped.iter().all(|n| !files.contains(Path::new(n))));
+    assert_eq!(read(8).len(), 1);
+    fs::write(&lock, "[broken").unwrap();
+    assert_eq!(read(1000).len(), 1);
+    fs::remove_file(&lock).unwrap();
+    symlink(dir.join("Cargo.toml"), &lock).unwrap();
+    assert_eq!(read(1000).len(), 1);
+    fs::remove_dir_all(root.join("debug/incremental")).unwrap();
+    assert!(inventory(&root, Layout::Cargo, 1000).unwrap().is_none());
+}

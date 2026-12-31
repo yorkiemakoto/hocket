@@ -2,7 +2,8 @@
 //! command. Commands always run in private directories, even on a hit.
 //! Keep the policy for *which* files a compiler can validate separate from
 //! the content store. Never substitute a task result or a final executable.
-use super::objects::{cas, Stamp};
+mod cargo;
+use super::objects::{cas, Files, Stamp};
 use super::{cow, fs, File, OpenOptionsExt, Path, PathBuf, PermissionsExt};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
@@ -34,9 +35,8 @@ impl Layout {
 
     fn accepts(self, path: &Path) -> bool {
         match self {
-            // Let rustc validate its own incremental work products. Never seed
-            // Cargo's freshness records, build script output, deps or binaries
-            // with paths from a different checkout.
+            // Local outputs have to go through rustc. Registry dependency
+            // units are selected separately after checking the entire tree.
             Self::Cargo => {
                 let mut parts = path.iter();
                 matches!(
@@ -56,9 +56,28 @@ pub(crate) struct Key {
     tree: String,
     command: String,
     layout: Layout,
+    inputs: Option<Hash>,
+    origin: Option<Origin>,
 }
 
+// Only imports from the same live Git common directory may lend a
+// compiler entry across commits. Historical/offline bases stay local.
+#[derive(Clone, PartialEq, Eq)]
+struct Origin(PathBuf, u64, u64);
+
 impl Key {
+    fn compatible(&self, other: &Self) -> bool {
+        if self.command != other.command {
+            return false;
+        }
+        if self.base == other.base && self.tree == other.tree {
+            return true;
+        }
+        let same_repo =
+            self.base == other.base || (self.origin.is_some() && self.origin == other.origin);
+        same_repo && self.inputs.is_some() && self.inputs == other.inputs
+    }
+
     pub(super) fn parse(base: &Path, tree: &str, commands: &[String]) -> Option<Self> {
         let [command] = commands else { return None };
         let args = crate::exec::plain_argv(command)?;
@@ -91,6 +110,8 @@ impl Key {
             tree: tree.into(),
             command: command.clone(),
             layout,
+            inputs: None,
+            origin: None,
         })
     }
 
@@ -125,7 +146,9 @@ struct Entry {
 
 #[derive(Default)]
 pub(super) struct Cache {
+    origins: Mutex<HashMap<PathBuf, Option<Origin>>>,
     writer: Mutex<()>,
+    helpers: Mutex<()>,
     entries: Mutex<VecDeque<Arc<Entry>>>,
     reserve: u64,
 }
@@ -147,7 +170,46 @@ impl Cache {
         }
     }
 
+    pub(super) fn register(&self, base: PathBuf, git_dir: &Path) {
+        let origin = git_dir.canonicalize().ok().and_then(|p| {
+            let m = p.metadata().ok()?;
+            Some(Origin(p, m.dev(), m.ino()))
+        });
+        let mut origins = crate::lock(&self.origins);
+        let registered = origins
+            .entry(base.clone())
+            .or_insert_with(|| origin.clone());
+        if *registered != origin {
+            // The same commit was imported from multiple repositories.
+            *registered = None;
+            crate::lock(&self.entries).retain(|e| e.key.base != base);
+        }
+    }
+
+    pub(super) fn key(
+        &self,
+        base: &Path,
+        tree: &str,
+        commands: &[String],
+        files: &Files,
+    ) -> Option<Key> {
+        let mut key = Key::parse(base, tree, commands)?;
+        if key.layout == Layout::Cargo {
+            key.inputs = Some(cargo::inputs(files));
+            key.origin = crate::lock(&self.origins).get(base).cloned().flatten();
+        }
+        Some(key)
+    }
+
+    // A second import can make the origin ambiguous while the task is
+    // running. Recheck under the lifecycle read lock before taking or
+    // publishing a cross-commit seed.
+    fn current_origin(&self, key: &Key) -> bool {
+        key.origin.is_none() || crate::lock(&self.origins).get(&key.base) == Some(&key.origin)
+    }
+
     pub(super) fn retire(&self, base: &Path) {
+        crate::lock(&self.origins).remove(base);
         crate::lock(&self.entries).retain(|e| e.key.base != base);
     }
 
@@ -156,7 +218,7 @@ impl Cache {
     // directory and owner token. Contenders proceed on a fresh path.
     pub(super) fn claim(&self, key: &Key) -> Option<PathBuf> {
         let entries = crate::lock(&self.entries);
-        let entry = entries.iter().find(|entry| entry.key == *key)?;
+        let entry = entries.iter().find(|entry| entry.key.compatible(key))?;
         entry
             .ready
             .swap(false, Ordering::Relaxed)
@@ -179,9 +241,15 @@ impl Cache {
     // Insufficient room, failed validation and unsupported filesystems are
     // ordinary misses. Installation uses one rename from outside the repo.
     pub(super) fn restore(&self, repo: &Path, key: &Key) -> bool {
+        if !self.current_origin(key) {
+            return false;
+        }
         let entry = {
             let mut entries = crate::lock(&self.entries);
-            let Some(i) = entries.iter().position(|e| e.key == *key) else {
+            let Some(i) = entries.iter().position(|e| {
+                e.key.compatible(key)
+                    && (e.key.inputs.is_none() || Some(e.slot.as_path()) == repo.parent())
+            }) else {
                 return false;
             };
             let entry = entries.remove(i).unwrap();
@@ -191,10 +259,21 @@ impl Cache {
         if !room(repo, entry.bytes, entry.products.len(), self.reserve) {
             return false;
         }
-        match entry.install(repo) {
+        // One large restore at a time may borrow up to three helpers.
+        // Contending tasks keep making progress on their own worker.
+        let helpers = (entry.bytes >= 32 << 20)
+            .then(|| self.helpers.try_lock().ok())
+            .flatten();
+        let workers = if helpers.is_some() {
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+        } else {
+            1
+        };
+        match entry.install(repo, workers) {
             Ok(()) => {
-                tracing::debug!(target: "hocket::timing", bytes = entry.bytes,
-                    files = entry.products.len(), "workspace build cache restored");
+                tracing::debug!(target: "hocket::timing", cross_revision = entry.key.tree != key.tree,
+                    cross_commit = entry.key.base != key.base, bytes = entry.bytes, files = entry.products.len(),
+                    "workspace build cache restored");
                 true
             }
             Err(error) => {
@@ -212,7 +291,7 @@ impl Cache {
             return Ok(());
         };
         let snapshot = crate::lock(&self.entries).clone();
-        if snapshot.iter().any(|e| e.key == key) {
+        if !self.current_origin(&key) || snapshot.iter().any(|e| e.key.compatible(&key)) {
             return Ok(());
         }
         let root = repo.join(key.layout.root());
@@ -315,6 +394,7 @@ fn inventory(root: &Path, layout: Layout, limit: u64) -> io::Result<Option<Inven
     let mut paths = 0;
     let mut path_bytes = 0;
     let mut bytes = 0u64;
+    let mut deps = Vec::new();
     while let Some(dir) = pending.pop() {
         for child in fs::read_dir(root.join(&dir))? {
             let child = child?;
@@ -350,11 +430,25 @@ fn inventory(root: &Path, layout: Layout, limit: u64) -> io::Result<Option<Inven
                     return Ok(None);
                 }
                 files.push((name, meta));
+            } else if layout == Layout::Cargo {
+                deps.push((name, meta));
             }
         }
     }
     if files.is_empty() || links.values().any(|n| *n != 0) {
         return Ok(None);
+    }
+    if !deps.is_empty() {
+        let registry = cargo::Registry::read(root.parent().expect("target directory"), &deps);
+        deps.retain(|(path, _)| registry.accepts(path));
+        let total = deps
+            .iter()
+            .fold(bytes, |n, (_, meta)| n.saturating_add(meta.len()));
+        // Do not let a large dependency displace a usable incremental seed.
+        if total <= limit {
+            bytes = total;
+            files.extend(deps);
+        }
     }
     Ok(Some(Inventory { files, bytes }))
 }
@@ -391,29 +485,45 @@ fn transfer(input: &mut File, mut output: impl Write, mut bytes: u64) -> io::Res
 }
 
 impl Entry {
-    fn install(&self, repo: &Path) -> io::Result<()> {
+    fn install(&self, repo: &Path, workers: usize) -> super::Result<()> {
         let temp = tempfile::tempdir_in(repo.parent().expect("workspace task root"))?;
-        for p in &self.products {
-            let dst = temp.path().join(&p.name);
-            fs::create_dir_all(dst.parent().unwrap())?;
-            let mut input = regular(&p.blob)?;
-            let len = p.len;
-            if input.metadata()?.len() != len {
-                return Err(io::Error::other("invalid cache file size"));
+        let chunks = self.products.chunks(self.products.len().div_ceil(workers));
+        super::objects::join_chunks(chunks, |products| {
+            let mut last = PathBuf::new();
+            for product in products {
+                let dst = temp.path().join(&product.name);
+                let parent = dst.parent().unwrap();
+                if parent != last {
+                    fs::create_dir_all(parent)?;
+                    last = parent.to_owned();
+                }
+                product.install(&dst)?;
             }
-            let hash = if cow::clone_into(&p.blob, &dst)? {
-                transfer(&mut regular(&dst)?, io::sink(), len)?
-            } else {
-                transfer(&mut input, File::create_new(&dst)?, len)?
-            };
-            if hash != p.hash {
-                return Err(io::Error::other("damaged build cache"));
-            }
-            let file = regular(&dst)?;
-            file.set_permissions(fs::Permissions::from_mode(p.mode))?;
-            file.set_modified(p.modified)?;
+            Ok(())
+        })?;
+        fs::rename(temp.path(), repo.join(self.key.layout.root()))?;
+        Ok(())
+    }
+}
+
+impl Product {
+    fn install(&self, dst: &Path) -> io::Result<()> {
+        let mut input = regular(&self.blob)?;
+        if input.metadata()?.len() != self.len {
+            return Err(io::Error::other("invalid cache file size"));
         }
-        fs::rename(temp.path(), repo.join(self.key.layout.root()))
+        let (hash, file) = if cow::clone_into(&self.blob, dst)? {
+            let mut file = regular(dst)?;
+            (transfer(&mut file, io::sink(), self.len)?, file)
+        } else {
+            let mut file = File::create_new(dst)?;
+            (transfer(&mut input, &mut file, self.len)?, file)
+        };
+        if hash != self.hash {
+            return Err(io::Error::other("damaged build cache"));
+        }
+        file.set_permissions(fs::Permissions::from_mode(self.mode))?;
+        file.set_modified(self.modified)
     }
 }
 

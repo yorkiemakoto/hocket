@@ -28,6 +28,7 @@ sha2 = { version = "0.11.3", default-features = false }
 tempfile = "3.27.0"
 thiserror = "2.0.20"
 tokio = { version = "1.53.4", features = ["full"] }
+toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
 tracing = "0.1.45"
 uuid = { version = "1.20.0", features = ["v4", "serde"] }
 
