@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand};
-use hocket_core::TaskSpec;
+use hocket_core::{TaskSpec, TaskState};
 use reqwest::StatusCode;
 use serde_json::Value;
 
@@ -145,11 +145,12 @@ async fn run_with_timing(
             if let Some(key) = args.idempotency_key {
                 request = request.header("Idempotency-Key", key);
             }
-            let (_, body) = send(request).await?;
+            let body = send(request).await?;
             if args.wait {
                 let id = body
                     .get("id")
                     .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
                     .ok_or("daemon response did not contain a task id")?
                     .to_string();
                 let deadline = Instant::now() + wait_timeout;
@@ -158,23 +159,19 @@ async fn run_with_timing(
                         return Err("timed out waiting for task".into());
                     }
                     tokio::time::sleep(poll_interval).await;
-                    let response = client.get(format!("{base}/v1/tasks/{id}")).send().await?;
-                    let status = response.status();
-                    let text = response.text().await?;
-                    let task = parse_body(&text);
-                    if !status.is_success() {
-                        return Err(daemon_error(status, &task));
-                    }
+                    let request = client.get(format!("{base}/v1/tasks/{id}"));
+                    let task = response_body(request, false).await?;
                     let state = task
                         .pointer("/status/state")
                         .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if matches!(state, "completed" | "failed" | "cancelled") {
+                        .and_then(TaskState::parse)
+                        .ok_or("daemon response did not contain a valid task state")?;
+                    if state.is_terminal() {
                         print_json(&task);
-                        if state == "completed" {
+                        if state == TaskState::Completed {
                             return Ok(());
                         }
-                        return Err(format!("task ended in {state}").into());
+                        return Err(format!("task ended in {}", state.as_str()).into());
                     }
                 }
             }
@@ -195,12 +192,14 @@ async fn run_with_timing(
             limit,
             cursor,
         } => {
-            let mut url = format!("{base}/v1/tasks?limit={limit}");
+            let mut url = reqwest::Url::parse(&format!("{base}/v1/tasks"))?;
+            url.query_pairs_mut()
+                .append_pair("limit", &limit.to_string());
             if let Some(state) = state {
-                url.push_str(&format!("&state={state}"));
+                url.query_pairs_mut().append_pair("state", &state);
             }
             if let Some(cursor) = cursor {
-                url.push_str(&format!("&cursor={cursor}"));
+                url.query_pairs_mut().append_pair("cursor", &cursor);
             }
             let request = client.get(url);
             send(request).await?;
@@ -221,18 +220,27 @@ async fn run_with_timing(
     Ok(())
 }
 
-async fn send(
+async fn send(request: reqwest::RequestBuilder) -> Result<Value, Box<dyn std::error::Error>> {
+    response_body(request, true).await
+}
+
+// Polling and interactive review consume the same problem details without
+// printing intermediate task resources or the raw review payload.
+async fn response_body(
     request: reqwest::RequestBuilder,
-) -> Result<(StatusCode, Value), Box<dyn std::error::Error>> {
+    print_body: bool,
+) -> Result<Value, Box<dyn std::error::Error>> {
     let response = request.send().await?;
     let status = response.status();
     let text = response.text().await?;
     let body = parse_body(&text);
-    print_json(&body);
+    if print_body {
+        print_json(&body);
+    }
     if !status.is_success() {
         return Err(daemon_error(status, &body));
     }
-    Ok((status, body))
+    Ok(body)
 }
 
 fn parse_body(text: &str) -> Value {
@@ -402,6 +410,14 @@ mod tests {
                 },
                 "/v1/tasks?limit=2&state=running&cursor=3",
             ),
+            (
+                Commands::List {
+                    state: None,
+                    limit: 3,
+                    cursor: Some("a+b&c=d".into()),
+                },
+                "/v1/tasks?limit=3&cursor=a%2Bb%26c%3Dd",
+            ),
             (Commands::Cancel { id: "a".into() }, "/v1/tasks/a/cancel"),
             (Commands::Metrics, "/metrics"),
             (Commands::Resume { id: "a".into() }, "/v1/tasks/a/resume"),
@@ -557,6 +573,50 @@ mod tests {
         assert!(error.to_string().contains("timed out"));
         timeout_server.task.await.expect("server task");
         let _ = std::fs::remove_dir_all(timeout_repo);
+    }
+
+    #[tokio::test]
+    async fn invalid_task_states_end_polling_on_the_first_response() {
+        let repo = temp_repo();
+        for body in ["{}", r#"{"status":{"state":"unknown"}}"#, "not JSON"] {
+            let server = server(&[(202, r#"{"id":"task-1"}"#), (200, body)]).await;
+            let cli = Cli::try_parse_from([
+                "hocket",
+                "--server",
+                &server.base,
+                "submit",
+                "--repo",
+                repo.to_str().unwrap(),
+                "--wait",
+            ])
+            .unwrap();
+            let error = run_with_timing(cli, client(), Duration::from_secs(2), Duration::ZERO)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("valid task state"), "{error}");
+            assert_eq!(server.task.await.unwrap().len(), 2);
+        }
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn trial_review_preserves_json_and_plain_text_http_errors() {
+        for (status, body, detail) in [
+            (401, r#"{"detail":"token required"}"#, "token required"),
+            (503, "daemon unavailable", "daemon unavailable"),
+        ] {
+            let server = server(&[(status, body)]).await;
+            let endpoint = reqwest::Url::parse(&format!("{}/mcp", server.base)).unwrap();
+            let error = trial::review(&client(), &endpoint, "trial", "rev", "task")
+                .await
+                .expect_err("review must report the daemon error")
+                .to_string();
+            assert!(
+                error.contains(&status.to_string()) && error.contains(detail),
+                "{error}"
+            );
+            server.task.await.unwrap();
+        }
     }
 
     #[tokio::test]

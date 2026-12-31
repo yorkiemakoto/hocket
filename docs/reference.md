@@ -245,7 +245,10 @@ Run `./target/debug/hocket [--server URL] <command>` after the
 `http://127.0.0.1:8787`. With `submit --wait` the CLI prints the initial
 response and then the terminal resource. It polls every 100 ms for up to
 five minutes. A failed or cancelled task returns a nonzero exit code.
-If the CLI stops waiting, check `status` before submitting again.
+Polling stops on a missing or unrecognized task state. Polling and
+`apply-trial` report the HTTP status and daemon error details, including
+plain text responses. If the CLI stops waiting, check `status` before
+submitting again.
 
 | Command | Purpose |
 | --- | --- |
