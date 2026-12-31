@@ -17,6 +17,8 @@
 //!
 //! Usage: `cargo run -p hocket-bench --release [-- --quick] [--only <scenario>]`.
 
+mod fifo;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -510,7 +512,8 @@ async fn scenario_limits(quick: bool) -> String {
     assert_eq!(snapshot.io_slots_used, 0, "leaked io lease");
     assert_eq!(counts.completed, n);
 
-    // FIFO admission, checked where it is deterministic: a single slot.
+    // Compare first dispatch on a fully queued rig. Parallel cleanup can
+    // reorder completion even when every dispatch was FIFO.
     let fifo_rig = build_rig(
         RigConfig::new("fifo", dir.path(), &repo)
             .backend(WorktreeKind::Plain)
@@ -518,6 +521,12 @@ async fn scenario_limits(quick: bool) -> String {
             .io(1),
         Arc::new(MockLlmClient::new()),
     );
+    let events = fifo_rig.scheduler.store().subscribe();
+    let gate = fifo_rig
+        .scheduler
+        .ledger()
+        .try_acquire_compute()
+        .expect("idle FIFO rig");
     let ids: Vec<TaskId> = (0..16)
         .map(|_| {
             fifo_rig
@@ -526,9 +535,12 @@ async fn scenario_limits(quick: bool) -> String {
                 .expect("submit")
         })
         .collect();
-    let order = completion_order(&fifo_rig.scheduler, &ids, Duration::from_secs(120)).await;
+    drop(gate);
+    let observed = tokio::time::timeout(Duration::from_secs(120), fifo::verify(events, &ids)).await;
     fifo_rig.scheduler.shutdown().await;
-    let fifo_ok = order == ids;
+    observed
+        .expect("timed out waiting for FIFO events")
+        .expect("FIFO check failed");
 
     let latencies = Stats::new(latencies);
     let mut out = String::new();
@@ -574,12 +586,8 @@ async fn scenario_limits(quick: bool) -> String {
                 ),
             ],
             vec![
-                "admission order on one slot".to_string(),
-                if fifo_ok {
-                    "FIFO".to_string()
-                } else {
-                    "OUT OF ORDER".to_string()
-                },
+                "first dispatch on one CPU and one I/O slot".to_string(),
+                format!("FIFO ({} tasks entered provisioning in order)", ids.len()),
             ],
         ],
     ));
@@ -960,38 +968,6 @@ async fn wait_terminal(
         tokio::time::sleep(Duration::from_micros(200)).await;
     }
     done
-}
-
-/// Completion order of a set of tasks.
-async fn completion_order(
-    scheduler: &TaskScheduler,
-    ids: &[TaskId],
-    timeout: Duration,
-) -> Vec<TaskId> {
-    let deadline = Instant::now() + timeout;
-    let mut pending: Vec<TaskId> = ids.to_vec();
-    let mut order = Vec::with_capacity(ids.len());
-    while !pending.is_empty() {
-        let mut still = Vec::with_capacity(pending.len());
-        for id in pending {
-            let terminal = scheduler
-                .task(&id)
-                .map(|task| task.state.is_terminal())
-                .unwrap_or(false);
-            if terminal {
-                order.push(id);
-            } else {
-                still.push(id);
-            }
-        }
-        pending = still;
-        if pending.is_empty() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "timed out collecting order");
-        tokio::time::sleep(Duration::from_micros(200)).await;
-    }
-    order
 }
 
 /// One batch of tasks that all wait the same amount of time, either suspended
