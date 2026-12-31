@@ -15,9 +15,11 @@ group can outlive the task and keep writing. The [byte limits](workspaces.md#sto
 exclude temporary files, caches and metadata. Budget disk space separately.
 Different commits can share immutable objects. Corruption of a shared file
 can affect every base using it. The [build cache](workspaces.md#shared-build-cache)
-holds disposable compiler data in the same trust domain. Keep commands away
-from the daemon's files. Anyone with daemon access can inspect and delete
-retained workspaces.
+holds disposable compiler data in the same trust domain. Compatible Rust
+edits and commits can share incremental state and registry dependencies.
+A reused entry still incurs private checkout, validation and cleanup costs.
+Keep commands away from the daemon's files. Anyone with daemon access can
+inspect and delete retained workspaces.
 
 ### Host access
 
