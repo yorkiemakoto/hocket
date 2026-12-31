@@ -10,6 +10,12 @@
       "url": "http://127.0.0.1:8787"
     }
   ],
+  "security": [
+    {},
+    {
+      "bearerAuth": []
+    }
+  ],
   "paths": {
     "/v1/tasks": {
       "get": {
@@ -65,6 +71,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         }
       },
@@ -121,6 +130,12 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/RepositoryDenied"
           },
           "409": {
             "description": "Problem details (RFC 9457)",
@@ -206,6 +221,9 @@
           "400": {
             "$ref": "#/components/responses/InvalidPath"
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "404": {
             "description": "Problem details (RFC 9457)",
             "content": {
@@ -247,6 +265,9 @@
           },
           "400": {
             "$ref": "#/components/responses/InvalidPath"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "description": "Problem details (RFC 9457)",
@@ -299,6 +320,9 @@
         "responses": {
           "400": {
             "$ref": "#/components/responses/InvalidPath"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "description": "Problem details (RFC 9457)",
@@ -362,6 +386,9 @@
           "400": {
             "$ref": "#/components/responses/InvalidPath"
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "404": {
             "description": "Problem details (RFC 9457)",
             "content": {
@@ -423,6 +450,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "404": {
             "description": "Problem details (RFC 9457)",
             "content": {
@@ -450,6 +480,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         }
       }
@@ -468,6 +501,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         }
       }
@@ -486,6 +522,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         }
       }
@@ -531,6 +570,9 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           }
         }
       }
@@ -562,6 +604,12 @@
           },
           "400": {
             "$ref": "#/components/responses/WorkspaceError"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/RepositoryDenied"
           },
           "413": {
             "$ref": "#/components/responses/WorkspaceError"
@@ -610,6 +658,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "404": {
             "$ref": "#/components/responses/WorkspaceError"
           },
@@ -630,6 +681,9 @@
         "responses": {
           "204": {
             "description": "Retire an unused workspace"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "$ref": "#/components/responses/WorkspaceError"
@@ -687,6 +741,9 @@
           },
           "400": {
             "$ref": "#/components/responses/WorkspaceError"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "$ref": "#/components/responses/WorkspaceError"
@@ -751,6 +808,9 @@
           },
           "400": {
             "$ref": "#/components/responses/WorkspaceError"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "$ref": "#/components/responses/WorkspaceError"
@@ -838,6 +898,9 @@
           "400": {
             "$ref": "#/components/responses/WorkspaceError"
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "404": {
             "$ref": "#/components/responses/WorkspaceError"
           },
@@ -910,6 +973,9 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "404": {
             "$ref": "#/components/responses/WorkspaceError"
           },
@@ -943,6 +1009,34 @@
       },
       "WorkspaceError": {
         "description": "Problem details. Workspace operations require a configured durable workspace root.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/ProblemDetails"
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "Missing or invalid credentials when authentication is enabled.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/ProblemDetails"
+            }
+          }
+        },
+        "headers": {
+          "WWW-Authenticate": {
+            "schema": {
+              "type": "string",
+              "example": "Bearer realm=\"hocket\""
+            }
+          }
+        }
+      },
+      "RepositoryDenied": {
+        "description": "Repository or Git directory outside the allowed roots.",
         "content": {
           "application/problem+json": {
             "schema": {
@@ -1494,6 +1588,13 @@
           "include_new"
         ],
         "additionalProperties": false
+      }
+    },
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Required for every route when hocketd starts with --token-file. Otherwise authentication is disabled."
       }
     }
   }

@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync, statSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 
@@ -8,9 +10,21 @@ const terminal = new Set(["completed", "failed", "cancelled"]);
 // Only the operator selects the local daemon. No model-supplied URLs, proxy
 // paths, or redirects. Import needs a filesystem shared with the DSH host.
 export class Hocket {
-  constructor(port = "8787") {
+  #authorization;
+
+  constructor(port = "8787", tokenFile) {
     if (!/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535) {
       throw new Error("Set HOCKET_DSH_PORT to a valid loopback port (default 8787).");
+    }
+    if (tokenFile !== undefined) {
+      if (!isAbsolute(tokenFile)) throw new Error("HOCKET_DSH_TOKEN_FILE must be an absolute path.");
+      const info = statSync(tokenFile);
+      if (!info.isFile() || info.size > 4098) throw new Error("Expected one bearer token in HOCKET_DSH_TOKEN_FILE.");
+      const token = readFileSync(tokenFile, "utf8").replace(/\r?\n$/, "");
+      if (token.length > 4096 || !/^[A-Za-z0-9._~+/-]+=*$/.test(token)) {
+        throw new Error("Expected one bearer token in HOCKET_DSH_TOKEN_FILE.");
+      }
+      this.#authorization = "Bearer " + token;
     }
     this.url = `http://127.0.0.1:${port}/v1`;
   }
@@ -20,6 +34,7 @@ export class Hocket {
     const response = await fetch(this.url + path, {
       method, redirect: "error", signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       headers: {
+        ...(this.#authorization && { Authorization: this.#authorization }),
         ...(body && { "Content-Type": "application/json" }),
         ...(key && { "Idempotency-Key": key }),
       },

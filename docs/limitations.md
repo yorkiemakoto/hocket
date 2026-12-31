@@ -1,7 +1,7 @@
 # Known limitations and roadmap
 
 Hocket is for trusted work on one host. Run it under an account with only
-the access the jobs need, and bind it to loopback. Anyone who can reach
+the access the jobs need, and bind it to loopback. By default anyone who can reach
 the daemon can submit commands, read task specs and logs, or cancel work.
 HTTP and MCP share one trust domain and one retry-key namespace.
 
@@ -19,7 +19,8 @@ retained workspaces.
 
 ### Host access
 
-- **No process isolation or resource limits.** The default `NoopBackend` does
+- **No sandbox or task-wide CPU or RAM quota.** [Command limits](reference.md#command-limits)
+  can lower individual process limits. The default `NoopBackend` does
   nothing. The optional `cgroup` feature is an experimental process tracking
   backend. It cannot enforce CPU or memory limits. It never enables controllers
   in `cgroup.subtree_control` or sets `cpu.max` or `memory.max`. On a writable
@@ -28,7 +29,9 @@ retained workspaces.
   or cancellation. Task completion leaves the directory in place. Operators
   must clean up unused scopes under `/sys/fs/cgroup/hocket/` manually.
   Namespaces, Landlock and seccomp are also unimplemented.
-- **No authentication or tenant boundary.** Worktrees separate checkouts.
+- **One trust domain.** [Optional bearer authentication](reference.md#daemon-access)
+  gates the entire daemon. Every authorized client has the same access.
+  Repository roots restrict inputs. Worktrees separate checkouts.
   A process can access other files and the network as the daemon user.
   Clearing the [command environment](reference.md#command-environment)
   does not revoke those permissions. Avoid secrets in command text,

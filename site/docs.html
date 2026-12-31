@@ -17,7 +17,7 @@
     <div class="article">
       <section id="install">
         <h2>Install and run</h2>
-        <p>On macOS or Linux, install stable Rust with Cargo, a C compiler for bundled SQLite, and Git. Run these commands on a trusted machine. The daemon listens on <code>127.0.0.1:8787</code> by default and has no authentication.</p>
+        <p>On macOS or Linux, install stable Rust with Cargo, a C compiler for bundled SQLite, and Git. Run these commands on a trusted machine. The daemon listens on <code>127.0.0.1:8787</code> by default. Add <code>--token-file PATH</code> to require a bearer token.</p>
         {{setup}}
         <p>Using DeepSeek Harness? <a href="{{root}}dsh/#install">Install the DSH plugin</a> and use its workspace-enabled daemon configuration. The quickstart above keeps task state in memory.</p>
         <p>Want to change code next? <a href="{{root}}examples/">Fix a queue boundary error</a> in two tasks and compare the resulting diff with the untouched repository.</p>
@@ -84,7 +84,7 @@ npm run example</code></pre>
       </section>
       <section id="limits">
         <h2>Operating limits</h2>
-        <p>Use Hocket with trusted clients and repositories on a trusted host. Worktrees separate file changes. Commands still run as the daemon user with access to the host. There is no sandbox, authentication or hard CPU or memory cap.</p>
+        <p>Use Hocket with trusted clients and repositories on a trusted host. Worktrees separate file changes. Commands still run as the daemon user with access to the host. Read about <a href="{{docs}}reference.md#daemon-access">access controls and command limits</a> before sharing a daemon. There is no sandbox.</p>
         <p>Failed commands can leave checkouts for inspection. Use <code>--database</code> for task history and retry keys across restarts. Inspect interrupted work for side effects before retrying.</p>
       </section>
       <section id="reference">

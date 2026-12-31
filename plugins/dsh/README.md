@@ -12,7 +12,7 @@ conversation stays in DSH.
 > Commands run **outside the DSH sandbox** as the daemon user. An absolute
 > path, network request or background process can affect the host. Inspect
 > each approval request, including any scripts the command runs. Keep the
-> unauthenticated daemon on loopback. Use one trust domain per daemon.
+> daemon on loopback. Use one trust domain per daemon.
 
 ## Install from source
 
@@ -48,6 +48,13 @@ mkdir -p "$data"
 If another service uses 8787, change the port in `--addr` and set
 `HOCKET_DSH_PORT` to the same number when launching DSH. Restart DSH after
 linking. To uninstall, run `dsh plugin --profile web remove dsh-hocket`.
+
+For a protected daemon, start `hocketd` with `--token-file PATH` and set
+`HOCKET_DSH_TOKEN_FILE` to that absolute file path before launching DSH.
+Restart both processes to rotate the token. The plugin imports temporary
+Git snapshots. If restricting repository roots, set `TMPDIR` for DSH to
+a dedicated private directory and pass that directory as an
+`--allow-repo-root` to the daemon. Keep the token file outside it.
 
 ## Try two fixes
 

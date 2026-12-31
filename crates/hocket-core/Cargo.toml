@@ -20,6 +20,7 @@ gix = { version = "0.91", features = ["worktree-mutation", "sha256"] }
 nix = { version = "0.32.0", features = ["signal", "process", "fs"] }
 regex = "1"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "fallible_uint"] }
+rustix = { version = "1", features = ["process"] }
 same-file = "1.0.6"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

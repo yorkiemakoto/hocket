@@ -4,7 +4,6 @@ use hocket_core::workspace::trials::Review;
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
 use std::io::{self, IsTerminal, Write};
-use std::time::Duration;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -23,26 +22,20 @@ fn endpoint(base: &str) -> Result<Url> {
     Ok(url.join("mcp")?)
 }
 
-async fn review(
+pub(super) async fn review(
     client: &Client,
     url: &Url,
     id: &str,
     revision: &str,
     task_id: &str,
 ) -> Result<Review> {
-    let body: Value = client
-        .post(url.clone())
-        .json(&json!({
-            "jsonrpc":"2.0","id":1,"method":"tools/call",
-            "params":{"name":"hocket_review_trial","arguments":{
-                "id":id,"revision":revision,"task_id":task_id
-            }}
-        }))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let request = client.post(url.clone()).json(&json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"hocket_review_trial","arguments":{
+            "id":id,"revision":revision,"task_id":task_id
+        }}
+    }));
+    let body = super::response_body(request, false).await?;
     let text = body
         .pointer("/result/content/0/text")
         .and_then(Value::as_str)
@@ -61,17 +54,18 @@ async fn review(
     Ok(review)
 }
 
-pub(super) async fn apply(base: &str, id: &str, revision: &str, task: &str) -> Result<()> {
+pub(super) async fn apply(
+    client: &Client,
+    base: &str,
+    id: &str,
+    revision: &str,
+    task: &str,
+) -> Result<()> {
     let url = endpoint(base)?;
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("apply-trial requires an interactive terminal".into());
     }
-    let client = Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(30))
-        .build()?;
-    let checked = review(&client, &url, id, revision, task).await?;
+    let checked = review(client, &url, id, revision, task).await?;
     let cwd = std::env::current_dir()?.canonicalize()?;
     if cwd != checked.trial.origin.repo {
         return Err("run apply-trial at the original checkout root".into());
@@ -96,7 +90,7 @@ pub(super) async fn apply(base: &str, id: &str, revision: &str, task: &str) -> R
     if answer.trim() != revision {
         return Err("approval declined".into());
     }
-    if checked != review(&client, &url, id, revision, task).await? {
+    if checked != review(client, &url, id, revision, task).await? {
         return Err("trial changed during review".into());
     }
     checked.apply(&cwd)?;

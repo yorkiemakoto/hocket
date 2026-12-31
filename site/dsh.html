@@ -17,7 +17,7 @@
       <section id="install">
         <h2>Install in your DSH Web profile</h2>
         <p>Use a trusted Linux or macOS machine with the DeepSeek Harness CLI, Git 2.38+, stable Rust, a C compiler, Node.js 22+, npm and pnpm. The example also needs Python 3. See the <a href="{{repo}}/blob/main/plugins/dsh/README.md#install-from-source">plugin requirements</a> or the <a href="{{repo}}/blob/main/plugins/dsh/README.zh-CN.md" lang="zh-CN">简体中文指南</a>.</p>
-        <p><strong>Hocket runs commands outside the DSH sandbox.</strong> Anyone who can reach the daemon can run commands as its user. Keep it on loopback. Review scripts, proposed code and tests before each one-time approval.</p>
+        <p><strong>Hocket runs commands outside the DSH sandbox.</strong> By default, anyone who can reach the daemon can run commands as its user. Keep it on loopback. Review scripts, proposed code and tests before each one-time approval.</p>
         <div class="codebox">
           <div class="bar">{{icon:terminal}} Terminal 1 · Build and link</div>
           <pre><code>git clone https://github.com/yorkiemakoto/hocket.git

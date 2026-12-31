@@ -163,6 +163,84 @@ A wait of zero skips the model step entirely. A missing log returns `404`.
 Without [SQLite](#durable-tasks), restarting the daemon loses the task
 index even when the files are still on disk.
 
+## Daemon access
+
+Keep Hocket on loopback under a dedicated user. Authentication is off by
+default. To require a token, give the daemon and each CLI invocation the
+path to the same private file outside the repository. For example, from
+the repository root in one terminal, create a fresh private directory and
+start a daemon.
+
+```bash
+umask 077
+config=$(mktemp -d "$HOME/.hocket-access.XXXXXXXX")
+openssl rand -hex 32 > "$config/token"
+printf 'Token file at %s/token\n' "$config"
+./target/debug/hocketd --token-file "$config/token" \
+  --allow-repo-root "$PWD" --rlimit-nofile 256 --rlimit-fsize 67108864
+```
+
+Use the printed **path** in another terminal. Run the command from the
+same repository.
+
+```bash
+./target/debug/hocket --token-file /path/to/token submit \
+  --repo . --command 'git status --short' --wait
+```
+
+The daemon reads one [bearer value](https://www.rfc-editor.org/rfc/rfc6750#section-2.1)
+of up to 4,096 ASCII bytes at startup. A final LF or CRLF is optional.
+Restart it to rotate the token. Send exactly one
+`Authorization: Bearer <token>` header per request, including MCP, SSE,
+health, metrics and the OpenAPI document. Missing or invalid authentication
+returns `401 unauthorized` and a bearer challenge before body parsing.
+Keep tokens out of URLs, commands, prompts and client bundles. The CLI
+disables proxies and redirects when using a token.
+
+A token grants full access to this daemon. Commands still run as its user
+and may read any file that user can access. Use only trusted repositories
+and clients. The server speaks plaintext HTTP and warns on non-loopback
+binds. Keep remote access behind a protected tunnel.
+
+### Repository roots
+
+Repeat `--allow-repo-root DIR` for each directory tree that may supply
+tasks, workspace imports or tracked trial snapshots. Roots must exist
+and are resolved at startup. Linked worktrees need their Git administrative
+and common directories inside allowed trees too. The daemon checks the
+canonical path at submission and again before checkout, including recovered
+work. Recapturing the checkout for a trial merge uses the current policy.
+Out-of-scope input returns `403 repository_denied` over HTTP or a tool
+error in MCP. An accepted task that later loses access fails before checkout.
+
+The original path spelling still participates in retry-key matching.
+A replay returns the existing task without opening its source. Copies
+already retained in the private workspace store have their own lifetime.
+This policy controls source selection only. It cannot confine programs,
+restrict Git configuration or object alternates, or protect against a
+concurrent writer changing files during a filesystem operation.
+
+### Command limits
+
+The four optional rlimits apply to direct programs, shells and their
+children, including workspace commands. Both soft and hard limits are
+lowered before exec. A stricter inherited limit stays in effect. The
+daemon and its checkout helpers keep their own limits. If a limit cannot
+be installed, the command fails to start.
+
+- `--rlimit-nofile` caps file descriptors per process.
+- `--rlimit-fsize` caps individual regular files in bytes. Use filesystem
+  quotas to bound total disk use.
+- `--rlimit-nproc` counts processes across the real user ID. Linux counts
+  threads and exempts certain privileged callers. Choose headroom for
+  other processes under that account.
+- `--rlimit-as` caps address space per process in bytes on Linux. On macOS
+  this flag is rejected at startup. This does not bound a task's total RAM.
+
+See [Linux setrlimit(2)](https://man7.org/linux/man-pages/man2/setrlimit.2.html)
+and [Apple's setrlimit(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/setrlimit.2.html)
+for platform semantics.
+
 ## Command environment
 
 The default executor clears the inherited environment for every command,
@@ -240,12 +318,15 @@ cancelled, so it includes suspended and queued tasks), `suspended_tasks`,
 
 ## CLI
 
-Run `./target/debug/hocket [--server URL] <command>` after the
+Run `./target/debug/hocket [--server URL] [--token-file PATH] <command>` after the
 [quickstart build](../README.md#quickstart). The default server is
 `http://127.0.0.1:8787`. With `submit --wait` the CLI prints the initial
 response and then the terminal resource. It polls every 100 ms for up to
 five minutes. A failed or cancelled task returns a nonzero exit code.
-If the CLI stops waiting, check `status` before submitting again.
+Polling stops on a missing or unrecognized task state. Polling and
+`apply-trial` report the HTTP status and daemon error details, including
+plain text responses. If the CLI stops waiting, check `status` before
+submitting again.
 
 | Command | Purpose |
 | --- | --- |
@@ -359,7 +440,13 @@ limit on those writes. The free-space check makes no reservation.
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
-| `--addr` | `127.0.0.1:8787` | Listen address |
+| `--addr` | `127.0.0.1:8787` | Warns on a non-loopback address |
+| `--token-file PATH` | off | [Require bearer authentication](#daemon-access) on all routes |
+| `--allow-repo-root DIR` | unrestricted | [Allowed repository trees](#repository-roots), repeatable |
+| `--rlimit-nofile COUNT` | inherited | [Command limit](#command-limits) on file descriptors |
+| `--rlimit-fsize BYTES` | inherited | Maximum individual file size |
+| `--rlimit-nproc COUNT` | inherited | Process count for the real user ID |
+| `--rlimit-as BYTES` | inherited | Address space per process on Linux |
 | `--database PATH` | off | Persist task snapshots and retry keys in a single-owner SQLite file |
 | `--workspaces-root PATH` | off | Enable [persistent workspaces](workspaces.md) in a separate private directory. Requires `--database` and [upgrades it to schema 4](workspaces.md#upgrades-and-recovery). |
 | `--max-workspaces` | 128 | Maximum number of retained workspaces |

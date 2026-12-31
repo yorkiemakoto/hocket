@@ -1,3 +1,5 @@
+mod auth;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -6,9 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
+use hocket_core::access::{read_token, RepoRoots};
+use hocket_core::exec::CommandLimits;
 use hocket_core::{
-    build_worktree_backend, AllowAllPolicy, Backends, IsolationBackend, LlmClient, MockLlmClient,
-    SchedulerConfig, TaskLimits, TaskScheduler, TokioCommandExecutor, WorktreeKind,
+    build_worktree_backend, Backends, IsolationBackend, LlmClient, MockLlmClient, SchedulerConfig,
+    TaskLimits, TaskScheduler, TokioCommandExecutor, WorktreeKind,
 };
 use hocketd::{router, AppState};
 
@@ -18,6 +22,24 @@ struct Args {
     /// Address to listen on.
     #[arg(long, default_value = "127.0.0.1:8787")]
     addr: SocketAddr,
+    /// Require a bearer token from this file on every HTTP and MCP request.
+    #[arg(long, value_name = "PATH")]
+    token_file: Option<PathBuf>,
+    /// Restrict source repositories to these directories (repeatable).
+    #[arg(long = "allow-repo-root", value_name = "DIR")]
+    repo_roots: Vec<PathBuf>,
+    /// Maximum open file descriptors per command process.
+    #[arg(long, value_name = "COUNT")]
+    rlimit_nofile: Option<u64>,
+    /// Maximum size of each regular file a command writes.
+    #[arg(long, value_name = "BYTES")]
+    rlimit_fsize: Option<u64>,
+    /// Process count ceiling for the command's real user ID.
+    #[arg(long, value_name = "COUNT")]
+    rlimit_nproc: Option<u64>,
+    /// Address space per command process (Linux only).
+    #[arg(long = "rlimit-as", value_name = "BYTES")]
+    rlimit_as: Option<u64>,
     /// Persist tasks and retry keys in this single-owner SQLite file.
     #[arg(long, value_name = "PATH")]
     database: Option<PathBuf>,
@@ -95,6 +117,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
     })?;
     let llm_streams = parse_providers(&args.llm_providers)?;
+    let token = args
+        .token_file
+        .as_deref()
+        .map(read_token)
+        .transpose()
+        .map_err(|e| format!("--token-file: {e}"))?;
+    let policy = RepoRoots::new(&args.repo_roots)?;
+    let executor = TokioCommandExecutor::new(default_isolation()).with_limits(CommandLimits {
+        nofile: args.rlimit_nofile,
+        nproc: args.rlimit_nproc,
+        fsize: args.rlimit_fsize,
+        address_space: args.rlimit_as,
+    })?;
 
     let config = SchedulerConfig {
         cpu_slots: args.cpu_slots,
@@ -114,16 +149,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await??;
     let backends = Backends {
         worktree,
-        executor: Arc::new(
-            TokioCommandExecutor::new(default_isolation())
-                .with_max_log_bytes(args.max_log_bytes.map(|n| n.get())),
-        ),
+        executor: Arc::new(executor.with_max_log_bytes(args.max_log_bytes.map(|n| n.get()))),
         llm: Arc::new(MockLlmClient::new()) as Arc<dyn LlmClient>,
-        policy: Arc::new(AllowAllPolicy),
+        policy: Arc::new(policy),
     };
     // Axum polls the shutdown future in a separate task, possibly after
     // serving requests. Install the handlers before binding or recovering work.
     let signal = shutdown_signal()?;
+    if !args.addr.ip().is_loopback() {
+        // Keep this warning visible even when tracing filters out WARN.
+        eprintln!(
+            "warning: non-loopback address {} exposes command execution over plaintext HTTP (bearer authentication {}). Prefer loopback and a protected tunnel.",
+            args.addr, if token.is_some() { "enabled" } else { "disabled" }
+        );
+    }
     let listener = tokio::net::TcpListener::bind(args.addr).await?;
     let addr = listener.local_addr()?;
     let spaces = args
@@ -149,7 +188,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "hocketd listening"
     );
     let shutdown = scheduler.clone();
-    let served = axum::serve(listener, router(state))
+    let served = axum::serve(listener, auth::protect(router(state), token))
         .with_graceful_shutdown(async move {
             tokio::select! {
                 _ = signal => tracing::info!("shutdown signal received"),
@@ -273,6 +312,12 @@ mod tests {
     fn args() -> Args {
         Args {
             addr: "127.0.0.1:8787".parse().expect("address"),
+            token_file: None,
+            repo_roots: Vec::new(),
+            rlimit_nofile: None,
+            rlimit_nproc: None,
+            rlimit_fsize: None,
+            rlimit_as: None,
             database: None,
             workspaces_root: None,
             max_workspaces: 128,

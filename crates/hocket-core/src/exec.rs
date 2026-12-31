@@ -12,6 +12,9 @@ use tokio::process::Child;
 use crate::error::{HocketError, Result};
 use crate::isolation::IsolationBackend;
 
+mod limits;
+pub use limits::CommandLimits;
+
 /// Outcome of one command execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandResult {
@@ -68,9 +71,14 @@ pub trait CommandExecutor: Send + Sync {
     }
 }
 
-/// Seam for shell parsing and command allow-listing. The MVP default allows
-/// everything; a brush-parser based policy can be plugged in later.
+/// Policy for repository access and command execution.
 pub trait CommandPolicy: Send + Sync {
+    /// Select the source path immediately before accessing a repository.
+    /// The original spec remains unchanged for retry comparisons.
+    fn resolve_repo<'a>(&self, repo: &'a Path) -> Result<std::borrow::Cow<'a, Path>> {
+        Ok(std::borrow::Cow::Borrowed(repo))
+    }
+
     /// Reject a command before it is executed.
     fn check(&self, command: &str) -> Result<()>;
 }
@@ -87,6 +95,7 @@ impl CommandPolicy for AllowAllPolicy {
 
 /// Default executor: own process group, killed on timeout or cancellation.
 pub struct TokioCommandExecutor {
+    limits: limits::PreparedLimits,
     isolation: Arc<dyn IsolationBackend>,
     max_output_bytes: usize,
     max_log_bytes: Option<u64>,
@@ -99,10 +108,18 @@ impl TokioCommandExecutor {
     /// Build an executor that reports process membership to the given backend.
     pub fn new(isolation: Arc<dyn IsolationBackend>) -> Self {
         Self {
+            limits: limits::PreparedLimits::default(),
             isolation,
             max_output_bytes: Self::DEFAULT_MAX_OUTPUT_BYTES,
             max_log_bytes: None,
         }
+    }
+
+    /// Lower the soft and hard limits for all task commands, including the
+    /// shell fallback and workspace tasks. An invalid setting fails startup.
+    pub fn with_limits(mut self, limits: CommandLimits) -> io::Result<Self> {
+        self.limits = limits::PreparedLimits::new(limits)?;
+        Ok(self)
     }
 
     /// Bound the on-disk sum of both command logs and the LLM response.
@@ -171,12 +188,12 @@ impl TokioCommandExecutor {
 
         let started = Instant::now();
         let argv = plain_argv(command);
-        let mut child = match spawn(&argv, command, worktree, &home) {
+        let mut child = match spawn(&argv, command, worktree, &home, &self.limits) {
             Ok(child) => child,
             // The shell resolves what this process cannot see and reports a
             // missing program as exit 127, so it decides whenever the direct
             // execve fails.
-            Err(_) if argv.is_some() => spawn(&None, command, worktree, &home)
+            Err(_) if argv.is_some() => spawn(&None, command, worktree, &home, &self.limits)
                 .map_err(|err| HocketError::Command(format!("failed to spawn sh: {err}")))?,
             Err(err) => return Err(HocketError::Command(format!("failed to spawn sh: {err}"))),
         };
@@ -380,6 +397,7 @@ fn spawn(
     command: &str,
     worktree: &Path,
     home: &Path,
+    limits: &limits::PreparedLimits,
 ) -> std::io::Result<tokio::process::Child> {
     let mut cmd = match argv {
         Some(argv) => {
@@ -404,6 +422,7 @@ fn spawn(
         .kill_on_drop(true);
     // Own process group, so a timeout can kill the whole tree.
     cmd.process_group(0);
+    limits.install(&mut cmd);
     cmd.spawn()
 }
 
@@ -443,7 +462,7 @@ pub(crate) async fn append_limited(
     tokio::fs::create_dir_all(output_dir).await?;
     let header = format!(
         "=== command: {} | exit: {} | timed_out: {} | duration_ms: {} ===\n",
-        result.command,
+        result.command.replace('\r', "\\r").replace('\n', "\\n"),
         result
             .exit_code
             .map_or_else(|| "signal".to_string(), |code| code.to_string()),
@@ -829,7 +848,14 @@ mod tests {
         let (reader, mut writer) = io::pipe().expect("pipe");
         writer.write_all(b"abcdef").expect("write");
         let dir = tempfile::tempdir().unwrap();
-        let mut child = spawn(&None, "printf err >&2", dir.path(), dir.path()).expect("spawn");
+        let mut child = spawn(
+            &None,
+            "printf err >&2",
+            dir.path(),
+            dir.path(),
+            &Default::default(),
+        )
+        .expect("spawn");
         let stdout = std::process::ChildStdout::from(OwnedFd::from(reader));
         child.stdout = Some(tokio::process::ChildStdout::from_std(stdout).expect("stdout"));
         let group = ProcessGroup::new(child, "task-1", &NoopBackend);
@@ -1000,7 +1026,14 @@ mod tests {
     async fn capture_error_reaps_the_child_before_returning() {
         let isolation = TestIsolation::new();
         let dir = tempfile::tempdir().unwrap();
-        let mut child = spawn(&None, "exec sleep 10", dir.path(), dir.path()).expect("spawn");
+        let mut child = spawn(
+            &None,
+            "exec sleep 10",
+            dir.path(),
+            dir.path(),
+            &Default::default(),
+        )
+        .expect("spawn");
         isolation.attach("task-1", child.id().unwrap()).unwrap();
         child.stderr.take();
         let group = ProcessGroup::new(child, "task-1", &isolation);

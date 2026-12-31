@@ -1,5 +1,6 @@
 """Hocket's task endpoints and server-sent events."""
 
+import re
 from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from types import TracebackType
@@ -85,9 +86,15 @@ class AsyncHocketClient:
         base_url: str = "http://127.0.0.1:8787",
         *,
         timeout: float | None = 30.0,
+        bearer_token: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
+        if bearer_token is not None and (
+            len(bearer_token) > 4096 or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", bearer_token)
+        ):
+            raise ValueError("Expected one bearer token")
         self._http = httpx.AsyncClient(
+            headers={"Authorization": f"Bearer {bearer_token}"} if bearer_token else None,
             base_url=base_url,
             timeout=timeout,
             trust_env=False,

@@ -71,7 +71,7 @@ function schema(spec) {
 }
 
 export async function apply(ctx) {
-  const client = new Hocket(process.env.HOCKET_DSH_PORT);
+  const client = new Hocket(process.env.HOCKET_DSH_PORT, process.env.HOCKET_DSH_TOKEN_FILE);
   const domain = await ctx.storageDomain.open({
     name: "hocket", version: 1, tables: { sessions: { valueSchema: groupSchema } },
   });

@@ -81,7 +81,7 @@ export interface ListTasksOptions extends RequestOptions {
 
 export class HocketClient {
   /** Defaults to the page origin. Supply the daemon or proxy base URL without /v1. */
-  constructor(baseUrl?: string);
+  constructor(baseUrl?: string, options?: { bearerToken?: string });
   submitTask(spec: TaskSpec, options?: SubmitTaskOptions): Promise<CreateTaskResponse>;
   listTasks(options?: ListTasksOptions): Promise<TaskListResponse>;
   getTask(id: string, options?: RequestOptions): Promise<TaskResource>;

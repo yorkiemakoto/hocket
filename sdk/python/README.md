@@ -2,7 +2,10 @@
 
 An asyncio client for the [v1 task API](../../docs/reference.md#http-api).
 Requires Python 3.11 or later. The distribution is named `hocket-sdk` and
-imports as `hocket`. Install it locally from the repository root.
+imports as `hocket`. For a protected daemon, use
+`AsyncHocketClient(base_url, bearer_token=token)`. Supply the raw token from
+private configuration. The client sends it with every request, including
+event streams. Install the SDK locally from the repository root.
 
 ```bash
 python3 -m venv sdk/python/.venv

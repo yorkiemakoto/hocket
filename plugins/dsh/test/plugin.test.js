@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Hocket } from "../src/client.js";
 import { mount } from "./host.js";
 
@@ -43,4 +46,24 @@ test("a cancelled admitted task is cancelled at hocketd with a fresh signal", as
   await assert.rejects(client.run({ id: "test", revision: "r" }, { command: "ls" }, controller.signal),
     { name: "AbortError" });
   assert.deepEqual(calls, ["/workspaces/test/tasks", "/tasks/" + id, "/tasks/" + id + "/cancel"]);
+});
+
+test("the operator can use a private token file for the loopback daemon", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "hocket-token-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "token");
+  assert.throws(() => new Hocket("8787", dir), /bearer token/);
+  assert.throws(() => new Hocket("8787", "relative"), /absolute/);
+  writeFileSync(file, "first\nsecond\n");
+  assert.throws(() => new Hocket("8787", file), /one bearer/);
+  writeFileSync(file, "test-only\r\n");
+  const client = new Hocket("8787", file);
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(url, "http://127.0.0.1:8787/v1/tasks");
+    assert.equal(options.headers.Authorization, "Bearer test-only");
+    assert.equal(options.redirect, "error");
+    return Response.json({});
+  });
+  await client.request("/tasks");
+  assert.ok(!JSON.stringify(client).includes("test-only"));
 });

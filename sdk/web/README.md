@@ -4,6 +4,11 @@
 runtime dependencies. It uses native Fetch, readable streams, `TextDecoder`
 and `AbortSignal`. It keeps the v1 JSON field names and state values.
 
+For a protected daemon, use `new HocketClient(baseUrl, { bearerToken })`
+in a trusted client. This also authenticates event streams. Keep the token
+out of published bundles and browser storage. For a shared application,
+keep it on the server and authorize requests there.
+
 ## Run the browser example
 
 From a Hocket checkout on Linux or macOS, with Rust stable, Git, Node.js 22+

@@ -31,7 +31,16 @@ function segment(value) {
 export class HocketClient {
   #tasks;
 
-  constructor(baseUrl = "") {
+  #authorization;
+
+  constructor(baseUrl = "", { bearerToken } = {}) {
+    if (bearerToken !== undefined) {
+      if (typeof bearerToken !== "string" || bearerToken.length > 4096 ||
+          !/^[A-Za-z0-9._~+/-]+=*$/.test(bearerToken)) {
+        throw new TypeError("Expected one bearer token");
+      }
+      this.#authorization = "Bearer " + bearerToken;
+    }
     this.#tasks = baseUrl.replace(/\/+$/, "") + "/v1/tasks";
   }
 
@@ -39,6 +48,7 @@ export class HocketClient {
     const response = await fetch(this.#tasks + path, {
       redirect: "error",
       ...options,
+      ...(this.#authorization && { headers: { ...options.headers, Authorization: this.#authorization } }),
     });
     if (!response.ok) throw new HocketError(response.status, await response.text());
     return response;

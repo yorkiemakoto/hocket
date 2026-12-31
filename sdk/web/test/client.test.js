@@ -156,3 +156,20 @@ test("only exposes JSON matching ProblemDetails while keeping the HTTP status an
   assert.equal(error.status, 502);
   assert.deepEqual(error.problem, valid);
 });
+
+test("bearer authentication preserves submit and SSE headers", async t => {
+  assert.throws(() => new HocketClient("", { bearerToken: "" }), TypeError);
+  const api = new HocketClient("/test", { bearerToken: "test-only" });
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(options.headers.Authorization, "Bearer test-only");
+    assert.equal(options.redirect, "error");
+    if (url.endsWith("/events")) {
+      assert.equal(options.headers.Accept, "text/event-stream");
+      return new Response(completed, { headers: { "Content-Type": "text/event-stream" } });
+    }
+    assert.equal(options.headers["Idempotency-Key"], "one");
+    return Response.json({ id: "a" });
+  });
+  const { id } = await api.submitTask({}, { idempotencyKey: "one" });
+  assert.equal((await Array.fromAsync(api.streamTaskEvents(id))).length, 1);
+});

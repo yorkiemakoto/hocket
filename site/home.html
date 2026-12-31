@@ -102,7 +102,7 @@
     <div>
       <h2>Run your first task</h2>
       <p>Build from source on macOS or Linux with stable Rust, Cargo, a C compiler and Git. No model key required.</p>
-      <p>Keep the daemon on loopback. Only run trusted code and clients. Anyone who can reach it can run commands as its user.</p>
+      <p>Keep the daemon on loopback. Only run trusted code and clients. By default, anyone who can reach it can run commands as its user.</p>
       <a class="more" href="{{root}}docs/#clients">Use Python or JavaScript {{icon:arrow}}</a>
     </div>
     <div class="examples">{{setup}}</div>
@@ -140,7 +140,7 @@
     </details>
     <details>
       <summary>Is a worktree a sandbox?</summary>
-      <p>No. A Git worktree separates edits. Commands still have the daemon user’s access to files and the network. Hocket has no built-in authentication or hard CPU and memory limits. Read the <a href="{{docs}}limitations.md">operating limits</a>.</p>
+      <p>No. A Git worktree separates edits. Commands still have the daemon user’s access to files and the network. You can require a bearer token, restrict repository roots and set limits on child processes. Read the <a href="{{docs}}limitations.md">operating limits</a>.</p>
     </details>
     <details>
       <summary>How many agents can run at once?</summary>
