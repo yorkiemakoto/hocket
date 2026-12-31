@@ -1556,7 +1556,7 @@ async fn packed_linux_base_keeps_private_edits_and_rejects_missing_data() {
                 .is_ok_and(|m| m.ino() == p.metadata().unwrap().ino())
         })
         .count();
-    assert!(shared >= 2 * 14 && shared < 2 * 17, "{shared}");
+    assert!((2 * 14..2 * 17).contains(&shared), "{shared}");
     let body = json!({
         "revision":second_rev,
         "commands":["grep -qx different file-1 && grep -qx test-0 file-0"]
