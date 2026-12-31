@@ -5,6 +5,7 @@ mod cow;
 mod objects;
 #[cfg(target_os = "linux")]
 mod retire;
+pub mod trials;
 pub(crate) use objects::Baseline;
 
 use std::collections::BTreeMap;
@@ -216,6 +217,12 @@ pub(crate) struct Store {
     pub(crate) maintenance: Arc<tokio::sync::Semaphore>,
 }
 
+struct MergeTarget<'a> {
+    dir: &'a Path,
+    commit: &'a str,
+    tree: &'a str,
+}
+
 impl Store {
     pub(crate) fn open(
         mut config: WorkspaceConfig,
@@ -310,7 +317,7 @@ impl Store {
         let _guard = self.lifecycle.write().map_err(storage)?;
         db.check_count(self.config.max_workspaces)?;
         let (source, commit) = objects::resolve(&repo, base_ref, &self.config.root)?;
-        self.create_locked(db, &source, commit, None)
+        self.create_locked(db, &source, commit, None, None)
     }
 
     pub(crate) fn fork(&self, db: &Database, id: &str, revision: &str) -> Result<Workspace> {
@@ -323,7 +330,7 @@ impl Store {
         db.check_count(self.config.max_workspaces)?;
         let (dir, _) = self.paths(db, &parent)?;
         let source = objects::open_store(&dir.join("store.git"))?;
-        self.create_locked(db, &source, objects::oid(&parent.base)?, Some(&tree))
+        self.create_locked(db, &source, objects::oid(&parent.base)?, Some(&tree), None)
     }
 
     pub(crate) fn merge(
@@ -342,15 +349,48 @@ impl Store {
             Some(rev) => db.revision(id, rev, false)?.1,
             None => source.base.clone(),
         };
-        db.check_count(self.config.max_workspaces)?;
-        let (src, _) = self.paths(db, &source)?;
         let (dst, _) = self.paths(db, &onto)?;
+        self.merge_locked(
+            db,
+            &source,
+            &base,
+            &theirs,
+            MergeTarget {
+                dir: &dst,
+                commit: &onto.base,
+                tree: &ours,
+            },
+            None,
+        )
+    }
+
+    fn merge_locked(
+        &self,
+        db: &Database,
+        source: &Workspace,
+        base: &str,
+        theirs: &str,
+        onto: MergeTarget<'_>,
+        trial: Option<&trials::Origin>,
+    ) -> Result<MergedWorkspace> {
+        db.check_count(self.config.max_workspaces)?;
+        let (src, _) = self.paths(db, source)?;
         let key = Uuid::new_v4().to_string();
         let scratch = self.roots.create(&src, &source.base, &key)?;
         let result = (|| {
-            let (repo, commit, tree) =
-                objects::merge(&scratch, &src, &base, &theirs, &dst, &onto.base, &ours)?;
-            let workspace = self.create_locked(db, &repo, commit, Some(&tree))?;
+            let (repo, commit, tree) = objects::merge(
+                &scratch,
+                &src,
+                base,
+                theirs,
+                onto.dir,
+                onto.commit,
+                onto.tree,
+            )?;
+            if trial.is_some() && tree == onto.tree {
+                return Err(Error::WorkspaceConflict("candidate already applied".into()));
+            }
+            let workspace = self.create_locked(db, &repo, commit, Some(&tree), trial)?;
             Ok(MergedWorkspace { workspace, tree })
         })();
         // Never turn a published result into a retry. Startup reconciliation
@@ -367,6 +407,7 @@ impl Store {
         source: &gix::Repository,
         commit: gix::ObjectId,
         selected: Option<&str>,
+        trial: Option<&trials::Origin>,
     ) -> Result<Workspace> {
         let id = Uuid::new_v4().to_string();
         let repo = source.git_dir();
@@ -415,7 +456,7 @@ impl Store {
                 expires_at_ms: (u128::from(now_ms()) + self.config.ttl.as_millis())
                     .min(i64::MAX as u128) as u64,
             };
-            db.create_workspace(&ws, &base, &tree, &added)?;
+            db.create_workspace(&ws, &base, &tree, &added, trial)?;
             Ok(ws)
         })();
         // A failed commit may have reached disk. Reconcile both roots at startup.

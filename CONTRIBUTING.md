@@ -40,6 +40,8 @@ cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo clippy --all-targets --locked --all-features -- -D warnings
 git --version
+cargo build --locked -p hocketd -p hocket-cli
+python3 tests/mcp_trials.py
 cargo test --all --locked
 cargo test --workspace --all-features --locked
 cargo doc --workspace --all-features --no-deps --locked
@@ -70,6 +72,7 @@ The integration tests live in `tests/`.
 | `http_api` | v1 submission validation, query/list, problem details, concurrent retries, idempotency replay/conflict, OpenAPI and metrics |
 | `api_v1` | list pagination/filtering, SSE events, cancel of a suspended task releases leases |
 | `mcp_api` | MCP disabled by default; enabled endpoint handles initialize, tools/list, tools/call and errors |
+| `mcp_trials.py` | Two independent MCP sessions, overlapping checks, tracked edits during execution, restart and interactive approval. Requires Python 3, Git 2.38+ and the default-feature binaries |
 | `smoke` | the core state machine is reachable and rejects illegal transitions |
 
 Tests that initialize real repositories skip their Git checks when the

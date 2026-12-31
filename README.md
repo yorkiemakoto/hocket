@@ -11,9 +11,10 @@ queues commands, limits concurrent work and keeps logs after cleanup.
 Each task gets a fresh Git worktree by default. Persistent workspaces keep
 saved revisions available for review and testing across restarts.
 
-Keep editing while DeepSeek Harness (DSH) tries two fixes in parallel.
-Use Workspace Merge to test your preferred fix with your latest edits
-before applying it.
+Keep editing while agents try two fixes. Use the [DeepSeek Harness (DSH)
+plugin](#deepseek-harness-plugin) in one conversation or [share a snapshot
+between Codex and DSH in Orca](docs/mcp-trials.md). Test the fix you choose
+with your latest changes before applying it.
 
 [Website](https://yorkiemakoto.github.io/hocket/) · [Quickstart](#quickstart) · [DSH plugin](#deepseek-harness-plugin) · [Workspace Merge](#workspace-merge) · [Fork](#fork-a-reviewed-fix) · [Python](sdk/python/README.md) · [Web](sdk/web/README.md) · [HTTP API](docs/reference.md#http-api) · [CLI](docs/reference.md#cli) · [Benchmarks](#how-it-compares)
 
@@ -251,6 +252,7 @@ differs. [See timing boundaries and ten-command results](docs/comparison.md#meas
 | I want to… | Start here |
 | --- | --- |
 | Try two fixes in DeepSeek Harness | [DSH plugin](plugins/dsh/README.md) · [简体中文](plugins/dsh/README.zh-CN.md) · [Parallel and adaptive trials](https://yorkiemakoto.github.io/hocket/dsh/#strategy) |
+| Give two agents the same uncommitted files | [MCP trials in Orca](docs/mcp-trials.md) · [Two-client test](tests/mcp_trials.py) |
 | Bring a fix into a checkout I kept editing | [Workspace Merge](https://yorkiemakoto.github.io/hocket/workspaces/) · [DSH commands](plugins/dsh/README.md#merge-with-your-latest-edits) · [Flask case study](https://yorkiemakoto.github.io/hocket/workspaces/#flask) |
 | Save, test or fork a reviewed change | [Workspace guide](docs/workspaces.md) · [Python example](sdk/python/examples/workspace.py) · [Storage limits](docs/workspaces.md#storage-limits) |
 | Size execution slots and monitor backlog | [Tuning guide](docs/repair-sessions.md#choose-a-slot-count) · [Metrics](docs/reference.md#metrics) |

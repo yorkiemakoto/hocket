@@ -2,6 +2,10 @@
 
 [Try it locally](#try-it-locally) · [API](#client-contract) · [Fork](#fork-a-retained-revision) · [Merge](#merge-a-fork) · [Storage limits](#storage-limits) · [Upgrade](#upgrades-and-recovery) · [Measurements](#measured-overhead)
 
+For two agents working from the same unstaged edits, follow the
+[Orca and MCP walkthrough](mcp-trials.md). It includes a local CLI
+approval step and a two-client test without model credentials.
+
 ## Save a fix and test it after a restart
 
 A workspace keeps a Git base and named, immutable file revisions on a
@@ -341,6 +345,11 @@ extra startup time for long histories. Existing workspaces keep standalone
 objects and retain their revision IDs. New workspaces share bases. A missing
 object needed for migration aborts the upgrade. Older daemons cannot open
 the upgraded database. To roll back, restore the matching backup.
+
+On startup, workspace-enabled daemons also create an additive
+`workspace_trials` table in the version 4 catalog. It stores the group,
+trial name, checkout path, captured HEAD and tree, and the chosen source
+revision for a merge. Deleting the workspace also removes this row.
 
 The upgrade assigns provisional revision IDs to outstanding writers.
 Startup still reads older `pending` files. It keeps published revisions

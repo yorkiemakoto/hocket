@@ -198,12 +198,35 @@ configuration or look up the user's home through the OS. Only run trusted code.
 disabled by default; without the flag `/mcp` is a normal `404` problem.
 
 Supported methods: `initialize`, `ping`, `tools/list`, `tools/call` and
-notifications (`notifications/initialized` returns `202 Accepted`). Tools:
+notifications (`notifications/initialized` returns `202 Accepted`). The six
+base tools are
 `hocket_submit_task`, `hocket_get_task`, `hocket_list_tasks`,
 `hocket_cancel_task`, `hocket_get_task_logs` and `hocket_get_metrics`. Tool
 execution errors are returned as MCP tool content with `isError: true` and a
 problem-details JSON payload; malformed JSON-RPC requests use standard JSON-RPC
 error codes.
+
+With `--database` and `--workspaces-root` the same endpoint adds nine
+[trial tools](mcp-trials.md). Clients share IDs across sessions. Pass
+arguments in `params.arguments` and read `result.content[0].text` as JSON.
+Use the tools only with trusted local clients. Commands run outside the
+client sandbox.
+
+| Tool | Required arguments | Result |
+| --- | --- | --- |
+| `hocket_start_trials` | `repo`, `names` | One tracked snapshot, independent named workspaces in request order |
+| `hocket_list_trials` | None, optional `group` | Active trials with current heads and expiry times |
+| `hocket_read_trial` | `id`, `revision`, `path` | Pinned UTF-8 file text |
+| `hocket_edit_trial` | `id`, `revision`, `patch` | Saving task, with optional `include_new` for new files |
+| `hocket_check_trial` | `id`, `revision`, `command` | Non-saving task bound to the specified revision |
+| `hocket_diff_trial` | `id`, `revision` | Pinned diff against the trial's starting tree |
+| `hocket_merge_trial` | `id`, `revision`, `name` | New trial against the latest tracked files |
+| `hocket_review_trial` | `id`, `revision`, `task_id` | Merged trial, successful check command, task ID and diff |
+| `hocket_drop_trial` | `id` | Retired trial ID |
+
+Poll edit and check tasks with `hocket_get_task`. For a successful edit
+take the next revision from `workspace.saved.revision`. Both tools accept
+`idempotency_key`. Use the local [CLI](#cli) for final approval.
 
 ## Metrics
 
@@ -227,6 +250,7 @@ If the CLI stops waiting, check `status` before submitting again.
 | Command | Purpose |
 | --- | --- |
 | `submit` | `--repo` (required, canonicalized locally), `--base` (default `HEAD`), `--command` (repeatable, in order), `--llm-provider` (default `mock`), `--llm-wait-ms` (default `0`), `--keep-worktree`, `--idempotency-key`, `--wait` |
+| `apply-trial <id> <revision> --verified-by <task-id>` | [Review and apply a tested merge](mcp-trials.md#approve-at-the-terminal) from the original checkout, interactively on loopback |
 | `status <id>` | Print the task resource |
 | `list` | `--state`, `--limit` (default 50), `--cursor` |
 | `cancel <id>` | Cancel a queued or running task |
