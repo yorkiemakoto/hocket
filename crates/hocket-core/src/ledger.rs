@@ -657,16 +657,17 @@ mod tests {
         // the next poll, before the first future can construct its Slot.
         let sem = FifoSemaphore::new(1);
         let held = sem.try_acquire().unwrap();
-        let mut first = Box::pin(sem.acquire());
-        let mut next = Box::pin(sem.acquire());
+        let mut next = std::pin::pin!(sem.acquire());
         let mut cx = Context::from_waker(Waker::noop());
-        assert!(first.as_mut().poll(&mut cx).is_pending());
-        assert!(next.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(sem.waiters(), 2);
-        drop(held);
-        assert_eq!(sem.waiters(), 1);
-        assert!(sem.try_acquire().is_none());
-        drop(first);
+        {
+            let mut first = std::pin::pin!(sem.acquire());
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(sem.waiters(), 2);
+            drop(held);
+            assert_eq!(sem.waiters(), 1);
+            assert!(sem.try_acquire().is_none());
+        } // Dropping the first future cancels the unclaimed grant.
         assert_eq!(sem.waiters(), 0);
         assert_eq!(sem.used(), 1);
         assert!(sem.try_acquire().is_none());
