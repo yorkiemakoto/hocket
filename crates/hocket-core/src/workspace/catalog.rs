@@ -104,6 +104,16 @@ impl Store {
                 reserve_save(tx, &id?)?;
             }
         }
+        // Optional metadata only. A v4 daemon can still use the underlying
+        // workspaces and its deletes also cascade to this companion table.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS workspace_trials(
+               workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+               group_id TEXT NOT NULL, name TEXT NOT NULL, repo TEXT NOT NULL,
+               checkout_head TEXT NOT NULL, checkout_tree TEXT NOT NULL,
+               source_revision TEXT, UNIQUE(group_id,name)
+             ) STRICT;",
+        )?;
         Ok(())
     }
 
@@ -301,6 +311,7 @@ impl Database {
         base: &SharedBase,
         tree: &str,
         added: &Charges,
+        trial: Option<&trials::Origin>,
     ) -> Result<()> {
         let mut db = lock(&self.0);
         let tx = db.transaction()?;
@@ -323,6 +334,26 @@ impl Database {
             "INSERT INTO revisions VALUES (?,?,NULL,?)",
             params![ws.id, ws.head, tree],
         )?;
+        if let Some(t) = trial {
+            let inserted = tx.execute(
+                "INSERT INTO workspace_trials VALUES (?,?,?,?,?,?,?)
+                 ON CONFLICT(group_id,name) DO NOTHING",
+                params![
+                    ws.id,
+                    t.group,
+                    t.name,
+                    t.repo.to_str(),
+                    t.checkout_head,
+                    t.checkout_tree,
+                    t.source_revision
+                ],
+            )?;
+            if inserted == 0 {
+                return Err(Error::WorkspaceConflict(
+                    "trial name already used in group".into(),
+                ));
+            }
+        }
         record_blobs(&tx, &ws.id, added)?;
         tx.commit()?;
         Ok(())
@@ -441,6 +472,13 @@ pub(crate) fn reserve(tx: &Transaction<'_>, task: &Task) -> Result<()> {
     let ws = workspace(tx, &input.id, false)?;
     if input.save && ws.head != input.revision {
         return Err(Error::WorkspaceConflict("stale input revision".into()));
+    }
+    // A review always describes the original merge, including for HTTP callers.
+    if input.save && tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workspace_trials WHERE workspace=? AND source_revision IS NOT NULL)",
+        [&input.id], |r| r.get::<_, bool>(0),
+    )? {
+        return Err(Error::WorkspaceConflict("edit the original candidate and merge again".into()));
     }
     // Empty trees have zero logical bytes. Bound history independently.
     if input.save

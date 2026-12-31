@@ -541,8 +541,12 @@ impl TaskScheduler {
         Ok(id)
     }
 
+    pub fn workspaces_enabled(&self) -> bool {
+        self.inner.workspaces.is_some()
+    }
+
     // Synchronous workspace operations are invoked on blocking threads.
-    fn workspace_store(&self) -> Result<(&Store, &Database)> {
+    pub(crate) fn workspace_store(&self) -> Result<(&Store, &Database)> {
         self.check_storage()?;
         match (&self.inner.workspaces, &self.inner.database) {
             (Some(store), Some(db)) => Ok((store, db)),

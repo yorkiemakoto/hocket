@@ -22,6 +22,7 @@ const MAX_DIFF: u64 = 1 << 20;
 type Files = BTreeMap<String, (EntryKind, ObjectId)>;
 
 mod merge;
+pub(super) mod tracked;
 pub(super) use merge::merge;
 
 fn git_error(err: impl std::fmt::Display) -> Error {
@@ -1639,21 +1640,32 @@ fn bounded_output(
     cmd: &mut Command,
     operation: &str,
 ) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+    limited_output(cmd, operation, MAX_DIFF)
+}
+
+fn limited_output(
+    cmd: &mut Command,
+    operation: &str,
+    limit: u64,
+) -> Result<(std::process::ExitStatus, Vec<u8>)> {
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
     let mut bytes = Vec::new();
     let read = child
         .stdout
         .take()
         .unwrap()
-        .take(MAX_DIFF + 1)
+        .take(limit + 1)
         .read_to_end(&mut bytes);
-    if read.is_err() || bytes.len() as u64 > MAX_DIFF {
+    if read.is_err() || bytes.len() as u64 > limit {
         let _ = child.kill();
     }
     let status = child.wait()?;
     read?;
-    if bytes.len() as u64 > MAX_DIFF {
-        return Err(Error::WorkspaceLimit(format!("{operation} exceeds 1 MiB")));
+    if bytes.len() as u64 > limit {
+        return Err(Error::WorkspaceLimit(format!(
+            "{operation} exceeds {} MiB",
+            limit >> 20
+        )));
     }
     Ok((status, bytes))
 }

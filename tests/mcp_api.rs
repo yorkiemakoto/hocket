@@ -86,6 +86,7 @@ async fn mcp_tools_endpoint_when_enabled() {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
+    assert!(!names.contains(&"hocket_start_trials"));
     for expected in [
         "hocket_submit_task",
         "hocket_get_task",

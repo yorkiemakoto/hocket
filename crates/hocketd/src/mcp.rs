@@ -4,6 +4,8 @@
 //! returns JSON responses (no server-initiated SSE stream). It is mounted only
 //! when the daemon is started with MCP enabled.
 
+mod trials;
+
 use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -125,7 +127,13 @@ async fn process_message(state: &AppState, message: Value) -> Option<Value> {
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": tool_definitions()})),
+        "tools/list" => {
+            let mut tools = tool_definitions();
+            if state.scheduler.workspaces_enabled() {
+                tools.extend(trials::definitions());
+            }
+            Ok(json!({"tools": tools}))
+        }
         "tools/call" => call_tool(state, &params, &id).await,
         other => Err(rpc_error(
             id.clone(),
@@ -225,6 +233,12 @@ async fn call_tool(state: &AppState, params: &Value, id: &Value) -> Result<Value
             Err(err) => tool_problem(err),
         }),
         "hocket_get_metrics" => Ok(tool_ok(&state.scheduler.metrics_snapshot())),
+        tool if state.scheduler.workspaces_enabled() && trials::supports(tool) => {
+            Ok(match trials::call(state, tool, arguments).await {
+                Ok(value) => tool_ok(&value),
+                Err(err) => tool_problem(err),
+            })
+        }
         other => Err(rpc_error(
             id.clone(),
             -32602,
@@ -376,9 +390,9 @@ async fn task_log(state: &AppState, arguments: &Value) -> Result<String, ApiErro
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn tool_definitions() -> Value {
-    json!([
-        {
+fn tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
             "name": "hocket_submit_task",
             "description": "Submit an agent task to the Hocket execution kernel. Returns the created task resource.",
             "inputSchema": {
@@ -395,8 +409,8 @@ fn tool_definitions() -> Value {
                 "required": ["repo"],
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "hocket_get_task",
             "description": "Fetch one Hocket task resource by id.",
             "inputSchema": {
@@ -405,8 +419,8 @@ fn tool_definitions() -> Value {
                 "required": ["id"],
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "hocket_list_tasks",
             "description": "List Hocket tasks with optional state filter and pagination.",
             "inputSchema": {
@@ -418,8 +432,8 @@ fn tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "hocket_cancel_task",
             "description": "Cancel a queued or running Hocket task.",
             "inputSchema": {
@@ -428,8 +442,8 @@ fn tool_definitions() -> Value {
                 "required": ["id"],
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "hocket_get_task_logs",
             "description": "Read stdout, stderr or llm output for a task.",
             "inputSchema": {
@@ -441,13 +455,13 @@ fn tool_definitions() -> Value {
                 "required": ["id"],
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "hocket_get_metrics",
             "description": "Read the Hocket scheduler metrics snapshot.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
-        }
-    ])
+        }),
+    ]
 }
 
 #[cfg(test)]

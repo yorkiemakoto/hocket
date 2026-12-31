@@ -3,7 +3,11 @@ use super::*;
 
 // Give merge-tree exactly one common ancestor even for unrelated synthetic
 // imports and shallow stores. These commits never become input refs.
-fn commit(repo: &Repository, tree: ObjectId, parent: Option<ObjectId>) -> Result<ObjectId> {
+pub(super) fn commit(
+    repo: &Repository,
+    tree: ObjectId,
+    parent: Option<ObjectId>,
+) -> Result<ObjectId> {
     let parent = parent.map(|p| format!("parent {p}\n")).unwrap_or_default();
     let who = "Hocket <hocket@localhost> 1000000000 +0000";
     let data =

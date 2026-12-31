@@ -1,3 +1,5 @@
+mod trial;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -21,6 +23,16 @@ struct Cli {
 enum Commands {
     /// Submit a task.
     Submit(SubmitArgs),
+    /// Review and apply a verified MCP merge in this checkout, without staging.
+    ApplyTrial {
+        /// Merged trial ID.
+        id: String,
+        /// Exact merged revision ID.
+        revision: String,
+        /// Completed non-saving check on this merged revision.
+        #[arg(long)]
+        verified_by: String,
+    },
     /// Show one task.
     Status {
         /// Task id.
@@ -166,6 +178,13 @@ async fn run_with_timing(
                     }
                 }
             }
+        }
+        Commands::ApplyTrial {
+            id,
+            revision,
+            verified_by,
+        } => {
+            trial::apply(&base, &id, &revision, &verified_by).await?;
         }
         Commands::Status { id } => {
             let request = client.get(format!("{base}/v1/tasks/{id}"));
