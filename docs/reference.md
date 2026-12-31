@@ -1,7 +1,7 @@
 # Reference
 
 [HTTP API](#http-api) · [Command environment](#command-environment) ·
-[MCP](#mcp) · [Metrics](#metrics) · [CLI](#cli) · [Durable tasks](#durable-tasks) · [Daemon flags](#daemon-flags)
+[MCP](#mcp) · [Metrics](#metrics) · [CLI](#cli) · [Durable tasks](#durable-tasks) · [Task limits](#task-limits-and-retention) · [Daemon flags](#daemon-flags)
 
 ## Submit and follow a task
 
@@ -40,7 +40,7 @@ For typed clients, see the [Web SDK](../sdk/web/README.md) and [Python SDK](../s
 
 | Method | Path | Result |
 | --- | --- | --- |
-| `POST` | `/v1/tasks` | `202` with `Location` header and `{"id", "state"}`; `400` for an invalid spec; `409` on an idempotency-key conflict, `503` during shutdown or on a storage failure |
+| `POST` | `/v1/tasks` | `202` with `Location` header and `{"id", "state"}`; `400` for an invalid spec; `409` on a key conflict, `429` at a task limit, `503` on disk pressure, shutdown or a storage failure |
 | `GET` | `/v1/tasks` | `200` with `{"items": [TaskResource], "next_cursor": ...}`; `state`, `limit` (1-200, default 50) and `cursor` query parameters |
 | `GET` | `/v1/tasks/{id}` | `200` with the task resource; `404` when unknown |
 | `POST` | `/v1/tasks/{id}/cancel` | `200` with the cancelled task resource; `409` when terminal; `404` when unknown; `503` if cancellation cannot be persisted |
@@ -362,14 +362,16 @@ HTTP, MCP and both SDKs share one trusted caller domain. No client-supplied
 identity selects the key scope. Anyone with access can submit commands and
 read all tasks. Protect the listener, database, logs and worktrees accordingly.
 Keys, command strings, errors and paths are stored in clear text. Records
-last for the lifetime of the database with no automatic expiration. Omitting
-the flag or switching files loses access to those keys and risks duplicates.
+last for the lifetime of the database by default. Enabling
+[task retention](#task-limits-and-retention) shortens the retry window.
+Omitting `--database` or switching files loses access to those keys and
+risks duplicates.
 
 | Last durable state | After restart |
 | --- | --- |
 | `admitted` without signs of execution | Queue again in admission order, or cancel if the original deadline passed during downtime |
 | `provisioning`, `running`, `suspended_llm`, `suspended_tool` or inconsistent admission | Mark `failed`, clear leases and put the previous state and `outcome unknown` in `status.error` |
-| `completed`, `failed`, `cancelled` | Preserve the terminal resource and original key |
+| `completed`, `failed`, `cancelled` | Preserve the resource and key until any recorded expiry is collected |
 
 SIGTERM and Ctrl-C still cancel queued and active work. A crash can leave
 children running or partial worktrees and logs. Hocket leaves those for
@@ -384,6 +386,55 @@ Failed admission writes return `503 storage_unavailable`. A status stream
 can end early. Repair storage and restart with the same file, then query the
 ID or retry with the same key and spec. A lost response does not tell you
 whether the transaction committed. See [the commit sequence](architecture.md#durable-admission-and-recovery).
+
+## Task limits and retention
+
+This example accepts up to 128 unfinished tasks, retains at most 10,000
+task records and reserves a 1 GiB free-space threshold for new admissions.
+It also caps each task's combined logs at 8 MiB and keeps eligible results
+for at least 24 hours.
+
+```sh
+umask 077
+mkdir -p .hocket
+./target/debug/hocketd --database .hocket/tasks.db \
+  --max-in-flight 128 --max-tasks 10000 --task-retention-secs 86400 \
+  --max-log-bytes 8388608 --min-free-bytes 1073741824
+```
+
+| Response | What to do |
+| --- | --- |
+| `429 task_limit` | Back off. Unfinished tasks include the queue, running commands, model waits and ordinary cleanup. The record cap also counts terminal, retained and quarantined tasks. If the cap stays full, check the expiry policy and cleanup warnings. |
+| `503 disk_pressure` | Check free space on the checkout, output, database and workspace volumes. The next submission checks again. An unreadable free-space counter also stops admission. |
+| `503 storage_unavailable` | Recover the journal as described in [durable tasks](#durable-tasks) before retrying. |
+
+Ordinary tasks and workspace tasks share these limits. MCP tool errors carry
+the same problem details. Rejected submissions consume no key or workspace
+writer. Matching replays return the existing task even at capacity. A restart
+with smaller limits drains accepted work without evicting it.
+
+**Choose a retention window longer than your retry and review windows.**
+Successful collection removes the task, its retry key, logs, task home and
+any remaining owned checkout. The old ID then returns `404`. Reusing its key
+can execute the commands again. Archive logs and finish trial verification
+before expiry. Saved workspace revisions have [separate limits](workspaces.md#storage-limits).
+
+The daemon records a deadline at terminal publication when retention is on.
+A sweep runs at durable startup and every 1 to 30 seconds while enabled.
+Changing the duration affects future terminal writes. Turning it off pauses
+collection. In-memory mode loses the index on exit, so use SQLite for cleanup
+across restarts. A sweep can change page offsets during a list traversal.
+
+`keep_worktree: true` preserves the entire record. The daemon also leaves
+pre-existing results without a deadline, interrupted tasks and uncertain
+checkouts for manual review. Cleanup retries on a later sweep if ownership
+cannot be verified. See [worktree cleanup](architecture.md#worktree-cleanup).
+
+The log limit counts formatted command headers, both captured streams and
+`llm.txt`. A write that would exceed it fails the task and leaves earlier
+sections intact. The command may already have run. Commands can also write
+directly to the checkout or their home. Use a filesystem quota for a hard
+limit on those writes. The free-space check makes no reservation.
 
 ## Daemon flags
 
@@ -409,10 +460,15 @@ whether the transaction committed. See [the commit sequence](architecture.md#dur
 | `--command-timeout-ms` | `120000` | Per command timeout |
 | `--llm-timeout-ms` | `300000` | Timeout for one LLM call; the simulated `llm_wait_ms` is not part of it |
 | `--task-timeout-ms` | off | Cancel a task after this many milliseconds from submission, including queue and LLM waits |
+| `--max-in-flight` | 4096 | Maximum unfinished tasks across all submission paths |
+| `--max-tasks` | off | Maximum task records including retained history |
+| `--task-retention-secs` | off | Earliest collection of eligible results in seconds after terminal publication |
+| `--max-log-bytes` | off | Combined persisted command and model output per task |
+| `--min-free-bytes` | off | Minimum available bytes per storage volume for new tasks |
 | `--worktree-backend` | `auto` | `auto`, `gix`, `git-cli` or `plain` |
 | `--enable-mcp` | off | Mount the stateless MCP endpoint at `/mcp` |
 
-Slot counts and all configured timeouts must be at least 1.
+Slot counts, task limits and all configured timeouts must be at least 1.
 `--llm-provider` names must be non-empty, unique and have a positive count.
 Supplying any names replaces the default quota. Each name selects a stream
 pool. All pools use the same mock client.

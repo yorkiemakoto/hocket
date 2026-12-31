@@ -29,6 +29,17 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
+  msrv:
+    name: MSRV (Rust 1.95.0)
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: 1.95.0
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --all-targets --all-features --locked
+
   clippy:
     name: clippy (${{ matrix.name }})
     runs-on: ubuntu-latest

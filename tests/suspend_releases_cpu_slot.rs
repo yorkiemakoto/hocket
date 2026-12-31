@@ -42,22 +42,30 @@ async fn suspend_releases_cpu_slot() {
     assert_eq!(harness.scheduler.ledger().llm().used("mock"), 1);
     assert_eq!(llm.entered_count(), 1, "the client is holding the stream");
 
-    // Let the LLM call return. The task re-acquires compute; the gated worktree
-    // removal keeps it in Running long enough to observe the leases.
+    // Resumption can be shorter than a polling interval. Observe both
+    // checkpoints and verify the ledger while removal is still gated.
+    let mut events = harness.scheduler.store().subscribe();
     llm.release(1);
-    wait_until(
-        || harness.scheduler.ledger().cpu_used() > 0,
-        WAIT,
-        "cpu slot to be reacquired",
-    )
+    let transitions = tokio::time::timeout(WAIT, async {
+        let mut snapshots = Vec::new();
+        while snapshots.len() < 2 {
+            let task = events.recv().await.unwrap();
+            if task.id == id && task.state == TaskState::Running {
+                snapshots.push(task.leases);
+            }
+        }
+        (snapshots, harness.scheduler.ledger().snapshot())
+    })
     .await;
-
-    let resumed = harness.wait(&id, TaskState::Running).await;
-    assert!(resumed.leases.cpu && resumed.leases.io);
-    assert!(resumed.leases.llm_streams.is_empty());
-    assert_eq!(harness.scheduler.ledger().llm().used("mock"), 0);
-
     gate.open();
+    let (leases, ledger) = transitions.unwrap();
+    assert!(leases[0].cpu && leases[0].io);
+    assert!(leases[0].llm_streams.is_empty());
+    assert_eq!(leases[1], hocket_core::LeaseSummary::default());
+    assert_eq!(ledger.cpu_slots_used, 0);
+    assert_eq!(ledger.io_slots_used, 0);
+    assert_eq!(ledger.llm_streams_used, 0);
+
     let completed = harness.wait(&id, TaskState::Completed).await;
     assert!(completed.error.is_none());
     assert_eq!(harness.scheduler.ledger().cpu_used(), 0);

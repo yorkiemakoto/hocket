@@ -12,7 +12,7 @@ use hocket_core::access::{read_token, RepoRoots};
 use hocket_core::exec::CommandLimits;
 use hocket_core::{
     build_worktree_backend, Backends, IsolationBackend, LlmClient, MockLlmClient, SchedulerConfig,
-    TaskScheduler, TokioCommandExecutor, WorktreeKind,
+    TaskLimits, TaskScheduler, TokioCommandExecutor, WorktreeKind,
 };
 use hocketd::{router, AppState};
 
@@ -79,6 +79,21 @@ struct Args {
     /// Cancel each task after this many milliseconds from submission.
     #[arg(long)]
     task_timeout_ms: Option<u64>,
+    /// Maximum number of unfinished tasks, including queued and suspended work.
+    #[arg(long, default_value_t = 4096)]
+    max_in_flight: usize,
+    /// Maximum task records including completed and explicitly kept tasks.
+    #[arg(long)]
+    max_tasks: Option<usize>,
+    /// Expire eligible terminal tasks, logs and retry keys after this many seconds.
+    #[arg(long)]
+    task_retention_secs: Option<u64>,
+    /// Reject new tasks below this many available bytes on any storage volume.
+    #[arg(long)]
+    min_free_bytes: Option<u64>,
+    /// Combined stdout, stderr and LLM log budget for each task, in bytes.
+    #[arg(long)]
+    max_log_bytes: Option<std::num::NonZeroU64>,
     /// Worktree backend: auto, gix, git-cli or plain.
     #[arg(long, default_value = "auto")]
     worktree_backend: String,
@@ -134,7 +149,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await??;
     let backends = Backends {
         worktree,
-        executor: Arc::new(executor),
+        executor: Arc::new(executor.with_max_log_bytes(args.max_log_bytes.map(|n| n.get()))),
         llm: Arc::new(MockLlmClient::new()) as Arc<dyn LlmClient>,
         policy: Arc::new(policy),
     };
@@ -158,10 +173,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_bytes: args.workspace_max_bytes,
             ttl: Duration::from_secs(args.workspace_ttl_secs),
         });
-    let scheduler = match args.database {
-        Some(path) => TaskScheduler::start_with_workspaces(config, backends, path, spaces).await?,
-        None => TaskScheduler::start(config, backends),
+    let limits = TaskLimits {
+        max_in_flight: Some(args.max_in_flight),
+        max_tasks: args.max_tasks,
+        retention: args.task_retention_secs.map(Duration::from_secs),
+        min_free_bytes: args.min_free_bytes,
     };
+    let scheduler =
+        TaskScheduler::start_limited(config, backends, args.database, spaces, limits).await?;
     let state = AppState::new(scheduler.clone()).with_mcp(args.enable_mcp);
     tracing::info!(
         %addr,
@@ -312,6 +331,11 @@ mod tests {
             command_timeout_ms: 1,
             llm_timeout_ms: 1,
             task_timeout_ms: None,
+            max_in_flight: 4096,
+            max_tasks: None,
+            task_retention_secs: None,
+            min_free_bytes: None,
+            max_log_bytes: None,
             worktree_backend: "plain".into(),
             enable_mcp: false,
         }

@@ -3,6 +3,7 @@ name = "hocket-core"
 description = "Domain model, ledger, scheduler and pluggable backends for the Hocket execution kernel"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [features]

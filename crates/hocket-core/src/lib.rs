@@ -34,8 +34,8 @@ pub use ledger::{
 };
 pub use llm::{LlmClient, LlmProviderSnapshot, LlmQuotaManager, MockLlmClient};
 pub use metrics::{Metrics, MetricsSnapshot};
-pub use model::{LeaseSummary, Task, TaskId, TaskSpec, TaskState};
-pub use scheduler::{Backends, SchedulerConfig, TaskScheduler};
+pub use model::{LeaseSummary, Task, TaskId, TaskRetention, TaskSpec, TaskState};
+pub use scheduler::{Backends, SchedulerConfig, TaskLimits, TaskScheduler};
 pub use singleflight::{command_key, worktree_state_hash, SharedResult, Singleflight};
 pub use state::{TaskCounts, TaskStore};
 pub use worktree::{

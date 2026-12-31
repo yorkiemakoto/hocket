@@ -89,7 +89,9 @@ pub(super) async fn submit(
     let key = validate_key(retry_header(&headers)?.as_deref())?.map(str::to_owned);
     let (id, task_state) = blocking(state, move |scheduler| {
         let id = scheduler.submit_workspace(&id, request, key.as_deref())?;
-        let task = scheduler.task(&id).expect("published submission");
+        let task = scheduler
+            .task(&id)
+            .ok_or_else(|| hocket_core::HocketError::UnknownTask(id.clone()))?;
         Ok((id, task.state))
     })
     .await?;

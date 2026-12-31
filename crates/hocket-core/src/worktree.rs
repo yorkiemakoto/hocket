@@ -420,6 +420,49 @@ fn remove_directory(root: &Path, path: &Path) -> Result<()> {
     }
 }
 
+// A failed Git checkout may have been deleted by hand or removal may
+// have stopped between deleting the tree and unregistering it. Never run
+// repository-wide prune. Match one terminal task, its backlink and both
+// original markers under the same locks as a normal remove.
+pub(crate) fn retire_missing(repo: &Path, path: &Path) -> Result<()> {
+    let root = path.parent().expect("validated task path");
+    let marker = root
+        .join(STATE_DIR)
+        .join(path.file_name().expect("task id"));
+    if !marker.try_exists()? {
+        return Ok(()); // normal successful teardown
+    }
+    let reservation = Reservation::acquire(root, path)?;
+    let source = gix::open_opts(repo, gix_options()).map_err(|e| open_failure(repo, e))?;
+    let _guard = lock_registrations(source.common_dir())?;
+    let entries = source
+        .worktrees()
+        .map_err(|e| HocketError::Worktree(e.to_string()))?;
+    let mut matches = entries
+        .into_iter()
+        .filter(|entry| entry.base().as_deref().ok() == Some(path));
+    let entry = matches.next().ok_or_else(|| {
+        HocketError::WorktreeOwnership("cannot verify stale checkout registration".into())
+    })?;
+    if matches.next().is_some()
+        || !entry.is_prunable()
+        || !entry.git_dir().symlink_metadata()?.is_dir()
+        || !path
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+    {
+        return Err(HocketError::WorktreeOwnership(
+            "ambiguous or locked registration".into(),
+        ));
+    }
+    reservation.paired_token(entry.git_dir())?;
+    entry
+        .remove(gix::worktree::remove::Force::Never, gix::progress::Discard)
+        .map_err(|e| HocketError::Worktree(e.to_string()))?;
+    reservation.removed();
+    Ok(())
+}
+
 /// gix based linked worktrees: the preferred backend.
 pub struct GixBackend {
     root: PathBuf,

@@ -37,6 +37,12 @@ pub struct CommandResult {
 /// Runs one command inside a worktree and persists its output.
 #[async_trait]
 pub trait CommandExecutor: Send + Sync {
+    /// Combined persisted output budget, also applied to LLM output and
+    /// singleflight followers. Executors must enforce this on their own writes.
+    fn max_log_bytes(&self) -> Option<u64> {
+        None
+    }
+
     /// Execute in the worktree using the task id as the isolation scope.
     /// Append stdout and stderr to stdout.log and stderr.log in output_dir.
     async fn run(
@@ -92,6 +98,7 @@ pub struct TokioCommandExecutor {
     limits: limits::PreparedLimits,
     isolation: Arc<dyn IsolationBackend>,
     max_output_bytes: usize,
+    max_log_bytes: Option<u64>,
 }
 
 impl TokioCommandExecutor {
@@ -104,6 +111,7 @@ impl TokioCommandExecutor {
             limits: limits::PreparedLimits::default(),
             isolation,
             max_output_bytes: Self::DEFAULT_MAX_OUTPUT_BYTES,
+            max_log_bytes: None,
         }
     }
 
@@ -112,6 +120,12 @@ impl TokioCommandExecutor {
     pub fn with_limits(mut self, limits: CommandLimits) -> io::Result<Self> {
         self.limits = limits::PreparedLimits::new(limits)?;
         Ok(self)
+    }
+
+    /// Bound the on-disk sum of both command logs and the LLM response.
+    pub fn with_max_log_bytes(mut self, bytes: Option<u64>) -> Self {
+        self.max_log_bytes = bytes;
+        self
     }
 
     /// Override the per stream capture cap.
@@ -123,6 +137,10 @@ impl TokioCommandExecutor {
 
 #[async_trait]
 impl CommandExecutor for TokioCommandExecutor {
+    fn max_log_bytes(&self) -> Option<u64> {
+        self.max_log_bytes
+    }
+
     async fn run(
         &self,
         scope: &str,
@@ -217,7 +235,7 @@ impl TokioCommandExecutor {
             stderr: String::from_utf8_lossy(&stderr.bytes).into_owned(),
             output_truncated: stdout.truncated || stderr.truncated,
         };
-        append_command_output(output_dir, &result).await?;
+        append_limited(output_dir, &result, self.max_log_bytes).await?;
         Ok(result)
     }
 }
@@ -413,6 +431,34 @@ fn spawn(
 /// The executor calls this for the process it started; singleflight joiners
 /// call it to persist the shared result into their own output directory.
 pub async fn append_command_output(output_dir: &Path, result: &CommandResult) -> Result<()> {
+    append_limited(output_dir, result, None).await
+}
+
+// Each task has a private output directory and a single sequential writer.
+// Check the exact formatted size before writing either stream.
+pub(crate) async fn check_log_budget(dir: &Path, limit: Option<u64>, extra: usize) -> Result<()> {
+    let Some(limit) = limit else { return Ok(()) };
+    let mut bytes = extra as u64;
+    for name in ["stdout.log", "stderr.log", "llm.txt"] {
+        match tokio::fs::metadata(dir.join(name)).await {
+            Ok(meta) => bytes = bytes.saturating_add(meta.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if bytes > limit {
+        return Err(HocketError::Command(format!(
+            "task log budget exceeded ({limit} bytes)"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) async fn append_limited(
+    output_dir: &Path,
+    result: &CommandResult,
+    limit: Option<u64>,
+) -> Result<()> {
     tokio::fs::create_dir_all(output_dir).await?;
     let header = format!(
         "=== command: {} | exit: {} | timed_out: {} | duration_ms: {} ===\n",
@@ -423,6 +469,15 @@ pub async fn append_command_output(output_dir: &Path, result: &CommandResult) ->
         result.timed_out,
         result.duration_ms
     );
+    let section_size = |body: &str| {
+        header.len() + body.len() + usize::from(!body.is_empty() && !body.ends_with('\n'))
+    };
+    check_log_budget(
+        output_dir,
+        limit,
+        section_size(&result.stdout) + section_size(&result.stderr),
+    )
+    .await?;
     append_section(&output_dir.join("stdout.log"), &header, &result.stdout).await?;
     append_section(&output_dir.join("stderr.log"), &header, &result.stderr).await?;
     Ok(())
@@ -876,6 +931,36 @@ mod tests {
         assert!(stdout.ends_with("without newline\n"));
         let stderr = std::fs::read_to_string(dir.path().join("stderr.log")).expect("stderr");
         assert!(stderr.contains("timed_out: true"));
+    }
+
+    #[tokio::test]
+    async fn budget_counts_formatted_sections_and_preserves_both_previous_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = CommandResult {
+            command: "example".into(),
+            exit_code: Some(0),
+            timed_out: false,
+            duration_ms: 1,
+            stdout: "one".into(),
+            stderr: "two\n".into(),
+            output_truncated: false,
+        };
+        let logs =
+            || ["stdout.log", "stderr.log"].map(|f| std::fs::read(dir.path().join(f)).unwrap());
+        append_limited(dir.path(), &result, None).await.unwrap();
+        let first = logs();
+        let size = first.iter().map(|log| log.len() as u64).sum::<u64>();
+        assert!(append_limited(dir.path(), &result, Some(2 * size - 1))
+            .await
+            .is_err());
+        assert_eq!(first, logs());
+        append_limited(dir.path(), &result, Some(2 * size))
+            .await
+            .unwrap();
+        assert_eq!(first.map(|log| log.repeat(2)), logs());
+        assert!(check_log_budget(dir.path(), Some(2 * size), 1)
+            .await
+            .is_err());
     }
 
     #[test]

@@ -24,6 +24,18 @@ jobs:
           sudo apt-get install -y shellcheck
       - name: shellcheck
         run: shellcheck scripts/bench-tools.sh scripts/bench/workspaces_overlay.sh
+      - name: Reject a corrupt benchmark archive before extraction
+        run: |
+          export HOCKET_BENCH_TOOLS="$RUNNER_TEMP/bench-tools"
+          mkdir -p "$HOCKET_BENCH_TOOLS/downloads"
+          while read -r _ asset; do
+            if [[ "$asset" == cpython-*.tar.gz ]]; then
+              echo corrupt > "$HOCKET_BENCH_TOOLS/downloads/$asset"
+            fi
+          done < scripts/bench/archives.sha256
+          if scripts/bench-tools.sh > "$RUNNER_TEMP/install.log" 2>&1; then exit 1; fi
+          grep -F 'SHA-256 mismatch for cpython-' "$RUNNER_TEMP/install.log"
+          test ! -e "$HOCKET_BENCH_TOOLS/cpython"
       - name: Python syntax
         run: |
           for file in scripts/bench/dsh/*.py scripts/bench/monty_latency.py scripts/bench/wasi_latency.py scripts/bench/workspaces*.py scripts/check_readme_links.py; do

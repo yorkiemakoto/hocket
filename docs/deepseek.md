@@ -18,7 +18,8 @@ The [test adapter](../tests/deepseek_workflow.rs) uses Hocket's in-memory
 scheduler and `TokioCommandExecutor` on temporary plain directories. The
 [daemon](limitations.md#model-and-command-behavior) still uses a mock.
 Hocket runs a model step after the command list, then reacquires both
-slots for cleanup. The adapter submits A2 as a new task after A completes.
+slots to resume. Checkout removal runs after both slots are released.
+The adapter submits A2 as a new task after A completes.
 There is no durable continuation, restart test, artifact export or change
 to [recovery](architecture.md#durable-admission-and-recovery).
 
