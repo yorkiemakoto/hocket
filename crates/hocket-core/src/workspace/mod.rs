@@ -180,6 +180,26 @@ fn overlaps(a: &Path, b: &Path) -> bool {
 
 const MAINTENANCE_SLOTS: usize = 2;
 
+// Directory clones create a full set of private inodes in one call.
+// Under a burst the two maintenance workers can fall behind unlinking
+// them. Bound extra removals by configured parallelism and host capacity.
+#[cfg(any(target_os = "macos", test))]
+fn extra_removals(cpu: usize, io: usize, host: usize) -> usize {
+    cpu.min(io)
+        .min(host / 2)
+        .min(4)
+        .saturating_sub(MAINTENANCE_SLOTS)
+}
+
+#[test]
+fn retirement_respects_small_hosts_and_task_limits() {
+    assert_eq!(extra_removals(16, 16, 4), 0);
+    assert_eq!(extra_removals(16, 2, 12), 0);
+    assert_eq!(extra_removals(1, 16, 12), 0);
+    assert_eq!(extra_removals(3, 4, 8), 1);
+    assert_eq!(extra_removals(64, 64, 64), 2);
+}
+
 // A helper can still be removing its last subtree after a foreground
 // checkout starts. Keep it visible until it actually returns.
 #[cfg(any(target_os = "linux", test))]
@@ -226,6 +246,8 @@ pub(crate) struct Store {
     // this extra fence across filesystem operations. Admitted tasks have SQL pins.
     lifecycle: RwLock<()>,
     pub(crate) maintenance: Arc<tokio::sync::Semaphore>,
+    #[cfg(target_os = "macos")]
+    removals: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 struct MergeTarget<'a> {
@@ -286,6 +308,13 @@ impl Store {
         let token = fs::read_to_string(marker)?;
         check_id(&token)?;
         config.root = root.clone();
+        let clone_checkouts = cow::supported(&root, &scheduler.worktrees_root)?;
+        #[cfg(target_os = "macos")]
+        let extra = extra_removals(
+            scheduler.cpu_slots,
+            scheduler.io_slots,
+            std::thread::available_parallelism().map_or(1, usize::from),
+        );
         Ok(Self {
             config,
             token,
@@ -302,7 +331,10 @@ impl Store {
             },
             seeds: Default::default(),
             builds: build::Cache::new(min_free_bytes),
-            clone_checkouts: cow::supported(&root, &scheduler.worktrees_root)?,
+            clone_checkouts,
+            #[cfg(target_os = "macos")]
+            removals: (clone_checkouts && extra > 0)
+                .then(|| Arc::new(tokio::sync::Semaphore::new(extra))),
             roots: PlainWorktreeBackend::new(root)?,
             tasks: PlainWorktreeBackend::new(&scheduler.worktrees_root)?,
             checkout_fs: gix::fs::Capabilities::probe_dir(&scheduler.worktrees_root),
@@ -559,7 +591,7 @@ impl Store {
         let plan = objects::plan(&dir, &tree)?;
         let key = base
             .as_deref()
-            .filter(|_| input.include_new.is_empty())
+            .filter(|_| input.include_new.is_empty() && plan.links.is_empty())
             .and_then(|base| self.builds.key(base, &tree, commands, &plan.files));
         let hint = if input.save && key.is_none() && input.include_new.is_empty() {
             self.builds.predict(&input.id, &tree)
@@ -702,6 +734,24 @@ impl Store {
         return self.overlay_pressure.is_some();
         #[cfg(not(target_os = "linux"))]
         false
+    }
+
+    pub(crate) async fn cleanup_permit(
+        &self,
+        _disposal_only: bool,
+    ) -> tokio::sync::OwnedSemaphorePermit {
+        let normal = self.maintenance.clone().acquire_owned();
+        #[cfg(target_os = "macos")]
+        if let Some(extra) = self.removals.as_ref().filter(|_| _disposal_only) {
+            // Keep saves, build-cache publication and warming on the original
+            // gate. A waiting removal can take the first available permit.
+            return tokio::select! {
+                biased;
+                result = normal => result.expect("cleanup gate"),
+                result = extra.clone().acquire_owned() => result.expect("removal gate"),
+            };
+        }
+        normal.await.expect("cleanup gate")
     }
 
     pub(crate) fn cleanup(&self, checkout: &Path) -> Result<()> {

@@ -250,7 +250,7 @@ impl Store {
             return Ok(());
         }
         let plan = objects::plan(&dir, &tree)?;
-        if plan.files.len() > MAX_SOURCE_FILES {
+        if !plan.links.is_empty() || plan.files.len() > MAX_SOURCE_FILES {
             return Ok(());
         }
         let files = plan.files.len();

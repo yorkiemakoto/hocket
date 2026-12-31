@@ -98,11 +98,11 @@ impl Seeds {
 
     pub(super) fn remember(&self, dir: &Path, files: &Files) {
         let mut map = crate::lock(&self.0);
-        for (name, (_, oid)) in files {
+        for (name, (kind, oid)) in files {
             if map.len() >= MAX_FILES {
                 break;
             }
-            if name.len() <= 256 {
+            if *kind != EntryKind::Link && name.len() <= 256 {
                 map.entry(*oid)
                     .or_insert_with(|| dir.join(cow::BASE).join(name));
             }
@@ -117,6 +117,9 @@ impl Seeds {
         id: ObjectId,
         bytes: &[u8],
     ) -> Result<()> {
+        if kind == EntryKind::Link {
+            return Ok(());
+        }
         let donor = crate::lock(&self.0).get(&id).cloned();
         if let Some(src) = donor {
             let dst = root.join(name);

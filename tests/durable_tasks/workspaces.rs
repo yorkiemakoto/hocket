@@ -2214,3 +2214,84 @@ test ! -f "$0.fail"
     assert!(!cache.exists());
     d.stop().await;
 }
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn tracked_links_survive_save_fork_and_reopen_without_entering_templates() {
+    use std::os::unix::fs::symlink;
+
+    let dir = fixture();
+    let root = dir.path();
+    let src = root.join("source");
+    fs::create_dir_all(src.join("doc/icons")).unwrap();
+    symlink("../../limit", src.join("doc/icons/note")).unwrap();
+    symlink("doc/icons", src.join("alias")).unwrap();
+    // A regular blob with identical bytes must remain a regular file.
+    fs::write(src.join("literal"), "../../limit").unwrap();
+    fs::create_dir(src.join("many")).unwrap();
+    for n in 0..1024 {
+        fs::write(src.join(format!("many/f{n}")), format!("payload {n}")).unwrap();
+    }
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "links"]);
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (a, rev) = d.create().await;
+    let initial = d.request(&a, None, "", 200).await;
+    let edit = d.job(&a, &json!({"revision":rev,"save":true,"commands":[
+        "test -L alias && test -L doc/icons/note && test ! -L literal && git diff --quiet && echo fixed > alias/note"
+    ]}), "").await;
+    let task = d.wait(&edit, "completed").await;
+    let saved = &task["workspace"]["saved"];
+    assert_eq!(saved["omitted_files"], 0);
+    assert_eq!(
+        saved["bytes"].as_u64().unwrap(),
+        // The link and literal share one retained blob. "fixed" is a byte shorter.
+        initial["retained_bytes"].as_u64().unwrap() + b"../../limit".len() as u64 - 1
+    );
+    assert_eq!(fs::read(src.join("limit")).unwrap(), b"broken\n");
+    let (b, selected) = d.fork(&a, saved["revision"].as_str().unwrap()).await;
+    d.stop().await;
+    fs::remove_dir_all(src).unwrap();
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let check = d.job(&b, &json!({"revision": selected, "commands":[
+        "test -L alias && test -L doc/icons/note && grep -qx fixed alias/note && test ! -L literal && git diff --quiet -- alias doc/icons/note"
+    ]}), "").await;
+    d.wait(&check, "completed").await;
+    for cmd in [
+        "rm limit",
+        "rm alias",
+        "rm alias && ln -s old alias",
+        "rm alias && touch alias",
+        "ln -s limit new",
+    ] {
+        let bad = d
+            .job(
+                &b,
+                &json!({"revision":selected,"save":true,"commands":[cmd]}),
+                "",
+            )
+            .await;
+        d.wait(&bad, "failed").await;
+        assert_eq!(d.request(&b, None, "", 200).await["head"], selected);
+    }
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn invalid_link_prevents_import() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let src = root.join("source");
+    std::os::unix::fs::symlink("../outside", src.join("escape")).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "escape"]);
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    d.request(
+        "",
+        Some(&json!({"repo":"source","base_ref":"HEAD"})),
+        "",
+        400,
+    )
+    .await;
+    d.stop().await;
+}

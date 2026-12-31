@@ -22,6 +22,7 @@ const MAX_DIFF: u64 = 1 << 20;
 pub(super) type Files = BTreeMap<String, (EntryKind, ObjectId)>;
 
 pub(super) mod cas;
+mod links;
 mod merge;
 pub(super) mod tracked;
 pub(super) use merge::merge;
@@ -86,6 +87,7 @@ fn collect_entries(
     mut visit_tree: impl FnMut(ObjectId),
 ) -> Result<Files> {
     let mut files = Files::new();
+    let mut has_links = false;
     let mut pending = vec![(String::new(), tree)];
     while let Some((prefix, id)) = pending.pop() {
         let dir = repo.find_tree(id).map_err(git_error)?;
@@ -104,14 +106,18 @@ fn collect_entries(
             }
             match entry.kind() {
                 EntryKind::Tree => pending.push((format!("{path}/"), entry.object_id())),
-                kind @ (EntryKind::Blob | EntryKind::BlobExecutable) => {
+                kind @ (EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link) => {
+                    has_links |= kind == EntryKind::Link;
                     if files.insert(path, (kind, entry.object_id())).is_some() {
                         return Err(invalid("duplicate tree entry"));
                     }
                 }
-                _ => return Err(invalid("workspaces support regular files only")),
+                _ => return Err(invalid("workspace submodules are unsupported")),
             }
         }
+    }
+    if has_links {
+        links::validate(repo, &files)?;
     }
     Ok(files)
 }
@@ -781,6 +787,9 @@ fn clone_files(
     // Apply the base-to-revision delta to the new copy only. Remove before
     // adding, including empty ancestors for directory-to-file transitions.
     for (name, value) in base {
+        if value.0 == EntryKind::Link {
+            continue;
+        }
         if target.get(name) == Some(value) {
             check_blob(src, value.1)?;
             continue;
@@ -942,6 +951,7 @@ struct Original {
 pub(crate) struct Baseline {
     // One lookup per tracked path in the post-command walk.
     files: HashMap<String, Original>,
+    has_links: bool,
 }
 
 impl Baseline {
@@ -978,7 +988,10 @@ impl Baseline {
                 },
             );
         }
-        Ok(Self { files: originals })
+        Ok(Self {
+            files: originals,
+            has_links: false,
+        })
     }
 }
 
@@ -995,6 +1008,7 @@ pub(super) struct CheckoutPlan {
     tree: String,
     src: Repository,
     pub files: Files,
+    pub links: Files,
     listing: Duration,
 }
 
@@ -1032,11 +1046,15 @@ pub(super) fn plan(dir: &Path, tree: &str) -> Result<CheckoutPlan> {
     let start = Instant::now();
     let mut src = open_store(&dir.join("store.git"))?;
     src.object_cache_size_if_unset(4 * 1024 * 1024);
-    let files = entries(&src, oid(tree)?)?;
+    let mut files = entries(&src, oid(tree)?)?;
+    let links = files
+        .extract_if(.., |_, (kind, _)| *kind == EntryKind::Link)
+        .collect();
     Ok(CheckoutPlan {
         tree: tree.to_owned(),
         src,
         files,
+        links,
         listing: start.elapsed(),
     })
 }
@@ -1057,6 +1075,7 @@ pub(super) fn checkout(
         tree,
         src,
         files,
+        links,
         listing,
     } = plan;
     let base_tree = src
@@ -1128,9 +1147,23 @@ pub(super) fn checkout(
             .map_err(git_error)?;
         file.flush()?;
     }
-    let baseline = save
+    links::install(&src, path, &links)?;
+    let mut baseline = save
         .then(|| Baseline::capture(path, files, &index_file.metadata()?, captured))
         .transpose()?;
+    if let Some(base) = &mut baseline {
+        base.has_links = !links.is_empty();
+        for (name, entry) in links {
+            base.files.insert(
+                name,
+                Original {
+                    present: AtomicBool::new(false),
+                    entry,
+                    stamp: None,
+                },
+            );
+        }
+    }
     Ok(Checkout {
         baseline,
         entries: listing + (listed - start),
@@ -1258,12 +1291,22 @@ impl Walk<'_> {
                 check_path(name)?;
             }
             let ty = entry.file_type()?;
+            if let Some(old) = original.filter(|old| old.entry.0 == EntryKind::Link) {
+                if !ty.is_symlink() || entry.metadata()?.nlink() != 1 {
+                    return Err(invalid("cannot replace a tracked symbolic link"));
+                }
+                let bytes = links::verify(&entry.path(), old.entry.1)?;
+                charge(&mut scan.bytes, bytes, self.limit)?;
+                old.present.store(true, Ordering::Relaxed);
+                scan.reused += 1;
+                continue;
+            }
             if ty.is_dir() {
                 crate::lock(&self.dirs).push(name.to_owned());
                 continue;
             }
             if !ty.is_file() {
-                return Err(invalid("symlinks and special files cannot be saved"));
+                return Err(invalid("new symlinks and special files cannot be saved"));
             }
             let explicit = self.requested.get(name);
             if let Some(found) = explicit {
@@ -1385,6 +1428,9 @@ fn scan_checkout(
     }
     // After the join only missing tracked paths remain for tree deletion.
     previous.retain(|_, old| !*old.present.get_mut());
+    if previous.values().any(|old| old.entry.0 == EntryKind::Link) {
+        return Err(invalid("cannot remove a tracked symbolic link"));
+    }
     Ok(scan)
 }
 
@@ -1468,6 +1514,7 @@ pub(super) fn snapshot(
     // swapping files and directories works in both directions.
     tracing::debug!(target:"hocket::timing", reused, changed=changes.len(), deleted=previous.len(), "workspace snapshot");
     let old = oid(tree)?;
+    let deleted_paths = !previous.is_empty();
     let root = if previous.is_empty() && changes.is_empty() {
         old
     } else if previous.len() == original_count && changes.is_empty() {
@@ -1484,6 +1531,10 @@ pub(super) fn snapshot(
         }
         edit.write().map_err(git_error)?.detach()
     };
+    // An unchanged link can become dangling if its last target is deleted.
+    if deleted_paths && baseline.has_links {
+        entries(&repo, root)?;
+    }
     let saved = pin(dir, revision, root, bytes, omitted)?;
     let pinned = Instant::now();
     let writeback_files = sync_delta(&batch, &repo, context.shared.as_ref(), old, root)?;

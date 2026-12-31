@@ -76,7 +76,7 @@ python3 -B -m unittest</code></pre>
           <div class="bar">DSH · Slash command</div>
           <pre><code>/hocket start minimal refactor</code></pre>
         </div>
-        <p>Hocket reads the on-disk contents of tracked files, including staged additions and unstaged edits. Untracked files stay out. Sparse entries, symlinks and submodules are unsupported. Once capture finishes, you can keep editing locally.</p>
+        <p>Hocket reads the on-disk contents of tracked files, including staged additions and unstaged edits. Untracked files stay out. Tracked symlinks must match the index and point directly to a tracked file or directory inside the snapshot using a relative path. Sparse entries and submodules are unsupported. Once capture finishes, you can keep editing locally.</p>
         <p>Send this as a chat message. Ask for the Hocket tools explicitly. DSH’s usual file and shell tools still work in your original checkout.</p>
         <div class="codebox">
           <div class="bar">DSH · Message to the agent</div>

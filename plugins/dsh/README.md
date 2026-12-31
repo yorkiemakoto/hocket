@@ -299,8 +299,13 @@ your configured model.
   and unstaged edits. Untracked files, ignored build output and Git history
   are excluded. Capture reads the tracked files into a temporary Git
   database. Allow space for that import. Pause other writers during capture
-  and apply. Resolve merge conflicts first. Sparse entries, symlinks and
-  submodules are unsupported.
+  and apply. Resolve merge conflicts first. Sparse entries and submodules
+  are unsupported.
+- Tracked symlinks must match the index and point directly to a tracked
+  file or directory by a relative path inside the snapshot. For example,
+  a command can edit through a linked Makefile. Review the target path
+  in the diff. Adding, removing or retargeting a link fails the save.
+  Trees with symlinks skip compiler cache reuse.
 - The plugin checks the original HEAD and tracked tree, reconstructs the
   candidate tree in a private index and checks the patch against local
   files before writing. A conflicting untracked file or incomplete binary

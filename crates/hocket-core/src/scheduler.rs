@@ -1142,12 +1142,12 @@ impl TaskScheduler {
         if let Some(path) = checkout.filter(|_| !quarantine && self.check_storage().is_ok()) {
             let permit = match cleanup {
                 Some(permit) => permit,
-                None => store
-                    .maintenance
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .expect("cleanup gate"),
+                None => {
+                    let disposal_only = candidate.is_none()
+                        && build.is_none()
+                        && !path.parent().is_some_and(crate::workspace::is_build_slot);
+                    store.cleanup_permit(disposal_only).await
+                }
             };
             let db = self.inner.database.clone().unwrap();
             let completed = self

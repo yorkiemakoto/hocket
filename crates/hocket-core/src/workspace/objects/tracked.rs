@@ -105,6 +105,7 @@ impl Snapshot {
         let index = tracked(&result.repo)?;
         let mut paths = File::create_new(admin.join("paths"))?;
         let mut bytes = 0;
+        let mut has_links = false;
         let entries = std::str::from_utf8(&index).map_err(|_| invalid("expected UTF-8 paths"))?;
         for (i, entry) in entries.split_terminator('\0').enumerate() {
             if i >= MAX_FILES {
@@ -113,19 +114,25 @@ impl Snapshot {
             let (header, name) = entry
                 .split_once('\t')
                 .ok_or_else(|| invalid("invalid index entry"))?;
-            if !(header.starts_with("H 100644 ") || header.starts_with("H 100755 "))
+            let link = header.starts_with("H 120000 ");
+            if !(link || header.starts_with("H 100644 ") || header.starts_with("H 100755 "))
                 || !header.ends_with(" 0")
             {
                 return Err(invalid(
-                    "resolve conflicts and remove sparse entries, symlinks or submodules first",
+                    "resolve conflicts and remove sparse entries or submodules first",
                 ));
             }
             check_path(name)?;
             let file = result.repo.join(name);
             match file.symlink_metadata() {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue, // tracked deletion
+                Err(e) if !link && e.kind() == std::io::ErrorKind::NotFound => continue, // tracked deletion
                 Err(e) => return Err(e.into()),
-                Ok(m) if m.is_file() => charge(&mut bytes, m.len(), budget)?,
+                Ok(m) if link && m.is_symlink() && m.nlink() == 1 => {
+                    let id = oid(header.split_whitespace().nth(2).unwrap_or_default())?;
+                    charge(&mut bytes, links::verify(&file, id)?, budget)?;
+                    has_links = true;
+                }
+                Ok(m) if !link && m.is_file() => charge(&mut bytes, m.len(), budget)?,
                 Ok(_) => return Err(invalid("expected a regular tracked file")),
             }
             paths.write_all(name.as_bytes())?;
@@ -137,6 +144,9 @@ impl Snapshot {
             .args(["update-index", "--add", "-z", "--stdin"])
             .stdin(File::open(admin.join("paths"))?))?;
         result.tree = line(result.private_git().arg("write-tree"))?;
+        if has_links {
+            super::entries(&open_store(&admin)?, oid(&result.tree)?)?;
+        }
         if head(&result.repo)? != result.head || tracked(&result.repo)? != index {
             return Err(Error::WorkspaceConflict(
                 "HEAD or Git index changed during capture".into(),
@@ -223,6 +233,9 @@ fn approval_covers_the_whole_result_before_any_local_write() {
         "base",
     ]))
     .unwrap();
+    let link = repo.join("alias");
+    std::os::unix::fs::symlink("file", &link).unwrap();
+    run(git(&repo).args(["add", "alias"])).unwrap();
     let index = fs::read(repo.join(".git/index")).unwrap();
     fs::write(&file, "approved\n").unwrap();
     let expected = Snapshot::capture(&repo, 64).unwrap().tree;
@@ -237,6 +250,14 @@ fn approval_covers_the_whole_result_before_any_local_write() {
     assert_eq!(fs::read(&file).unwrap(), b"local\n");
     assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
 
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("./file", &link).unwrap();
+    assert!(matches!(
+        Snapshot::capture(&repo, 64),
+        Err(Error::InvalidSpec(_))
+    ));
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("file", &link).unwrap();
     fs::remove_file(&file).unwrap();
     std::os::unix::fs::symlink(".git/HEAD", &file).unwrap();
     assert!(matches!(

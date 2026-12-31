@@ -426,13 +426,33 @@ paths, missing final newlines, binary data or more than 128 changed entries
 or 256 KiB of input use Git. Both paths enforce the 1 MiB response limit.
 Use the revision ID to reproduce a review. Hunk formatting can vary.
 
-Use UTF-8 relative paths and regular files. List up to 128 newly created
-files in `include_new`. Previously saved additions carry forward automatically.
+Use UTF-8 relative paths. List up to 128 newly created regular files in
+`include_new`. Previously saved additions carry forward automatically.
 Unlisted additions count toward `omitted_files`. An explicit addition that
-is missing or ignored by Git fails the save. Symlinks, submodules, special
-files, nested Git metadata and hard-linked saved files are unsupported.
-A file may occupy up to 64 MiB. The checkout scan allows 100,000 entries.
+is missing or ignored by Git fails the save. Submodules, special files,
+nested Git metadata and hard-linked saved files are unsupported. A file
+may occupy up to 64 MiB. The checkout scan allows 100,000 entries.
 Remove bulky build output before saving.
+
+### Tracked symbolic links
+
+A checkout preserves Git mode `120000` and the exact relative target.
+For example, Kubernetes can keep `Makefile -> build/root/Makefile` and
+`cluster/gce/ubuntu -> gci`. Edits through a link change the target file.
+Review and read the file by its tracked path.
+
+- Targets must be UTF-8, at most 4,096 bytes, and name a regular file
+  or directory in the same Git snapshot. Leading `./` and `../` steps
+  are allowed within the tree. Absolute paths, Git metadata, dangling
+  links, link chains and parent steps after a name are rejected.
+- A save can change the target's contents. Adding, removing, replacing
+  or retargeting a link, or leaving it dangling, fails the save and
+  keeps the previous revision. The link text counts toward the logical
+  byte limit. Repeated blobs follow the normal history accounting.
+- Hocket stores link text in Git and installs links only in the private
+  checkout, after writing regular files and the index. Trees with links
+  skip compiler cache reuse and private hot copies. Commands still
+  require a trusted host. The snapshot checks do not isolate processes.
 
 ### Storage limits
 
@@ -494,6 +514,15 @@ return and leave the head unchanged. Other Linux filesystems wait for a
 permit before starting the save. Other hosts can save on the original slots
 if both permits are busy. Wait for the terminal event and check
 `workspace.saved` before using the new revision.
+
+On macOS with clone-capable storage, an ordinary task can borrow up
+to two extra removal slots when both maintenance slots are busy. The
+combined limit is the smallest of four, configured CPU slots, configured
+I/O slots and half the available CPUs, with the original two slots as a
+floor. Only disposal of a private checkout qualifies. Saves, build-cache
+work and preparation still share the original two permits. The worker
+keeps its permit through verified removal and database acknowledgement.
+Shutdown waits for every worker.
 
 On Linux, shutdown releases an idle decoded base cache alongside the final
 removals. The scheduler joins both before reporting that it stopped.

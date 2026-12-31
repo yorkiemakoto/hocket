@@ -9,8 +9,9 @@ HTTP and MCP share one trust domain and one retry-key namespace.
 
 ### Persistent workspaces
 
-[Workspace revisions](workspaces.md#what-survives) retain regular files on
-one trusted host. Use foreground commands only. A process that leaves its
+[Workspace revisions](workspaces.md#what-survives) retain regular files and
+[unchanged internal symbolic links](workspaces.md#tracked-symbolic-links)
+on one trusted host. Use foreground commands only. A process that leaves its
 group can outlive the task and keep writing. The [byte limits](workspaces.md#storage-limits)
 exclude temporary files, caches and metadata. Budget disk space separately.
 Different commits can share immutable objects. Corruption of a shared file
