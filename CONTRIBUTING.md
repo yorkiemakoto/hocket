@@ -23,8 +23,10 @@ out, how to build and test it, and what CI runs on a change.
 
 ## Build and run
 
-Building requires stable Rust (edition 2021, developed against 1.100), a C
-compiler for bundled SQLite and `git` on `PATH`.
+Building requires Rust 1.95 or later (edition 2021), a C compiler for
+bundled SQLite and `git` on `PATH`. CI checks all targets and features
+with the locked dependency graph on Rust 1.95.0. Use current stable Rust
+for formatting, Clippy and tests.
 
 ```bash
 cargo build --workspace --locked
@@ -135,7 +137,7 @@ All workflows in `.github/workflows/` also support manual runs.
 
 | Workflow | Automatic triggers | What it runs |
 | --- | --- | --- |
-| `ci.yml` | push to `main`, pull requests | rustfmt, Clippy and workspace tests (default and all features), and Rust docs (all features). See [Testing](#testing) |
+| `ci.yml` | push to `main`, pull requests | MSRV check, rustfmt, Clippy and workspace tests (default and all features), and Rust docs (all features). See [Testing](#testing) |
 | `pages.yml` | pull requests, push to `main`, manual on `main` | build and check the [website](#website), deploy from `main` only |
 | `benchmark.yml` | weekly | `hocket-bench` with available competitor toolchains, with the report saved as a step summary and an artifact |
 | `audit.yml` | push to `main`, pull requests, weekly | `cargo audit` against the RustSec advisory database |

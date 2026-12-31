@@ -20,8 +20,6 @@ set -euo pipefail
 
 PBS_TAG=20261215
 PY_VERSION=3.13.18
-MONTY_VERSION=1.7.0
-WASMTIME_VERSION=48.0.0
 WASI_TAG=v3.15.3
 WASI_ASSET=python-3.15.3-wasi_sdk-33.zip
 PYODIDE_VERSION=0.28.2
@@ -38,13 +36,28 @@ fi
 log() { printf '==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
+# Verify cached archives too. Refuse unknown filenames and duplicate pins.
+verify() {
+  local archive=$1 name=$2 expected actual
+  expected=$(awk -v name="$name" '$2 == name {print $1}' "$root/scripts/bench/archives.sha256")
+  [[ $expected =~ ^[a-f0-9]{64}$ ]] || die "missing or ambiguous SHA-256 for $name"
+  if command -v sha256sum >/dev/null; then
+    actual=$(sha256sum < "$archive")
+  else
+    actual=$(shasum -a 256 < "$archive")
+  fi
+  [ "${actual%% *}" = "$expected" ] || die "SHA-256 mismatch for $name"
+}
+
 # fetch <url> <destination>
 fetch() {
   if [ -s "$2" ] && [ "$force" -eq 0 ]; then
+    verify "$2" "${2##*/}"
     return 0
   fi
   log "downloading $(basename "$2")"
   curl -fSL --retry 3 --retry-delay 2 -o "$2.part" "$1" || die "download failed: $1"
+  verify "$2.part" "${2##*/}"
   mv "$2.part" "$2"
 }
 
@@ -66,8 +79,9 @@ mkdir -p "$dl"
 py=$tools/cpython/python/bin/python3
 if [ ! -x "$py" ] || [ "$force" -eq 1 ]; then
   target=$(triple)
-  archive=$dl/cpython-$PY_VERSION-$target.tar.gz
-  fetch "https://github.com/astral-sh/python-build-standalone/releases/download/$PBS_TAG/cpython-$PY_VERSION+$PBS_TAG-$target-install_only.tar.gz" "$archive"
+  asset=cpython-$PY_VERSION+$PBS_TAG-$target-install_only.tar.gz
+  archive=$dl/$asset
+  fetch "https://github.com/astral-sh/python-build-standalone/releases/download/$PBS_TAG/$asset" "$archive"
   rm -rf "$tools/cpython"
   mkdir -p "$tools/cpython"
   tar -xzf "$archive" -C "$tools/cpython"
@@ -81,9 +95,9 @@ if [ ! -x "$venv_py" ] || [ "$force" -eq 1 ]; then
   rm -rf "$tools/venv"
   "$py" -m venv "$tools/venv"
 fi
-log "installing pydantic-monty $MONTY_VERSION and wasmtime $WASMTIME_VERSION"
+log "installing pinned Monty and wasmtime wheels"
 "$venv_py" -m pip install --quiet --disable-pip-version-check \
-  "pydantic-monty==$MONTY_VERSION" "wasmtime==$WASMTIME_VERSION"
+  --only-binary=:all: --require-hashes -r "$root/scripts/bench/requirements.txt"
 
 # 3. CPython compiled to WASI, the module wasmtime runs.
 wasi_dir=$tools/cpython-wasi
@@ -111,6 +125,7 @@ if [ ! -f "$pyodide_dir/pyodide.mjs" ] || [ "$force" -eq 1 ]; then
     fi
     log "downloading pyodide $PYODIDE_VERSION from $registry"
     if curl -fsSL --retry 3 --max-time 600 -o "$tarball.part" "$url"; then
+      verify "$tarball.part" "${tarball##*/}"
       mv "$tarball.part" "$tarball"
       got=1
       break

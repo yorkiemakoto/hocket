@@ -649,6 +649,36 @@ mod tests {
         assert!(sem.try_acquire().is_some(), "slot must be reusable");
     }
 
+    #[test]
+    fn cancelling_a_granted_waiter_hands_the_slot_to_its_successor() {
+        use std::task::{Context, Waker};
+
+        // Poll manually so cancellation is exactly between the grant and
+        // the next poll, before the first future can construct its Slot.
+        let sem = FifoSemaphore::new(1);
+        let held = sem.try_acquire().unwrap();
+        let mut next = std::pin::pin!(sem.acquire());
+        let mut cx = Context::from_waker(Waker::noop());
+        {
+            let mut first = std::pin::pin!(sem.acquire());
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(sem.waiters(), 2);
+            drop(held);
+            assert_eq!(sem.waiters(), 1);
+            assert!(sem.try_acquire().is_none());
+        } // Dropping the first future cancels the unclaimed grant.
+        assert_eq!(sem.waiters(), 0);
+        assert_eq!(sem.used(), 1);
+        assert!(sem.try_acquire().is_none());
+        let Poll::Ready(slot) = next.as_mut().poll(&mut cx) else {
+            panic!("the grant was lost");
+        };
+        drop(slot);
+        assert_eq!(sem.used(), 0);
+        assert!(sem.try_acquire().is_some());
+    }
+
     #[tokio::test]
     async fn queued_waiter_receives_a_released_slot_and_notifier_fires() {
         let released = Arc::new(Notify::new());

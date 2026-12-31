@@ -124,7 +124,9 @@ A repository with many files or hooks can behave differently.
   This is the task count divided by the elapsed time for that single batch.
   Task latency was 62.85 ms p50 and 120.54 ms p95. Peak use reached 2/4 CPU
   and 2/2 I/O slots, with zero compute leases left after completion.
-  A separate 16-task check on one slot observed FIFO order.
+  The original 16-task FIFO check polled completions in submission order.
+  Several completions between polls could hide an inversion. That historical
+  result cannot establish dispatch order.
 - **Singleflight (`dedup`).** Eight overlapping `echo shared` commands with
   a gated executor produced one execution and seven joins in a shared
   directory, versus eight executions and zero joins in separate directories.
@@ -135,6 +137,23 @@ A repository with many files or hooks can behave differently.
 
 The [runtime comparison](comparison.md#measured-on-this-host) samples a
 separate batch and explains how the other tools count a workspace.
+
+## Check dispatch order
+
+Run this check on the current branch independently of the historical
+throughput figures. It needs no external runtimes or model credentials.
+
+```sh
+cargo run --locked --release -p hocket-bench -- --only limits
+```
+
+The [FIFO check](../crates/hocket-bench/src/fifo.rs) subscribes before
+submission and holds the only CPU and I/O pair until all 16 tasks are
+queued. Each worker must publish its first `provisioning` snapshot while
+it owns that pair. The check compares those first events with submission
+order and requires every task to complete successfully. Repeat snapshots
+and cleanup order do not affect the verdict. Out-of-order dispatch,
+a missed event, a failed task or a timeout exits the benchmark with an error.
 
 ## Reproduce
 

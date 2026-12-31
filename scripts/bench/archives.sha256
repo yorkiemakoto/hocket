@@ -1,0 +1,8 @@
+# GitHub release assets from astral-sh/python-build-standalone and brettcannon/cpython-wasi-build
+181427362c2020b901e316118aecf7f1c8960a5cba34981c597e2dde35b01793  cpython-3.13.18+20261215-aarch64-apple-darwin-install_only.tar.gz
+afa942232391bfac4d2be350fc27cb5d9cff324ec3f1e6c512d7d3d9d59d8737  cpython-3.13.18+20261215-aarch64-unknown-linux-gnu-install_only.tar.gz
+7acd7e68e2acfc14a3ef90b9b542083a098cd2a34372827cc3169482b7516391  cpython-3.13.18+20261215-x86_64-apple-darwin-install_only.tar.gz
+f047c0214cc4e037b2189b0d48be9e499bb51d8342fe981d4584b2e1414f9740  cpython-3.13.18+20261215-x86_64-unknown-linux-gnu-install_only.tar.gz
+5c16423350e8ea3fc91d197ba17a3bff79e3ff17e4378c8e47f8f69be277ae09  python-3.15.3-wasi_sdk-33.zip
+# npm pyodide 0.28.2, checked against dist.integrity (SHA-512)
+26effd5f15eb914a3f3b50b029c9925a7389407efa2d8cae4b302c96d411a919  pyodide-0.28.2.tgz
