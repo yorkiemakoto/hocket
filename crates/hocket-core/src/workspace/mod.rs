@@ -578,20 +578,33 @@ impl Store {
             None => self.tasks.create(&dir, &ws.base, task)?,
         };
         let repo = checkout.join("repo");
-        match objects::checkout(&dir, &ws, plan, &repo, self, base.as_deref(), input.save) {
-            Ok(ready) => {
+        // A donor on a different commit can be retired independently.
+        // Protect its identity through publication. Build cold on contention.
+        let donor = warm.then(|| self.lifecycle.try_read().ok()).flatten();
+        // The staging directory is a sibling of repo. Neither operation
+        // sees partial files from the other, even if checkout fails.
+        let (result, prepared) = std::thread::scope(|scope| {
+            let helper = key.as_ref().filter(|_| donor.is_some()).and_then(|key| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, || self.builds.prepare(&checkout, key))
+                    .ok()
+            });
+            let result =
+                objects::checkout(&dir, &ws, plan, &repo, self, base.as_deref(), input.save);
+            if let Ok(ready) = &result {
                 tracing::debug!(target:"hocket::timing", task = %task,
                     checkout_us = ?start.elapsed().as_micros(), entries_us = ?ready.entries.as_micros(),
                     materialize_us = ?ready.materialize.as_micros(), setup_us = ?ready.setup.as_micros(),
                     "workspace checkout stages");
-                let build = key.filter(|key| key.accepts(&repo)).filter(|key| {
-                    // A donor on a different commit can be retired independently.
-                    !warm
-                        || !self
-                            .lifecycle
-                            .try_read()
-                            .is_ok_and(|_guard| self.builds.restore(&repo, key))
-                });
+            }
+            let prepared = helper.and_then(|handle| handle.join().ok().flatten());
+            (result, prepared)
+        });
+        match result {
+            Ok(ready) => {
+                let build = key
+                    .filter(|key| key.accepts(&repo))
+                    .filter(|key| !prepared.is_some_and(|files| files.publish(&repo, key)));
                 Ok((
                     repo,
                     CheckoutState {
@@ -601,6 +614,7 @@ impl Store {
                 ))
             }
             Err(e) => {
+                drop(prepared);
                 self.builds.release(&checkout, false);
                 self.tasks.retire(&checkout)?;
                 Err(e)

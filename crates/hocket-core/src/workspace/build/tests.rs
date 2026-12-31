@@ -11,7 +11,7 @@ fn repo(root: &Path, name: &str) -> PathBuf {
 }
 
 fn detect(base: &Path, tree: &str, repo: &Path, commands: &[String]) -> Option<Key> {
-    Key::parse(base, tree, commands).filter(|key| key.accepts(repo))
+    Key::parse(base, tree, commands, None).filter(|key| key.accepts(repo))
 }
 
 fn key(base: &Path, tree: &str, path: &Path) -> Key {
@@ -291,7 +291,7 @@ fn registry_seeds_exclude_local_and_ambiguous_units_in_both_layouts() {
         fs::write(p, "unit").unwrap();
     }
     let read = |limit| {
-        inventory(&root, Layout::Cargo, limit)
+        inventory(&root, Layout::Cargo, limit, &Default::default())
             .unwrap()
             .unwrap()
             .files
@@ -309,5 +309,162 @@ fn registry_seeds_exclude_local_and_ambiguous_units_in_both_layouts() {
     symlink(dir.join("Cargo.toml"), &lock).unwrap();
     assert_eq!(read(1000).len(), 1);
     fs::remove_dir_all(root.join("debug/incremental")).unwrap();
-    assert!(inventory(&root, Layout::Cargo, 1000).unwrap().is_none());
+    assert!(inventory(&root, Layout::Cargo, 1000, &Default::default())
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn plain_build_can_lend_only_unchanged_self_contained_libraries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let slot = repo(base, "slot");
+    let dir = repo(&slot, "repo");
+    let cache = Cache::default();
+    let mut pinned = revision("app/src/main.rs", 1);
+    fs::create_dir_all(dir.join("leaf/src")).unwrap();
+    for (path, content) in [
+        ("leaf/Cargo.toml", "[package]\nname='leaf'\n"),
+        ("leaf/src/lib.rs", "pub const N:u8=1;"),
+    ] {
+        fs::write(dir.join(path), content).unwrap();
+        let id = gix::objs::compute_hash(
+            gix::hash::Kind::Sha1,
+            gix::objs::Kind::Blob,
+            content.as_bytes(),
+        )
+        .unwrap();
+        pinned.insert(path.into(), (gix::objs::tree::EntryKind::Blob, id));
+    }
+    let recipe =
+        |files: &Files, cmd: &str, tree: &str| cache.key(base, tree, &[cmd.into()], files).unwrap();
+    let owner = recipe(&pinned, "cargo build", "before");
+    for cmd in ["cargo build --release", "cargo test", "cargo check"] {
+        assert!(recipe(&pinned, cmd, "before").members.is_empty());
+    }
+    let mut script = pinned.clone();
+    script.extend(revision("leaf/build.rs", 2));
+    assert!(recipe(&script, "cargo build", "script").members.is_empty());
+    let lock = format!("[[package]]\nname='leaf'\n[[package]]\nname='dep'\nsource='registry+https://example.org/'\nchecksum='{}'\n", "a".repeat(64));
+    fs::write(dir.join("Cargo.lock"), &lock).unwrap();
+    write(&dir);
+    let target = dir.join("target");
+    let unit = "debug/build/leaf/0123456789abcdef";
+    let registry = "debug/build/dep/1111111111111111/fingerprint/lib-dep";
+    let output = format!("{unit}/out/libleaf-0123456789abcdef.rlib");
+    let info = format!("{unit}/fingerprint/lib-leaf.json");
+    let depfile = format!(
+        "{}/debug/libleaf.rlib: {}/leaf/src/lib.rs\n",
+        target.display(),
+        dir.display()
+    );
+    let put = |path: &str, data: &str| {
+        let p = target.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, data).unwrap();
+    };
+    put(&output, "fresh");
+    put(&format!("{unit}/out/extra"), "unrelated");
+    put(&format!("{unit}/fingerprint/lib-leaf"), "123456789abcdef0");
+    put(&info, r#"{"deps":[[0,"dep",false,1]]}"#);
+    put(registry, "0100000000000000");
+    put("debug/libleaf.d", &depfile);
+    let eligible = || {
+        !inventory(&target, Layout::Cargo, 4096, &owner.members)
+            .unwrap()
+            .unwrap()
+            .libraries
+            .is_empty()
+    };
+    assert!(eligible());
+    put(registry, "0200000000000000");
+    assert!(!eligible());
+    put(registry, "0100000000000000");
+    put(
+        "debug/libleaf.d",
+        &format!("{} ../sibling/src/lib.rs", depfile.trim()),
+    );
+    assert!(!eligible());
+    put("debug/libleaf.d", &depfile);
+    fs::write(dir.join("leaf/src/lib.rs"), "different").unwrap();
+    assert!(!eligible());
+    fs::write(dir.join("leaf/src/lib.rs"), "pub const N:u8=1;").unwrap();
+    fs::write(
+        dir.join("Cargo.lock"),
+        format!("{lock}[[package]]\nname='leaf'\n"),
+    )
+    .unwrap();
+    assert!(!eligible());
+    fs::write(dir.join("Cargo.lock"), lock).unwrap();
+    let duplicate = "debug/build/leaf/2222222222222222/fingerprint/lib-leaf";
+    put(duplicate, "0000000000000000");
+    assert!(!eligible());
+    fs::remove_file(target.join(duplicate)).unwrap();
+    assert!(eligible());
+
+    cache.remember(&dir, owner, 4096).unwrap();
+    fs::remove_dir_all(&target).unwrap();
+    pinned.extend(revision("app/src/main.rs", 2));
+    let other = recipe(&pinned, "cargo build", "other");
+    let ready = cache.prepare(&slot, &other).unwrap();
+    assert!(!target.exists());
+    assert!(ready.publish(&dir, &other));
+    assert_eq!(fs::read(target.join(&output)).unwrap(), b"fresh");
+    assert!(!target.join(unit).join("out/extra").exists());
+    assert!(!target.join("debug/libleaf.d").exists());
+    fs::remove_dir_all(&target).unwrap();
+    pinned.extend(revision("leaf/src/lib.rs", 3));
+    assert!(cache.restore(&dir, &recipe(&pinned, "cargo build", "edited")));
+    assert!(!target.join(unit).exists());
+    assert!(target.join(registry).exists());
+    assert!(dir.join(PRODUCT).exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn large_tree_clone_is_private_and_unexpected_contents_abort_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    if !cow::supported(base, &repo(base, "tasks")).unwrap() {
+        return;
+    }
+    let input = repo(base, "input");
+    let owner = key(base, "a", &input);
+    write(&input);
+    File::options()
+        .write(true)
+        .open(input.join(PRODUCT))
+        .unwrap()
+        .set_len(32 << 20)
+        .unwrap();
+    for i in 1..128 {
+        fs::write(
+            input.join(PRODUCT).with_file_name(i.to_string()),
+            i.to_string(),
+        )
+        .unwrap();
+    }
+    let cache = Cache::default();
+    cache.remember(&input, owner, 64 << 20).unwrap();
+    let tree = crate::lock(&cache.entries)[0]
+        .tree
+        .as_ref()
+        .unwrap()
+        .path()
+        .to_owned();
+    let output = repo(base, "output");
+    assert!(cache.restore(&output, &key(base, "a", &output)));
+    fs::write(output.join(PRODUCT), "local").unwrap();
+    assert_eq!(
+        tree.join("debug/incremental/crate/obj")
+            .metadata()
+            .unwrap()
+            .len(),
+        32 << 20
+    );
+    fs::write(tree.join("extra"), "not in inventory").unwrap();
+    let damaged = repo(base, "damaged");
+    assert!(!cache.restore(&damaged, &key(base, "a", &damaged)));
+    assert!(!damaged.join("target").exists());
+    assert!(!tree.exists());
 }

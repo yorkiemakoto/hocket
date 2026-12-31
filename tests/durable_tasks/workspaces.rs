@@ -1784,8 +1784,7 @@ test ! -f "$0.fail"
 }
 
 #[cfg(not(feature = "cgroup"))]
-#[tokio::test]
-async fn native_cargo_rebuilds_the_binary_in_the_new_checkout_with_warm_incremental_files() {
+fn native_cargo_build() -> Option<String> {
     // Use the ordinary command if installed on hocketd's clean PATH. CI's
     // rustup installation instead needs the toolchain bin directory in PATH.
     let command = if Path::new("/usr/bin/cargo").exists() && Path::new("/usr/bin/rustc").exists() {
@@ -1803,9 +1802,90 @@ async fn native_cargo_rebuilds_the_binary_in_the_new_checkout_with_warm_incremen
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "/.-_+".contains(c))
         {
-            return;
+            return None;
         }
         format!("env PATH={}:/usr/bin:/bin cargo build", bin.display())
+    };
+    Some(command)
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn native_cargo_rechecks_an_edited_library_after_a_warm_build() {
+    let Some(command) = native_cargo_build() else {
+        return;
+    };
+    let dir = fixture();
+    let root = dir.path();
+    let src = root.join("source");
+    fs::write(
+        src.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['app','leaf']\n",
+    )
+    .unwrap();
+    for (name, deps, content) in [
+        ("leaf", "", "pub const N:usize=1;"),
+        (
+            "app",
+            "[dependencies]\nleaf={path='../leaf'}",
+            "const _: [();1] = [();leaf::N];",
+        ),
+    ] {
+        fs::create_dir_all(src.join(name).join("src")).unwrap();
+        fs::write(
+            src.join(name).join("Cargo.toml"),
+            format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n{deps}\n"),
+        )
+        .unwrap();
+        fs::write(src.join(name).join("src/lib.rs"), content).unwrap();
+    }
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "two offline workspace libraries"]);
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (ws, mut rev) = d.create().await;
+    for (edit, expected) in [
+        ("", "completed"),
+        ("echo '// new dependent' >> app/src/lib.rs", "completed"),
+        // An old leaf fingerprint would incorrectly allow the final build.
+        ("echo 'pub const N:usize=2;' > leaf/src/lib.rs", "failed"),
+    ] {
+        if !edit.is_empty() {
+            let job = d
+                .job(
+                    &ws,
+                    &json!({"revision":rev,"commands":[edit],"save":true}),
+                    "",
+                )
+                .await;
+            rev = d.wait(&job, "completed").await["workspace"]["saved"]["revision"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            wait_for_build_cleanup(root).await;
+        }
+        let job = d
+            .job(&ws, &json!({"revision":rev,"commands":[command]}), "")
+            .await;
+        d.wait(&job, expected).await;
+        wait_for_build_cleanup(root).await;
+        if expected == "failed" {
+            let log = d
+                .get(&format!("/{job}/logs/stderr"))
+                .await
+                .text()
+                .await
+                .unwrap();
+            assert!(log.contains("E0308"), "{log}");
+        }
+    }
+    d.stop().await;
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn native_cargo_rebuilds_the_binary_in_the_new_checkout_with_warm_incremental_files() {
+    let Some(command) = native_cargo_build() else {
+        return;
     };
     let dir = fixture();
     let root = dir.path();
