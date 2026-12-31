@@ -108,6 +108,9 @@ impl From<HocketError> for ApiError {
             HocketError::NotCancellable { .. } => Self::conflict("not_cancellable", detail),
             HocketError::Conflict { .. } => Self::conflict("conflict", detail),
             HocketError::UnknownProvider(_) => Self::bad_request("unknown_provider", detail),
+            HocketError::RepositoryDenied => Self::new(
+                StatusCode::FORBIDDEN, "repository_denied", "Forbidden", detail,
+            ),
             HocketError::InvalidSpec(_) => Self::bad_request("invalid_spec", detail),
             HocketError::Policy(_) => Self::bad_request("policy_rejected", detail),
             HocketError::Unsupported(_) => Self::not_implemented("not_implemented", detail),

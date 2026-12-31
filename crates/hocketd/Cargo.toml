@@ -17,12 +17,13 @@ clap = { version = "4.5.61", features = ["derive"] }
 hocket-core.workspace = true
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
+subtle = "2.6"
 tokio = { version = "1.53.4", features = ["full"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 [dev-dependencies]
-nix = { version = "0.32.0", features = ["signal"] }
+nix = { version = "0.32.0", features = ["signal", "fs"] }
 reqwest = { version = "0.13.3", default-features = false, features = ["json"] }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 tempfile = "3.27.0"

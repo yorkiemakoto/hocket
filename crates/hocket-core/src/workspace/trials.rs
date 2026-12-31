@@ -127,7 +127,10 @@ impl TaskScheduler {
             check_name(name)?;
         }
         let (store, db) = self.workspace_store()?;
-        let snapshot = store.capture(repo)?;
+        if !repo.is_absolute() {
+            return Err(invalid("expected an absolute path to a Git checkout"));
+        }
+        let snapshot = store.capture(&self.resolve_repo(repo)?)?;
         let (source, commit) = snapshot.source()?;
         store.expire(db)?;
         let _guard = store.lifecycle.write().map_err(storage)?;
@@ -184,7 +187,7 @@ impl TaskScheduler {
         check_name(name)?;
         let (store, db) = self.workspace_store()?;
         let candidate = db.trial(id)?;
-        let snapshot = store.capture(&candidate.origin.repo)?;
+        let snapshot = store.capture(&self.resolve_repo(&candidate.origin.repo)?)?;
         let (_repo, commit) = snapshot.source()?;
         let target = MergeTarget {
             dir: snapshot.scratch.path(),

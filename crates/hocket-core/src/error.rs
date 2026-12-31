@@ -44,6 +44,9 @@ pub enum HocketError {
     /// Cleanup cannot prove ownership. Another backend must not try the path again.
     #[error("worktree error: {0}")]
     WorktreeOwnership(String),
+    /// The requested checkout or Git directory is outside the configured roots.
+    #[error("repository is outside the allowed roots")]
+    RepositoryDenied,
     /// The submitted task spec is invalid.
     #[error("invalid task spec: {0}")]
     InvalidSpec(String),

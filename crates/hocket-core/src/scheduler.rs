@@ -124,7 +124,7 @@ pub struct Backends {
     pub executor: Arc<dyn CommandExecutor>,
     /// Model client.
     pub llm: Arc<dyn LlmClient>,
-    /// Command policy, applied before execution.
+    /// Policy for host repository access and command execution.
     pub policy: Arc<dyn CommandPolicy>,
 }
 
@@ -446,10 +446,15 @@ impl TaskScheduler {
         }
         self.check_admission(spec)?;
         self.inner.config.prepare_roots()?;
+        let repo = self.resolve_repo(&spec.repo)?;
         self.inner
             .backends
             .worktree
-            .validate_source(&spec.repo, &spec.base_ref)
+            .validate_source(&repo, &spec.base_ref)
+    }
+
+    pub(crate) fn resolve_repo<'a>(&self, repo: &'a Path) -> Result<std::borrow::Cow<'a, Path>> {
+        self.inner.backends.policy.resolve_repo(repo)
     }
 
     /// Submit in the local trusted domain. Like submit(), call on a blocking
@@ -558,7 +563,7 @@ impl TaskScheduler {
 
     pub fn create_workspace(&self, repo: &Path, base_ref: &str) -> Result<Workspace> {
         let (store, db) = self.workspace_store()?;
-        store.create(db, repo, base_ref)
+        store.create(db, &self.resolve_repo(repo)?, base_ref)
     }
 
     /// Create a new workspace rooted at one retained revision, without a task.
@@ -1276,9 +1281,14 @@ impl TaskScheduler {
         let repo = spec.repo.clone();
         let base_ref = spec.base_ref.clone();
         let task_id = id.to_string();
-        tokio::task::spawn_blocking(move || backend.create_from_root(&repo, &base_ref, &task_id))
-            .await
-            .map_err(|err| HocketError::Worktree(format!("worktree task failed: {err}")))?
+        let policy = self.inner.backends.policy.clone();
+        tokio::task::spawn_blocking(move || {
+            // Re-resolve after queueing, including tasks restored from SQLite.
+            let repo = policy.resolve_repo(&repo)?;
+            backend.create_from_root(&repo, &base_ref, &task_id)
+        })
+        .await
+        .map_err(|err| HocketError::Worktree(format!("worktree task failed: {err}")))?
     }
 
     async fn remove_worktree(&self, path: &Path) -> Result<()> {

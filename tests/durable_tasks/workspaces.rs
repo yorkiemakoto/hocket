@@ -2,7 +2,7 @@ use super::*;
 
 const FLAGS: &[&str] = &["--workspaces-root", "spaces", "--io-slots", "1"];
 
-fn git(root: &Path, args: &[&str]) -> String {
+pub(super) fn git(root: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .args([
             "-c",
@@ -21,7 +21,7 @@ fn git(root: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().into()
 }
 
-fn fixture() -> tempfile::TempDir {
+pub(super) fn fixture() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     let src = root.path().join("source");
     fs::create_dir(&src).unwrap();
@@ -67,7 +67,7 @@ impl Daemon {
         }
     }
 
-    async fn create(&self) -> (String, String) {
+    pub(super) async fn create(&self) -> (String, String) {
         let ws = self
             .request(
                 "",
@@ -97,7 +97,7 @@ impl Daemon {
         )
     }
 
-    async fn job(&self, path: &str, body: &Value, key: &str) -> String {
+    pub(super) async fn job(&self, path: &str, body: &Value, key: &str) -> String {
         self.request(&format!("{path}/tasks"), Some(body), key, 202)
             .await["id"]
             .as_str()

@@ -120,7 +120,7 @@ fn check_repo_directory(repo: &Path) -> Result<()> {
     Ok(())
 }
 
-fn common_git_dir(git_dir: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn common_git_dir(git_dir: &Path) -> std::io::Result<PathBuf> {
     Ok(
         gix::discover::path::from_plain_file_relative_to_file(&git_dir.join("commondir"))
             .transpose()?

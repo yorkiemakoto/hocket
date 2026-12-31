@@ -16,6 +16,9 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 
+#[path = "durable_tasks/access.rs"]
+mod access;
+
 const WAIT: Duration = Duration::from_secs(15);
 
 #[path = "durable_tasks/workspaces.rs"]

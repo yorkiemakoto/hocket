@@ -5,6 +5,7 @@
 //! worktree plus its LLM stream lease. Every OS side effect is behind a trait
 //! so tests can inject in-memory, noop or gated doubles.
 
+pub mod access;
 mod database;
 mod durability;
 pub mod error;
