@@ -118,6 +118,44 @@ function bindScore(score) {
   });
 }
 
+const storage = document.querySelector('.storage-controls');
+if (storage) {
+  const data = JSON.parse(document.querySelector('#storage-data').textContent);
+  const table = document.querySelector('#compare .allocation');
+  const metric = storage.querySelector('select');
+  const notes = {
+    idle_mib: 'After verification and task cleanup, Git retains the checked-out files. Hocket retains saved revisions.',
+    create_s: 'Git checks out every copy. Hocket imports one base and forks it. The private task checkouts come later.',
+    batch_result_s: 'From the start of creation to the last test or build result, including edits and cleanup after editing.',
+    through_s: 'From creation through verification and any remaining task cleanup. All copies are still available.',
+    total_s: 'From creation through verification, cleanup and serial removal of all copies. Logs and caches may remain.',
+  };
+  function showBatches() {
+    const n = storage.querySelector('input:checked').value;
+    const key = metric.value;
+    const values = data[n][key];
+    const peak = Math.max(...values.flat());
+    const digits = key === 'idle_mib' ? 1 : 2;
+    const format = new Intl.NumberFormat('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+    const unit = key === 'idle_mib' ? 'MiB' : 'seconds';
+    table.caption.textContent = metric.selectedOptions[0].textContent + ' in ' + unit +
+      ' · ' + n + (n === '1' ? ' copy' : ' copies') + ' per side';
+    values.forEach((pair, i) => {
+      const cells = table.tBodies[0].rows[i].cells;
+      pair.forEach((value, side) => {
+        cells[1].children[side].style.width = 100 * value / peak + '%';
+        cells[2 + side].textContent = format.format(value);
+      });
+      const change = 100 * (pair[1] / pair[0] - 1);
+      cells[4].textContent = (change >= 0 ? '+' : '') + change.toFixed(1) + '%';
+    });
+    document.querySelector('#measure-note').textContent = notes[key];
+  }
+  storage.addEventListener('change', showBatches);
+  showBatches();
+  storage.hidden = false;
+}
+
 const slots = document.querySelector('.slot-demo');
 if (slots) {
   const cpu = slots.querySelector('#cpu');

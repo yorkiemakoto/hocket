@@ -29,6 +29,10 @@ The DSH plugin lets DeepSeek Harness try two fixes from one tracked snapshot. Ho
 
 ## Measurement sources
 
+- [Hocket workspaces vs. Git worktrees]({{base}}git-worktree/) compares VS Code, Kubernetes, Django and Tokio on one APFS Mac. After verification, 16 idle Hocket workspaces used less allocated space than 4 Git worktrees in each repository. With 32 copies per side, Hocket used 82.0–97.3% less idle space and 70.3–97.0% less with four checkouts open. Shared APFS blocks may count more than once. Concurrency was capped at four tasks.
+- [Storage method and limitations]({{docs}}comparison.md#workspace-storage) distinguishes time to results from removal. At 32 copies, Django took 44.1% longer to return results with Hocket. Only Tokio recorded compiler restores. One completed pair per repository and size, including a rerun after a VS Code interruption.
+- [Workspace storage and time data]({{base}}data/workspace-storage.csv) contains 40 completed batch summaries across 1, 4, 8, 16 and 32 copies per side.
+
 - [DSH parallel and adaptive trial]({{base}}dsh/#strategy) compares two strategies with DeepSeek Flash on 20 public issues, once per issue per mode, with selected excerpts, tests and scripted approvals.
 - [Flask #5010 merge replay]({{base}}workspaces/#flask) used a saved patch and a local edit with no model calls.
 - [64-session benchmark]({{base}}benchmarks/): single-host offline replay with scripted edits and independent tests. Each configuration ran once for a ten-second arrival window. The results do not establish sustained capacity.

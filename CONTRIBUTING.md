@@ -114,7 +114,7 @@ python3 site/build.py
 python3 -m http.server 8000 --bind 127.0.0.1 --directory _site
 ```
 
-Open [the local preview](http://127.0.0.1:8000/) and check the three pages at
+Open [the local preview](http://127.0.0.1:8000/) and check the affected pages at
 desktop and phone widths. Edit the HTML in `site/` and shared files under
 `site/assets/`. The Geist Latin variable font comes from
 [`@fontsource-variable/geist` 6.0.1](https://www.npmjs.com/package/@fontsource-variable/geist/v/6.0.1)
@@ -123,9 +123,12 @@ The roman and italic Libre Caslon Text faces come from
 [`@fontsource/libre-caslon-text` 6.0.0](https://www.npmjs.com/package/@fontsource/libre-caslon-text/v/6.0.0)
 under the [same license](site/assets/caslon-license.txt).
 
-Keep the benchmark text, [sources](docs/repair-sessions.md), timing CSVs and
+Keep the benchmark text, [replay](docs/repair-sessions.md) and
+[workspace](docs/comparison.md#workspace-storage) sources, timing CSVs and
 `site/llms.txt` aligned. The build reads the run summaries, checks links
 and writes HTML, structured data and a sitemap to the ignored `_site/`.
+After updating the workspace measurements, run `python3 site/storage.py`
+to regenerate the README chart and check the claims against the new CSV.
 The canonical project URL lives in `site/build.py`. Use GitHub Actions as
 the repository's Pages source. Only the generated site is uploaded.
 Each push to `main` starts a build. The deployment job checks the current
