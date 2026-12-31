@@ -1,0 +1,92 @@
+<div class="wrap subpage">
+  <div class="eyebrow">Benchmarks · Storage and time on one Mac</div>
+  <h1>Hocket workspaces <em>vs. Git worktrees</em></h1>
+  <p class="lead">In all four repositories, 16 idle Hocket workspaces took less space than 4 Git worktrees. How does that trade-off change when you need the files again?</p>
+  <div class="columns">
+    <aside aria-label="Worktree comparison">
+      <a href="#compare">Compare equal counts</a>
+      <a href="#active">Four active checkouts</a>
+      <a href="#latency">Time to results</a>
+      <a href="#choice">Which should I use?</a>
+      <a href="#method">Method and data</a>
+      <a href="{{root}}benchmarks/">Git latency under load {{icon:arrow}}</a>
+    </aside>
+    <div class="article">
+      <section id="compare">
+        <h2>Compare equal counts</h2>
+        <p>We edited and tested each copy, running up to four tasks at once. With 32 copies per side, Hocket used <strong>82.0–97.3% less idle space</strong>. With one copy, Git used less space in three repositories.</p>
+        <div class="storage-controls" hidden>
+          <fieldset>
+            <legend>Copies per side</legend>
+            <div>
+              <label><input type="radio" name="copies" value="1">1</label>
+              <label><input type="radio" name="copies" value="4">4</label>
+              <label><input type="radio" name="copies" value="8">8</label>
+              <label><input type="radio" name="copies" value="16">16</label>
+              <label><input type="radio" name="copies" value="32" checked>32</label>
+            </div>
+          </fieldset>
+          <label>Measure
+            <select id="metric">
+              <option value="idle_mib">Idle space</option>
+              <option value="create_s">Creation</option>
+              <option value="batch_result_s">Time to results</option>
+              <option value="through_s">Through task cleanup</option>
+              <option value="total_s">Including removal</option>
+            </select>
+          </label>
+        </div>
+        <div aria-live="polite" aria-atomic="true">{{storage_chart}}</div>
+        <p class="note" id="measure-note">After verification and task cleanup, Git retains the checked-out files. Hocket retains saved revisions.</p>
+        <p class="note">Change is relative to Git. Negative values mean Hocket used less space or time. All bars start at zero and use one scale per view. Space comes from <code>du -sk</code>. APFS can count shared blocks more than once, so these figures can’t predict physical disk space freed.</p>
+        <script type="application/json" id="storage-data">{{storage_data}}</script>
+      </section>
+      <section id="active">
+        <h2>What if four agents need files now?</h2>
+        <p>After the 32-copy run, we reopened four saved revisions for reading. Hocket now had to hold four complete checkouts. Git already had all 32 on disk.</p>
+        <div class="scroll" tabindex="0" role="region" aria-label="Space with four checkouts in use, in MiB">
+          <table>
+            <thead><tr><th scope="col">Repository</th><th scope="col">Git MiB</th><th scope="col">Hocket MiB</th><th scope="col">Reduction</th></tr></thead>
+            <tbody>{{active_rows}}</tbody>
+          </table>
+        </div>
+        <p class="note">This snapshot includes local caches, logs and metadata. Compilers were idle. Peak build space and 32 simultaneous agents were outside this test.</p>
+      </section>
+      <section id="latency">
+        <h2>When do you need the result?</h2>
+        <p>A Git worktree stays ready for your next edit. Hocket pays for a fresh checkout on each task. Consider the 32-copy Django run.</p>
+        <div class="scroll" tabindex="0" role="region" aria-label="Cumulative time for Django from batch creation">
+          <table>
+            <thead><tr><th scope="col">From creation until</th><th scope="col">Git</th><th scope="col">Hocket</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">All copies created</th><td>17.8 s</td><td>1.7 s</td></tr>
+              <tr><th scope="row">Last result back</th><td>23.3 s</td><td>33.6 s</td></tr>
+              <tr><th scope="row">Task cleanup complete</th><td>23.3 s</td><td>34.6 s</td></tr>
+              <tr><th scope="row">All copies removed</th><td>38.0 s</td><td>35.7 s</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>If you were waiting on tests, Hocket took <strong>10.3 seconds longer</strong>. Removing all 32 copies then took 1.1 seconds with Hocket and 14.7 with Git. That reversed the order at the last step.</p>
+        <p>Only Tokio returned results sooner with Hocket at this size. It recorded five <a href="{{docs}}workspaces.md#shared-build-cache">compiler cache restores</a> with ordinary <code>cargo build</code>. The other repositories recorded none.</p>
+      </section>
+      <section id="choice">
+        <h2>Which should I use?</h2>
+        <p><strong>Keep a Git worktree</strong> when you spend the day editing and rebuilding in the same directory. A previously built directory can already have everything the next command needs. At one copy, Git finished sooner through removal in all four tests.</p>
+        <p><strong>Use persistent workspaces</strong> when most attempts sit idle between checks. Import a base once, fork it for each attempt and record the revision you reviewed. You can inspect the diff without a checkout, then run a task against that exact revision.</p>
+        <p>Ordinary Hocket tasks use a fresh Git worktree by default. Enable persistent workspaces on a trusted host to try this workflow. Commands run with the daemon user’s privileges.</p>
+        <a href="{{root}}workspaces/#python">Try fork, merge and verification without a model key {{icon:arrow}}</a>
+      </section>
+      <section id="method">
+        <h2>Method and data</h2>
+        <p>One Apple M6 Mac with 32 GiB of RAM and APFS ran <a href="{{repo}}/pull/59">Hocket #59</a> against <code>git worktree add --detach</code>. Each side created a fresh batch in series. The client submitted matching edits, checked the patches and ran the same verification commands. We alternated which side ran first.</p>
+        <p>One completed pair at each of five sizes in four repositories yielded 244 matched edits and 488 checks or builds. The workload covered VS Code Strings, a Kubernetes Go package, Django text tests and a Tokio build. All nine tracked symlinks in Kubernetes and Django stayed in place.</p>
+        <p>On the first single-copy VS Code attempt, Hocket detected a process group still present after exit. Both sides reran unchanged. The figures exclude the interrupted pair, external measurements, daemon startup and shutdown. Host load and filesystem caches varied.</p>
+        <ul class="refs">
+          <li><a href="{{root}}data/workspace-storage.csv" download>Download all 40 completed batches · CSV</a></li>
+          <li><a href="{{docs}}comparison.md#workspace-storage">Check the source versions, commands and calculations {{icon:out}}</a></li>
+          <li><a href="{{docs}}workspaces.md#tracked-symbolic-links">Read the symlink and cache limits {{icon:out}}</a></li>
+        </ul>
+      </section>
+    </div>
+  </div>
+</div>

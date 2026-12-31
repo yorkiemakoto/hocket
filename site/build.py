@@ -9,6 +9,8 @@ from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 from xml.etree import ElementTree as ET
 
+import storage
+
 SITE = Path(__file__).resolve().parent
 ROOT = SITE.parent
 OUT = ROOT / "_site"
@@ -18,8 +20,8 @@ DOCS = REPO + "/blob/main/docs/"
 PAGES = {
     "": (
         "home", "Hocket — Single-host execution kernel for coding agents",
-        "Run trusted coding agents on one host. Share CPU and I/O slots, try two fixes in "
-        "DeepSeek Harness and use Workspace Merge to test a patch with your latest edits.",
+        "Run trusted coding agents on one host. Fork saved workspaces, test changes in private "
+        "checkouts and compare disk usage with Git worktrees across four repositories.",
     ),
     "docs/": (
         "docs", "Run your first coding agent task | Hocket documentation",
@@ -50,6 +52,11 @@ PAGES = {
         "benchmarks", "Git latency and backlog across 64 agent sessions | Hocket",
         "Compare Hocket and asyncio in a 64-session offline replay on one Mac. "
         "Explore Git p95 latency, backlog, CPU use, measured builds and downloadable timings.",
+    ),
+    "git-worktree/": (
+        "worktree", "Hocket workspaces vs. Git worktrees — Storage and timing",
+        "Compare disk usage and time to results for 1 to 32 Hocket workspaces and Git worktrees "
+        "on one Mac. Explore VS Code, Kubernetes, Django and Tokio, or download the CSV.",
     ),
 }
 DATA = ("repair-64.csv", "repair-sessions.csv")
@@ -166,6 +173,12 @@ def schema(page, title, description, url):
                      "runtimePlatform": ["Linux", "macOS"]})
     elif page in {"docs", "dsh", "workspaces", "examples", "operations"}:
         data.update({"@type": "TechArticle", "about": {"@type": "SoftwareSourceCode", "url": BASE, "name": "Hocket"}})
+    elif page == "worktree":
+        data.update({"@type": "Dataset", "citation": DOCS + "comparison.md#workspace-storage",
+                     "measurementTechnique": "du -sk on macOS APFS and elapsed batch times",
+                     "variableMeasured": ["Idle MiB", "Active MiB", "Time to results", "Time through removal"],
+                     "distribution": [{"@type": "DataDownload", "encodingFormat": "text/csv",
+                                       "contentUrl": BASE + "data/" + storage.CSV}]})
     else:
         data.update({"@type": "Dataset", "citation": DOCS + "repair-sessions.md", "distribution": [
             {"@type": "DataDownload", "encodingFormat": "text/csv", "contentUrl": BASE + "data/" + name}
@@ -219,7 +232,7 @@ def check(pages):
 
 def build():
     (OUT / "data").mkdir(parents=True, exist_ok=True)
-    for name in DATA:
+    for name in (*DATA, storage.CSV):
         shutil.copyfile(ROOT / "docs" / name, OUT / "data" / name)
     shutil.copytree(SITE / "assets", OUT / "assets", dirs_exist_ok=True, ignore=shutil.ignore_patterns(".*"))
     # Refresh references when assets change, even under a cached project URL.
@@ -229,7 +242,7 @@ def build():
         versions["assets/" + filename] = "assets/" + filename + "?v=" + digest[:10]
     pages = {}
     partials = dict(setup=render("setup.html"), diff=render("diff.html"),
-                    merge_demo=render("merge-demo.html"), **results())
+                    merge_demo=render("merge-demo.html"), **results(), **storage.results())
     for path, (name, title, description) in PAGES.items():
         root = "../" if path else "./"
         nav = []
@@ -237,6 +250,8 @@ def build():
                             ("workspaces/", "Workspaces"), ("examples/", "Examples"),
                             ("operations/", "Operations"), ("benchmarks/", "Benchmarks")]:
             active = ' aria-current="page"' if dest == path else ""
+            if name == "worktree" and dest == "benchmarks/":
+                active = ' aria-current="location"'
             nav.append(f'<a href="{root}{dest}"{active}>{label}</a>')
         content = render(name + ".html", **partials)
         url = BASE + path

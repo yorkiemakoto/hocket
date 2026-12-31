@@ -6,29 +6,35 @@
 [![Web SDK status on main](https://github.com/yorkiemakoto/hocket/actions/workflows/sdk-web.yml/badge.svg?branch=main)](https://github.com/yorkiemakoto/hocket/actions/workflows/sdk-web.yml)
 [![Apache License 2.0](https://img.shields.io/badge/license-Apache%202.0-23607e)](LICENSE)
 
-**Hocket runs tasks for trusted coding agents on one host.** A Rust daemon
-queues commands, limits concurrent work and keeps logs after cleanup.
-Each task gets a fresh Git worktree by default. Persistent workspaces keep
-saved revisions available for review and testing across restarts.
-They [share identical Git objects across commits](docs/workspaces.md#cross-commit-storage)
-and can [reuse Cargo build files](docs/workspaces.md#shared-build-cache)
-across forks, saved Rust edits and compatible commits. Keep running
-`cargo build` as usual. Each task writes to its own checkout.
-
-Keep editing while agents try two fixes. Use the [DeepSeek Harness (DSH)
-plugin](#deepseek-harness-plugin) in one conversation or [share a snapshot
-between Codex and DSH in Orca](docs/mcp-trials.md). Test the fix you choose
-with your latest changes before applying it.
+**Hocket runs tasks for trusted coding agents on one host.** Keep several
+fixes for review without keeping a full checkout for each one. The Rust
+daemon gives each task a private directory, limits concurrent work and
+keeps the logs after cleanup.
 
 [Website](https://yorkiemakoto.github.io/hocket/) · [Quickstart](#quickstart) · [DSH plugin](#deepseek-harness-plugin) · [Workspace Merge](#workspace-merge) · [Fork](#fork-a-reviewed-fix) · [Python](sdk/python/README.md) · [Web](sdk/web/README.md) · [HTTP API](docs/reference.md#http-api) · [CLI](docs/reference.md#cli) · [Benchmarks](#how-it-compares)
 
-- **Between tasks**, a saved revision holds no execution slots. Forking a
-  reviewed edit in the 13,244-file Go repository took **9.41 ms median**
-  on Linux ext4 (20 calls, before checkout). [Fork timings and storage](docs/workspaces.md#fork-cost-on-linux)
-- **Under load**, 64 simulated sessions completed **256 repairs** and
-  **25 short Git checks** in a 10-second Mac replay of the [#39 build](https://github.com/yorkiemakoto/hocket/pull/39).
-  Steady Git checks took **123 ms at p95** with six slot pairs.
-  [Workload and controls](#short-git-checks-under-load)
+## Hocket workspaces vs. Git worktrees
+
+**16 idle Hocket workspaces used less space than 4 Git worktrees** in
+each of four repositories on one Mac. A Git worktree keeps its files
+ready to edit. A [persistent workspace](docs/workspaces.md#try-it-locally)
+keeps a saved revision and checks out its files when a task needs them.
+
+![Idle MiB after verification, 4 Git worktrees vs 16 Hocket workspaces. VS Code 555.7 vs 213.5, Kubernetes 1,221.3 vs 491.7, Django 244.4 vs 225.9, Tokio 1,132.8 vs 230.1.](docs/images/workspace-storage.svg)
+
+At **32 copies on each side**, Hocket used **82.0–97.3% less** space
+at rest and **70.3–97.0% less** with four checkouts in use. These are
+`du -sk` readings on APFS. Shared blocks can count more than once.
+Checkout takes time again on each task. For Django, the final test result
+arrived in 33.6 seconds with Hocket and 23.3 seconds with Git.
+
+[Explore 1–32 workspaces](https://yorkiemakoto.github.io/hocket/git-worktree/) · [Compare timings](#workspace-storage-and-latency) · [Method and data](docs/comparison.md#workspace-storage)
+
+**Try it locally.** Ordinary tasks use a fresh Git worktree by default.
+To save and revisit edits, [run the workspace example](docs/workspaces.md#try-it-locally)
+without a model key. Or start two fixes in [DeepSeek Harness](#deepseek-harness-plugin)
+and [test one with your latest changes](#workspace-merge). You can also
+[share a snapshot between Codex and DSH in Orca](docs/mcp-trials.md).
 
 ## Quickstart
 
@@ -166,6 +172,14 @@ Use `child["id"]` and `child["head"]` for the next task. A fork shares the
 read-only Git base and keeps a private history. The next command gets its
 own checkout. Forks preserve files only, so your client keeps the conversation.
 
+Hocket [shares identical Git objects across commits](docs/workspaces.md#cross-commit-storage).
+Compatible builds can also [reuse verified compiler files](docs/workspaces.md#shared-build-cache).
+Keep running `cargo build` as usual. Each task writes to a private directory.
+
+Forking a reviewed edit in the 13,244-file Go repository took
+[9.41 ms median on Linux ext4](docs/workspaces.md#fork-cost-on-linux)
+over 20 calls, before checkout.
+
 [Run the complete example](docs/workspaces.md#try-it-locally) · [Choose a revision](docs/workspaces.md#fork-a-retained-revision) · [Merge a fork](docs/workspaces.md#merge-a-fork) · [Upgrade an existing store](docs/workspaces.md#upgrades-and-recovery)
 
 ## How it works
@@ -195,6 +209,25 @@ uses the daemon's built-in mock step to show the same slot handoff.
 
 ## How it compares
 
+### Workspace storage and latency
+
+Each side started fresh, made 32 distinct one-line edits and ran a check
+or build for each edit, up to four tasks at a time. Times start at creation.
+The last column includes cleanup and removal of all 32 workspaces.
+
+| Repository | Idle MiB, Git / Hocket | Results back, Git / Hocket | Including removal, Git / Hocket |
+| --- | ---: | ---: | ---: |
+| VS Code | 4,445.5 / 222.9 | 24.7 / 24.9 s | 41.7 / 30.4 s |
+| Kubernetes | 9,379.5 / 497.3 | 70.0 / 72.9 s | 126.3 / 88.8 s |
+| Django | 1,927.6 / 346.7 | 23.3 / 33.6 s | 38.0 / 35.7 s |
+| Tokio | 9,065.0 / 240.9 | 75.0 / 60.0 s | 80.3 / 60.6 s |
+
+Use **Results back** if you plan to keep working. Only Tokio
+returned results sooner with Hocket, with five compiler cache restores.
+All four batches took longer with Hocket at a count of one, including
+removal. [See the full comparison, retry and limits](docs/comparison.md#workspace-storage)
+or [download the 40 batch summaries](docs/workspace-storage.csv).
+
 ### Saving a fix across tasks
 
 Two sessions edited a small Python file in a full Go 1.23.4 checkout.
@@ -216,6 +249,8 @@ p95 fell 22.2% while disk sync p95 rose 47.1%.
 
 ### Short Git checks under load
 
+In a ten-second Mac replay, 64 simulated sessions completed **256 repairs**
+and **25 Git checks** with six slot pairs. Steady Git p95 was **123 ms**.
 Each simulated session tried to fix a small Python boundary error every
 2.5 seconds. A separate stream of short Git jobs used the same execution
 slots. Each task needs a CPU and an I/O slot together. With two pairs the

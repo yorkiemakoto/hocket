@@ -17,6 +17,7 @@
       <section id="inputs">
         <h2>Three inputs, one new workspace</h2>
         <p>A workspace keeps immutable file revisions between tasks without holding execution slots. A fork lets another trial start at a saved revision and change its own files independently.</p>
+        <p>Forks share the starting files. Hocket creates a private checkout for each task and can discard it after saving. <a href="{{root}}git-worktree/">Compare the space and time costs with Git worktrees</a> before choosing how many trials to keep.</p>
         <p>In DeepSeek Harness, <code>/hocket start</code> captures the common starting files. The trial changes <code>return used &lt;= limit</code> to reject a full queue. You change the project locally. Switch between two edits to see how a three-way merge combines the starting files, the trial and your current tracked files.</p>
         {{merge_demo}}
         <p>The result has its own ID. The diff compares it to your latest tracked files, so you can review just the changes the agent would bring back.</p>

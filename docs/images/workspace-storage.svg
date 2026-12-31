@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="830" height="312" viewBox="0 0 830 312"
+     role="img" aria-labelledby="title desc" font-family="Arial, sans-serif" font-size="20" fill="#211e19">
+  <title id="title">Idle space after verification, in MiB</title>
+  <desc id="desc">Four Git worktrees in black and sixteen Hocket workspaces in red. Each pair uses the same repository and all bars start at zero.</desc>
+  <rect width="830" height="312" fill="#faf7ef"/>
+  <path d="M22 51H808 M22 56H808 M22 297H808" stroke="#211e19"/>
+  <g font-weight="bold" font-size="18">
+    <text x="23" y="35">Idle space · MiB</text>
+    <path d="M321 29h28" stroke="#211e19" stroke-width="8"/>
+    <text x="361" y="35">4 Git worktrees</text>
+    <path d="M545 29h28" stroke="#bb361a" stroke-width="8"/>
+    <text x="585" y="35" fill="#bb361a">16 Hocket workspaces</text>
+  </g>
+  <path d="M169 57V297 M300 57V297 M431 57V297 M562 57V297 M693 57V297" stroke="#ded9cc"/>
+  <text x="23" y="93">VS Code</text>
+  <rect x="169" y="69" width="238.41" height="12" fill="#211e19"/>
+  <text x="417.41" y="81" fill="#211e19" font-size="18">555.7</text>
+  <rect x="169" y="91" width="91.58" height="12" fill="#bb361a"/>
+  <text x="270.58" y="103" fill="#bb361a" font-size="18">213.5</text>
+  <path d="M22 116H808" stroke="#d3cec0"/>
+  <text x="23" y="153">Kubernetes</text>
+  <rect x="169" y="129" width="524.00" height="12" fill="#211e19"/>
+  <text x="703.00" y="141" fill="#211e19" font-size="18">1,221.3</text>
+  <rect x="169" y="151" width="210.95" height="12" fill="#bb361a"/>
+  <text x="389.95" y="163" fill="#bb361a" font-size="18">491.7</text>
+  <path d="M22 176H808" stroke="#d3cec0"/>
+  <text x="23" y="213">Django</text>
+  <rect x="169" y="189" width="104.87" height="12" fill="#211e19"/>
+  <text x="283.87" y="201" fill="#211e19" font-size="18">244.4</text>
+  <rect x="169" y="211" width="96.93" height="12" fill="#bb361a"/>
+  <text x="275.93" y="223" fill="#bb361a" font-size="18">225.9</text>
+  <path d="M22 236H808" stroke="#d3cec0"/>
+  <text x="23" y="273">Tokio</text>
+  <rect x="169" y="249" width="486.03" height="12" fill="#211e19"/>
+  <text x="665.03" y="261" fill="#211e19" font-size="18">1,132.8</text>
+  <rect x="169" y="271" width="98.72" height="12" fill="#bb361a"/>
+  <text x="277.72" y="283" fill="#bb361a" font-size="18">230.1</text>
+</svg>

@@ -1,11 +1,120 @@
 # Comparison
 
-[Saved revisions](#saving-fixes-across-tasks) · [Concurrent repairs](#concurrent-repairs) · [Single-command startup](#measured-on-this-host) · [Waiting for a model](benchmarks.md#waiting-for-a-model)
+[Workspace storage](#workspace-storage) · [Saved revisions](#saving-fixes-across-tasks) · [Concurrent repairs](#concurrent-repairs) · [Single-command startup](#measured-on-this-host) · [Waiting for a model](benchmarks.md#waiting-for-a-model)
 
 Choose the trust boundary first. Hocket executes host commands with
 the daemon user's privileges. A separate checkout protects
 against accidental edits to another checkout, but a command can still
 access files and the network as that user.
+
+## Workspace storage
+
+How much space does it take to keep several fixes available for review?
+A linked Git worktree shares the object store with the source repository
+and keeps a full working directory. A Hocket workspace shares a read-only
+base and stores saved revisions. Each task gets a private checkout that
+Hocket removes after use. A later task pays to materialize the files again.
+
+In all four repositories, 16 idle Hocket workspaces used less space than
+four idle Git worktrees. The closest pair was Django at 225.9 vs 244.4 MiB.
+These are measured batch sizes. The comparison says nothing about how many
+agents can run at once.
+
+![Idle space in MiB after verification. Four Git worktrees vs sixteen Hocket workspaces. VS Code 555.7 vs 213.5, Kubernetes 1,221.3 vs 491.7, Django 244.4 vs 225.9, Tokio 1,132.8 vs 230.1.](images/workspace-storage.svg)
+
+### Equal numbers of workspaces
+
+Both sides started in fresh directories. Each cell shows **Git / Hocket**
+for the same repository and count. With one copy, Git took less space
+in three repositories and less time through removal in all four.
+At 4, 8, 16 and 32 copies, Hocket took less idle space in every pair.
+
+| 32 copies | Idle MiB | Four active MiB | Results back (s) | Temp cleanup done (s) | All removed (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| VS Code | 4,445.5 / 222.9 | 4,445.5 / 776.5 | 24.7 / 24.9 | 24.7 / 29.5 | 41.7 / 30.4 |
+| Kubernetes | 9,379.5 / 497.3 | 9,379.5 / 1,661.7 | 70.0 / 72.9 | 70.0 / 85.9 | 126.3 / 88.8 |
+| Django | 1,927.6 / 346.7 | 1,927.6 / 572.9 | 23.3 / 33.6 | 23.3 / 34.6 | 38.0 / 35.7 |
+| Tokio | 9,065.0 / 240.9 | 9,065.0 / 269.5 | 75.0 / 60.0 | 75.0 / 60.2 | 80.3 / 60.6 |
+
+- **Idle** includes retained revisions, logs, metadata and local build
+  outputs after verification and task cleanup. Git retains its worktrees.
+  **Four active** adds a separate probe holding four checkouts open for
+  reads. This snapshot cannot measure peak build space.
+- **Results back** starts at batch creation and ends when the final
+  verification returns. **Temp cleanup done** adds any remaining wait for
+  private checkouts to disappear and the daemon to acknowledge cleanup.
+  **All removed** then adds serial removal of all workspaces or worktrees.
+  Task history, output and tool caches may remain (see `remaining_mib`).
+- The intervals exclude external measurements, patch checks, the read
+  probe and daemon startup and shutdown. For a workflow that keeps its
+  worktrees, compare time to results. Django took **44.1% longer** with
+  Hocket before removal. Git then spent 14.7 s removing the trees while
+  Hocket spent 1.1 s deleting the workspaces.
+
+[Explore all five sizes](https://yorkiemakoto.github.io/hocket/git-worktree/) ·
+[40 completed batch summaries](workspace-storage.csv) ·
+[Try persistent workspaces locally](workspaces.md#try-it-locally)
+
+### Workload and limits
+
+One 12-core Apple M6 Mac with 32 GiB RAM, macOS 27, APFS and Git 2.54.0
+ran [fd618a4](https://github.com/yorkiemakoto/hocket/commit/fd618a499fffce1cf5f7baa39776c0308f3e7dd0)
+from [#59](https://github.com/yorkiemakoto/hocket/pull/59). It has the same
+file tree as [275c4af](https://github.com/yorkiemakoto/hocket/commit/275c4af67ee51cddb111f4d9cca40289f28db293).
+
+| Pinned source | File changed in every copy | Check per copy |
+| --- | --- | --- |
+| [VS Code 1.100.0](https://github.com/microsoft/vscode/tree/19e0f9e681ecb8e5c09d8784acaa601316ca4571) | `src/vs/base/common/strings.ts` | 45 Strings tests with Node 26.13.1, tsx and Mocha |
+| [Kubernetes v1.32.0](https://github.com/kubernetes/kubernetes/tree/70d3cc986aa8221cd1dfb1121852688902d3bf53) | `pkg/util/slice/slice.go` | Go 1.23.4, `go test -count=1 ./pkg/util/slice` |
+| [Django 4.2.20](https://github.com/django/django/tree/35c58a7924aa07e87e925f6eea978c278f143f36) | `django/utils/text.py` | 16 tests in `utils_tests.test_text` with Python 3.9 |
+| [Tokio 1.48.0](https://github.com/tokio-rs/tokio/tree/556820ff84030b37e74e11b86b7733f5795770ea) | `tokio/src/task/yield_now.rs` | Rust 1.100.0, offline `cargo build` without sccache |
+
+1. For each repository and size, alternate which side runs first. Create
+   all copies serially with `git worktree add --detach` or import the
+   commit once and fork the first Hocket workspace for each additional copy.
+2. Use up to four concurrent tasks. Add a distinct one-line declaration
+   to each copy. Save the Hocket edits, wait for cleanup and check the
+   patches. Run each check in the existing Git tree or a new checkout of
+   the saved Hocket revision. The 20 completed pairs covered 244 matched
+   edits and 488 checks or builds. No model calls or full test suites.
+3. Measure allocated file space with `du -sk`, converting KiB to MiB.
+   Include Git worktree administrative files or the Hocket store, database,
+   logs and caches. Exclude the common input clone, preinstalled tools,
+   external dependencies and measurement files. APFS may count shared
+   blocks more than once. These readings cannot predict physical bytes freed.
+
+Both sides preserved five tracked links in Kubernetes and four in Django.
+The edit tasks and extra read probes checked the link text and resolved
+targets 585 times per side. [Trees with links](workspaces.md#tracked-symbolic-links)
+skip Hocket compiler reuse. Tokio recorded five compiler restores at
+32 copies, reducing Cargo compilation events from 1,184 to 1,024.
+
+One completed pair per size and repository limits timing conclusions.
+Host load and filesystem caches varied. On the first single-copy VS Code
+attempt, Hocket still detected a process group after command exit and
+stopped verification. Both sides reran unchanged in fresh directories.
+The CSV excludes the interrupted pair and retry time. It contains batch
+summaries only. The driver and per-task logs are outside this repository.
+
+### Check the storage figures offline
+
+From the repository root, use Python 3 to calculate both comparisons.
+`G` means Git and `H` means Hocket. `batch_result_s`, `through_s` and
+`total_s` correspond to the three cumulative time columns above.
+
+```python
+import csv
+
+with open("docs/workspace-storage.csv", newline="") as f:
+    rows = list(csv.DictReader(f))
+data = {(r["repo"], int(r["n"]), r["arm"]): r for r in rows}
+assert len(data) == len(rows) == 40
+for repo in sorted({r["repo"] for r in rows}):
+    assert float(data[repo, 16, "H"]["idle_mib"]) < float(data[repo, 4, "G"]["idle_mib"])
+    for column in ("idle_mib", "active_mib", "batch_result_s", "total_s"):
+        git, hocket = (float(data[repo, 32, arm][column]) for arm in "GH")
+        print(repo, column, f"{git:.1f} / {hocket:.1f}", f"{hocket/git - 1:+.1%}")
+```
 
 ## Saving fixes across tasks
 

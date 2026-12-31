@@ -3,3 +3,4 @@
 
 # Generated GitHub Pages website
 /_site/
+/site/__pycache__/
