@@ -58,6 +58,11 @@ a byte-for-byte unchanged index.
 
 ## Connect the two clients in Orca
 
+When using [`--token-file`](reference.md#daemon-access), configure both MCP
+clients to send a bearer header through their private connection settings.
+Pass the same file path to `hocket --token-file PATH apply-trial` for local
+approval. Keep the token out of tool arguments and agent messages.
+
 On the same machine, configure each agent profile you use in Orca with
 the Streamable HTTP server `http://127.0.0.1:8787/mcp`. Use one registration
 per profile. For a local Codex CLI profile you can register it with

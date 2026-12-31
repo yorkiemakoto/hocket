@@ -2,7 +2,7 @@
 
 > Hocket is an Apache-2.0 Rust execution kernel for trusted coding agents on one host. It queues shell commands, prepares a separate Git worktree per task by default, schedules CPU and I/O slots, and keeps output logs after cleanup.
 
-The daemon runs commands as its user. Keep it on loopback with trusted clients and code. Hocket does not provide authentication, a sandbox or hard CPU and memory limits. Clients own agent sessions and real model calls. The daemon's optional model step is a mock wait.
+The daemon runs commands as its user. Keep it on loopback with trusted clients and code. Optional controls include bearer authentication, repository roots and per-command resource limits. Hocket does not sandbox commands. Clients own agent sessions and real model calls. The daemon's optional model step is a mock wait.
 
 ## DeepSeek Harness and persistent workspaces
 

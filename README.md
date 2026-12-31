@@ -29,8 +29,9 @@ with your latest changes before applying it.
 ## Quickstart
 
 > **Keep `hocketd` on loopback in one trust domain.** Anyone with access
-> can run commands as the daemon user. There is no authentication, sandbox
-> or enforced CPU or memory limit. See [operating limits](docs/limitations.md).
+> can run commands as the daemon user. Enable [bearer authentication,
+> repository restrictions and command limits](docs/reference.md#daemon-access)
+> as needed. They are optional and provide [no sandbox](docs/limitations.md).
 
 To run two tasks with one CPU slot and one I/O slot on Linux or macOS,
 you need stable Rust with Cargo, a C compiler for bundled SQLite, Git, curl

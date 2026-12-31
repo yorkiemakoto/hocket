@@ -83,7 +83,7 @@
         <p>By default, success and cancellation remove the checkout under <code>.hocket/worktrees/</code>. Save a patch before exit or request <code>--keep-worktree</code> and arrange cleanup yourself. Check failed tasks for leftover directories.</p>
         <p><a href="{{root}}workspaces/">Persistent workspaces</a> retain saved revisions after checkout cleanup. Monitor disk space and <a href="{{docs}}workspaces.md#storage-limits">workspace quotas</a>. A DSH merge needs space for a temporary snapshot and a new trial. <a href="{{root}}dsh/#cleanup">Dropping a trial</a> leaves task records and logs in place.</p>
         <p>Look under <code>.hocket/outputs/&lt;id&gt;/</code> for <code>stdout.log</code>, <code>stderr.log</code>, the task’s <code>home/</code> and, after a successful mock step, <code>llm.txt</code>. Keep these files private. Command strings appear in logs and task records.</p>
-        <p>Only run trusted code on loopback. Anyone with access can submit commands as the daemon user. Worktrees separate edits but provide no sandbox, authentication or hard resource limits.</p>
+        <p>Only run trusted code on loopback. Anyone with access can submit commands as the daemon user. Worktrees separate edits. See <a href="{{docs}}reference.md#daemon-access">daemon access</a> for optional bearer authentication, repository roots and command limits. Commands still have the daemon user’s permissions.</p>
       </section>
       <section id="retries">
         <h2>Recover a lost response</h2>
