@@ -229,6 +229,8 @@ async fn snapshots_never_disagree_with_the_lease_summary() {
     collector.abort();
     let snapshots = seen.lock().expect("lock").clone();
     let mut saw_suspended = false;
+    let mut resumed = false;
+    let mut teardown = false;
     for task in &snapshots {
         let leases = &task.leases;
         match task.state {
@@ -237,17 +239,24 @@ async fn snapshots_never_disagree_with_the_lease_summary() {
                 LeaseSummary::default(),
                 "a queued task holds nothing: {task:?}"
             ),
-            TaskState::Provisioning | TaskState::Running => assert!(
-                leases.cpu && leases.io,
-                "{} must hold its compute slots: {task:?}",
-                task.state
-            ),
+            TaskState::Provisioning | TaskState::Running => {
+                if task.id == first && resumed {
+                    assert!(!teardown);
+                    assert_eq!(*leases, LeaseSummary::default(), "teardown");
+                    teardown = true;
+                } else {
+                    assert!(leases.cpu && leases.io, "compute required: {task:?}");
+                    if task.id == first && task.state == TaskState::Running && saw_suspended {
+                        resumed = true;
+                    }
+                }
+            }
             TaskState::SuspendedLlm | TaskState::SuspendedTool => {
                 assert!(
                     !leases.cpu && !leases.io,
                     "a suspended task must not hold compute: {task:?}"
                 );
-                saw_suspended = true;
+                saw_suspended |= task.id == first;
             }
             TaskState::Completed | TaskState::Failed | TaskState::Cancelled => assert_eq!(
                 *leases,

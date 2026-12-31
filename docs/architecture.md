@@ -20,8 +20,9 @@ holds command logs and, if the model step runs successfully, `llm.txt`.*
    For a new submission the scheduler validates the spec, any active provider
    and the storage roots. Git backends verify the repository and resolve
    `base_ref` on a blocking thread outside the scheduler and retry locks.
-   The scheduler checks the key and shutdown flag again before committing
-   `Admitted` and adding the task to the queue.
+   A matching retry returns its original ID. The scheduler serializes new
+   submissions, checks [capacity](reference.md#task-limits-and-retention)
+   and the shutdown flag, then commits `Admitted` before queueing.
 2. **Dispatch.** Queued tasks hold no slots. The first task in line needs
    one CPU and one I/O slot. The scheduler removes it from the queue and
    registers its worker under one lock so cancellation can find it.
@@ -42,10 +43,12 @@ holds command logs and, if the model step runs successfully, `llm.txt`.*
    The daemon uses a mock client for every provider name.
 6. **Finish.** Success removes the worktree unless `keep_worktree` is set.
    A command or model failure leaves it for inspection. Cancellation can
-   come from the API, shutdown or the task deadline. The worker releases
-   its leases before publishing the terminal state.
+   come from the API, shutdown or the task deadline. Ordinary workers
+   release compute and stream leases before waiting for one of two
+   cleanup permits. The worker publishes the terminal state after
+   removal so a cleanup failure stays visible to the caller.
 
-![A releases its CPU and I/O slots, B uses them and finishes during A's model wait, then A takes both slots again for cleanup.](images/slot-reuse.svg)
+![A releases its CPU and I/O slots, B uses them and finishes during A's model wait, then A takes both slots again to resume.](images/slot-reuse.svg)
 
 *Illustration with one CPU slot and one I/O slot. B can finish before A.
 The bars show ordering only. [Measure the effect](benchmarks.md#waiting-for-a-model)
@@ -182,6 +185,19 @@ Hocket leaves these and inconsistent checkouts for manual inspection and
 cleanup. These checks cannot prevent an external process from changing files
 between verification and deletion.
 
+With [task retention](reference.md#task-limits-and-retention) enabled,
+output directories get the same ownership checks as plain checkouts.
+A single sweep skips workers still finishing a workspace save or removal.
+For a missing Git checkout with a remaining reservation it checks the
+backlink, both markers and the registration lock before pruning that one
+entry. It never runs a repository-wide prune.
+
+The sweep removes artifacts before deleting journal rows and retry keys.
+A crash can leave a task record with partial or missing files. Restart
+retries collection. A failed identity check leaves the record available
+for inspection. Untracked directories and interrupted commands require
+manual reconciliation.
+
 ## Command execution
 
 The scheduler passes the task id to the executor as the isolation scope.
@@ -224,7 +240,8 @@ Several snapshots can have the same `suspended_llm` state.
 | Waiting in the provider FIFO | Released | Waiting |
 | Simulated delay and client call | Released | One |
 | Writing `llm.txt` | Released | Released |
-| Back in `running` for cleanup | One each | Released |
+| Resume in `running` | One each | Released |
+| Ordinary checkout teardown | Released | Released |
 
 The scheduler applies `llm_wait_ms` before `LlmClient::complete`. Only
 the call is subject to `--llm-timeout-ms`. On expiry the scheduler drops

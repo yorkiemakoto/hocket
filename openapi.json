@@ -70,7 +70,7 @@
       },
       "post": {
         "summary": "Submit a task",
-        "description": "Checks required fields, the active LLM provider and, for Git backends, the repository root and commit before queueing. Rejected submissions do not consume an idempotency key. Returns 202 Accepted with a Location header. Retry keys last for the daemon process by default or the database lifetime in durable mode. Replaying the same Idempotency-Key with the same body returns the original task id and state; reusing it with a different body returns 409.",
+        "description": "Checks required fields, the active LLM provider and, for Git backends, the repository root and commit before queueing. Rejected submissions do not consume an idempotency key. Returns 202 Accepted with a Location header. Retry keys last for the daemon process by default or the database lifetime in durable mode. Task retention can shorten this window. Once the result expires, reusing its key can start a new task. Replaying the same Idempotency-Key with the same body returns the original task id and state; reusing it with a different body returns 409.",
         "operationId": "createTask",
         "parameters": [
           {
@@ -152,6 +152,9 @@
               }
             }
           },
+          "429": {
+            "$ref": "#/components/responses/TaskLimit"
+          },
           "500": {
             "description": "Internal error during submission.",
             "content": {
@@ -163,7 +166,7 @@
             }
           },
           "503": {
-            "description": "The scheduler has stopped accepting new tasks or could not commit a submission.",
+            "description": "Disk space is low or unavailable, admission is closed, or the task journal could not commit. Check the problem code before retrying.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -847,6 +850,9 @@
           "415": {
             "$ref": "#/components/responses/WorkspaceError"
           },
+          "429": {
+            "$ref": "#/components/responses/TaskLimit"
+          },
           "500": {
             "$ref": "#/components/responses/WorkspaceError"
           },
@@ -854,7 +860,14 @@
             "$ref": "#/components/responses/WorkspaceError"
           },
           "503": {
-            "$ref": "#/components/responses/WorkspaceError"
+            "description": "Disk space is low or unavailable, admission is closed, or the task journal could not commit. Check the problem code before retrying.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "507": {
             "$ref": "#/components/responses/WorkspaceError"
@@ -930,6 +943,16 @@
       },
       "WorkspaceError": {
         "description": "Problem details. Workspace operations require a configured durable workspace root.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/ProblemDetails"
+            }
+          }
+        }
+      },
+      "TaskLimit": {
+        "description": "The unfinished task or retained record limit was reached. A rejected submission consumes no retry key. Back off before trying again.",
         "content": {
           "application/problem+json": {
             "schema": {

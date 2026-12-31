@@ -170,16 +170,19 @@ own checkout. Forks preserve files only, so your client keeps the conversation.
 *One daemon owns the scheduler. [Follow a task](docs/architecture.md)
 from admission to cleanup.*
 
-A running task holds one CPU slot and one I/O slot. A command that calls
+A command holds one CPU slot and one I/O slot. A command that calls
 a model holds both while it waits. To let other tasks run, split the work
 into two submissions and wait for the model in your client. The quickstart
 uses the daemon's built-in mock step to show the same slot handoff.
 
-![A releases its CPU and I/O slots for a mock wait. B runs and finishes before A takes the slots back for cleanup.](docs/images/slot-reuse.svg)
+![A releases its CPU and I/O slots for a mock wait. B runs and finishes before A takes the slots back to resume.](docs/images/slot-reuse.svg)
 
 - **Commands** start with a [minimal environment](docs/reference.md#command-environment)
   and a task-local `HOME`. Keep [worktrees and outputs](docs/reference.md#task-files)
   in separate directories.
+- **Overload** returns `429` at 4,096 unfinished tasks by default.
+  [Set admission, disk and retention limits](docs/reference.md#task-limits-and-retention)
+  for your host. Ordinary tasks release both slots before deleting their checkout.
 - **Restarts** discard in-memory history and retry keys by default.
   [`--database`](docs/reference.md#durable-tasks) retains them in SQLite.
   After a crash, Hocket requeues only unstarted tasks whose deadlines have

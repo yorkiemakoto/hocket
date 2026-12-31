@@ -155,7 +155,9 @@ impl Reservation {
         self.verify(admin, checkout)
     }
 
-    pub fn verify(&self, admin: &Path, checkout: &Handle) -> Result<()> {
+    // Once a checkout has gone, only an exact marker pair can authorize
+    // pruning the stale registration. Never accept two empty markers.
+    pub fn paired_token(&self, admin: &Path) -> Result<Vec<u8>> {
         let token = fs::read(&self.state).map_err(|err| {
             HocketError::WorktreeOwnership(format!(
                 "cannot verify ownership of {}: {err}",
@@ -163,7 +165,8 @@ impl Reservation {
             ))
         })?;
         let owner = admin.join(OWNER);
-        if !owner.symlink_metadata().is_ok_and(|m| m.is_file())
+        if token.len() < 32
+            || !owner.symlink_metadata().is_ok_and(|m| m.is_file())
             || !fs::read(owner).is_ok_and(|bytes| bytes == token)
         {
             return Err(HocketError::WorktreeOwnership(format!(
@@ -171,6 +174,11 @@ impl Reservation {
                 self.path.display()
             )));
         }
+        Ok(token)
+    }
+
+    pub fn verify(&self, admin: &Path, checkout: &Handle) -> Result<()> {
+        let token = self.paired_token(admin)?;
         if !directory_id(checkout).is_ok_and(|id| token.get(16..) == Some(id.as_slice())) {
             return Err(HocketError::WorktreeOwnership(format!(
                 "{} has missing or mismatched directory identity, preserving checkout",

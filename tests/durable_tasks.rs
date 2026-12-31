@@ -18,6 +18,8 @@ use tokio::time::{sleep, timeout};
 
 const WAIT: Duration = Duration::from_secs(15);
 
+#[path = "durable_tasks/limits.rs"]
+mod limits;
 #[path = "durable_tasks/workspaces.rs"]
 mod workspaces;
 
@@ -34,6 +36,9 @@ fn spawn(root: &Path, task_timeout_ms: Option<u64>) -> Child {
 fn spawn_args(root: &Path, task_timeout_ms: Option<u64>, extra: &[&str]) -> Child {
     let mut command = Command::new(env!("CARGO_BIN_EXE_hocketd"));
     command.args(extra);
+    if !extra.contains(&"--worktree-backend") {
+        command.args(["--worktree-backend", "plain"]);
+    }
     if let Some(ms) = task_timeout_ms {
         command.arg("--task-timeout-ms").arg(ms.to_string());
     }
@@ -43,8 +48,6 @@ fn spawn_args(root: &Path, task_timeout_ms: Option<u64>, extra: &[&str]) -> Chil
             "127.0.0.1:0",
             "--database",
             "tasks.db",
-            "--worktree-backend",
-            "plain",
             "--cpu-slots",
             "1",
             "--enable-mcp",
@@ -168,7 +171,11 @@ impl Daemon {
         .unwrap()
     }
 
-    async fn mcp(&self, mut spec: Value, key: &str) -> Value {
+    async fn mcp(&self, spec: Value, key: &str) -> Value {
+        self.mcp_submit(spec, key, false).await
+    }
+
+    async fn mcp_submit(&self, mut spec: Value, key: &str, error: bool) -> Value {
         spec["idempotency_key"] = json!(key);
         let reply: Value = self
             .client
@@ -181,7 +188,7 @@ impl Daemon {
             .json()
             .await
             .unwrap();
-        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        assert_eq!(reply["result"]["isError"], error, "{reply}");
         serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
     }
 }

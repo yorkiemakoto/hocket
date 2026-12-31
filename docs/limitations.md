@@ -63,7 +63,9 @@ retained workspaces.
   Restrict access to both and to the database. Monitor available space.
 - **Output capture is capped** at 1 MiB per stream per command. Longer
   output is truncated and flagged in `CommandResult::output_truncated`.
-- **No automatic reaper.** Command failures leave the worktree for inspection.
+- **Retention is opt-in.** Command failures leave the worktree for inspection
+  until [configured expiry](reference.md#task-limits-and-retention). Kept and
+  uncertain tasks need manual review.
 - **Cleanup discards uncommitted changes.** Success and cancellation remove
   the checkout unless `keep_worktree` is true. Logs remain under
   the [output root](reference.md#daemon-flags).
@@ -72,9 +74,10 @@ retained workspaces.
   the worktree. A branch can move in the meantime, and a repository or ref
   that disappears can still fail the task. Use a commit ID for a fixed revision.
 - **Durability is opt-in.** [SQLite storage](reference.md#durable-tasks)
-  retains all records on disk and loads the entire history into memory.
-  There is no queue bound, disk budget or automatic expiration. Startup cost
-  grows with history. Cumulative metric counters reset on restart.
+  loads retained records into memory at startup. Use `--max-tasks` to
+  bound history and `--max-in-flight` for unfinished work. SQLite may
+  reuse freed pages without shrinking its file. Log and free-space limits
+  cannot constrain arbitrary command writes. Cumulative counters reset on restart.
 - **External effects can outlive the daemon.** A crash can leave orphaned
   commands or worktrees. Interrupted work needs manual reconciliation.
   Exactly-once external effects, log durability and event replay are outside
@@ -88,7 +91,6 @@ These ideas are uncommitted and have no release dates.
 2. Add cgroup v2 limits and namespaces behind `IsolationBackend`.
 3. A `prompt` field on `TaskSpec` and a real `LlmClient` behind `http-llm`.
 4. `SuspendedTool` with a working `resume`, for tool approvals and human input.
-5. Bound admission and add retention controls for task history, keys and outputs.
-6. A `CommandPolicy` backed by a real shell parser.
+5. A `CommandPolicy` backed by a real shell parser.
 
 Back to the [README](../README.md).
