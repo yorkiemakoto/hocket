@@ -2139,10 +2139,11 @@ test ! -f "$0.fail"
             .find(|p| p.is_file())
     };
     let source = prepared("limit");
-    let target = prepared("debug/incremental/lib/state");
+    // Do not copy the whole compiler tree on a build without an edit.
+    assert!(prepared("debug/incremental/lib/state").is_none());
     // Coarse timestamp filesystems can decline speculative preparation.
     if cfg!(target_os = "macos") {
-        assert!(source.is_some() && target.is_some());
+        assert!(source.is_some());
     }
     let edit = "test ! -e .git/left-over && test ! -e untracked && test ! -e target && grep -qx broken limit && echo private > limit";
     let sibling = d
@@ -2166,7 +2167,21 @@ test ! -f "$0.fail"
         )
         .await;
     d.wait(&saved, "completed").await;
+    // Staging may finish after the edit result. Its cleanup joins the
+    // preparation before retiring the task and publishing a candidate.
+    timeout(WAIT, async {
+        while root.join(".hocket/worktrees").join(&saved).exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    wait_for_build_cleanup(root).await;
     assert!(prepared("limit").is_none());
+    let target = prepared("debug/incremental/lib/state");
+    if cfg!(target_os = "macos") {
+        assert!(target.is_some());
+    }
     if let Some(path) = target {
         fs::write(path, "tampered\n").unwrap();
     }

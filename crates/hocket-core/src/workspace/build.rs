@@ -3,7 +3,7 @@
 //! Keep the policy for *which* files a compiler can validate separate from
 //! the content store. Never substitute a task result or a final executable.
 mod cargo;
-mod hot;
+pub(super) mod hot;
 use super::objects::{cas, Files, Stamp};
 use super::{cow, fs, File, OpenOptionsExt, Path, PathBuf, PermissionsExt};
 use sha2::{Digest, Sha256};
@@ -149,7 +149,6 @@ struct Entry {
     products: Vec<Product>,
     // Keep the sealed files at their relative paths for an APFS tree clone.
     tree: Option<tempfile::TempDir>,
-    template: Option<hot::Inventory>,
     hot: Mutex<hot::Pool>,
     bytes: u64,
 }
@@ -408,12 +407,6 @@ impl Cache {
                 modified: meta.modified()?,
             });
         }
-        // Every file was hashed above before sealing. Trust that check
-        // across an atomic directory clone only while the entire source
-        // inventory (including the directories) still matches.
-        let template = tree
-            .as_ref()
-            .and_then(|dir| hot::Inventory::capture(dir.path(), products.len(), bytes, true).ok());
         let mut entries = crate::lock(&self.entries);
         while entries.len() >= MAX_RECIPES
             || entries.iter().map(|e| e.charge()).sum::<u64>() + bytes > limit
@@ -426,7 +419,6 @@ impl Cache {
             slot: repo.parent().expect("workspace task root").to_owned(),
             ready: AtomicBool::new(false),
             hot: Mutex::default(),
-            template,
             key,
             products,
             tree,
@@ -603,22 +595,14 @@ impl Entry {
             .filter(|p| !cargo::member(&p.name).is_some_and(|name| changed.contains(name)))
             .collect();
         let staged = temp.path().join("payload");
-        let mut intact = false;
         let cloned = if let Some(tree) = self
             .tree
             .as_ref()
             .filter(|_| files.len() == self.products.len())
         {
-            let unchanged = || {
-                self.template
-                    .as_ref()
-                    .is_some_and(|t| t.matches(tree.path(), true))
-            };
-            let verified = unchanged();
             let cloned = cow::clone_into(tree.path(), &staged)?;
             if cloned {
                 check_tree(&staged, &files)?;
-                intact = verified && unchanged();
             } else if staged.try_exists()? {
                 // A failed directory clone can leave a partial copy.
                 fs::remove_dir_all(&staged)?;
@@ -640,20 +624,17 @@ impl Entry {
                     fs::create_dir_all(parent)?;
                     last = parent.to_owned();
                 }
-                product.install(&dst, cloned, intact)?;
+                product.install(&dst, cloned)?;
             }
             Ok(())
         })?;
-        if intact {
-            tracing::debug!(target: "hocket::timing", "workspace hot target cloned");
-        }
         Ok((temp, files.len(), files.iter().map(|f| f.len).sum()))
     }
 }
 
 // A recursive clone could also pick up files outside the manifest.
 // Check the complete directory topology before opening any child. Each
-// expected file is then independently opened before publication.
+// expected file is then independently opened and hashed before publication.
 fn check_tree(root: &Path, files: &[&Product]) -> io::Result<()> {
     let invalid = || io::Error::other("unexpected build cache entry");
     if !root.symlink_metadata()?.is_dir() {
@@ -687,7 +668,7 @@ fn check_tree(root: &Path, files: &[&Product]) -> io::Result<()> {
 }
 
 impl Product {
-    fn install(&self, dst: &Path, cloned: bool, intact: bool) -> io::Result<()> {
+    fn install(&self, dst: &Path, cloned: bool) -> io::Result<()> {
         let input = if cloned {
             None
         } else {
@@ -702,13 +683,6 @@ impl Product {
             let meta = file.metadata()?;
             if meta.len() != self.len || meta.nlink() != 1 {
                 return Err(io::Error::other("invalid private cache copy"));
-            }
-            if intact {
-                file.set_permissions(fs::Permissions::from_mode(self.mode))?;
-                if meta.modified()? != self.modified {
-                    file.set_modified(self.modified)?;
-                }
-                return Ok(());
             }
             (transfer(&mut file, io::sink(), self.len)?, file)
         } else {

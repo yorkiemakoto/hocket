@@ -13,7 +13,8 @@ use objects::Baseline;
 pub(crate) struct CheckoutState {
     pub baseline: Option<Baseline>,
     pub build: Option<build::Key>,
-    pub warming: Option<tokio::task::JoinHandle<()>>,
+    pub hint: Option<build::hot::Hint>,
+    pub warming: Option<tokio::task::JoinHandle<Option<build::hot::Candidate>>>,
 }
 
 use std::collections::BTreeMap;
@@ -560,6 +561,11 @@ impl Store {
             .as_deref()
             .filter(|_| input.include_new.is_empty())
             .and_then(|base| self.builds.key(base, &tree, commands, &plan.files));
+        let hint = if input.save && key.is_none() && input.include_new.is_empty() {
+            self.builds.predict(&input.id, &tree)
+        } else {
+            None
+        };
         let slot = key.as_ref().and_then(|key| self.builds.claim(key));
         let reused = slot.as_ref().and_then(|path| {
             let name = path.file_name()?.to_str()?;
@@ -612,6 +618,7 @@ impl Store {
                     CheckoutState {
                         baseline: ready.baseline,
                         build,
+                        hint,
                         warming: None,
                     },
                 ))

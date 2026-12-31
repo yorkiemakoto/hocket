@@ -26,22 +26,14 @@ struct Source {
 // or an in-place write invalidates the whole copy.
 struct Sealed {
     temp: TempDir,
-    inventory: Inventory,
-}
-
-// The read-only compiler store can contain CAS links. Only single-link
-// private files may be moved into an actual checkout.
-#[derive(PartialEq, Eq)]
-pub(super) struct Inventory {
     stamps: HashMap<PathBuf, Stamp>,
     bytes: u64,
-    files: usize,
 }
 
-impl Inventory {
-    fn scan(root: &Path, shared: bool) -> io::Result<Self> {
+impl Sealed {
+    fn scan(temp: &TempDir) -> io::Result<(HashMap<PathBuf, Stamp>, u64, usize)> {
         let mut stamps = HashMap::new();
-        let mut pending = vec![root.to_owned()];
+        let mut pending = vec![temp.path().join("payload")];
         let mut bytes = 0u64;
         let mut files = 0;
         let mut names = 0;
@@ -56,13 +48,7 @@ impl Inventory {
                     }
                     pending.push(child);
                 }
-            } else if meta.is_file()
-                && (if shared {
-                    meta.mode() & 0o777 == 0o400
-                } else {
-                    meta.nlink() == 1
-                })
-            {
+            } else if meta.is_file() && meta.nlink() == 1 {
                 files += 1;
                 bytes = bytes.saturating_add(meta.len());
             } else {
@@ -70,40 +56,25 @@ impl Inventory {
             }
             stamps.insert(path, Stamp::new(&meta));
         }
+        Ok((stamps, bytes, files))
+    }
+
+    fn seal(temp: TempDir, count: usize, size: u64) -> io::Result<Self> {
+        let (stamps, bytes, files) = Self::scan(&temp)?;
+        let fence = File::create_new(temp.path().join("fence"))?.metadata()?;
+        if count != files || size != bytes || !stamps.values().all(|s| s.before(&fence)) {
+            return Err(io::Error::other("uncertain private checkout"));
+        }
         Ok(Self {
+            temp,
             stamps,
             bytes,
-            files,
         })
     }
 
-    pub(super) fn capture(root: &Path, count: usize, size: u64, shared: bool) -> io::Result<Self> {
-        let inventory = Self::scan(root, shared)?;
-        let fence = tempfile::tempfile_in(root.parent().expect("cache directory"))?.metadata()?;
-        if count != inventory.files
-            || size != inventory.bytes
-            || !inventory.stamps.values().all(|s| s.before(&fence))
-        {
-            return Err(io::Error::other("uncertain private checkout"));
-        }
-        Ok(inventory)
-    }
-
-    pub(super) fn matches(&self, root: &Path, shared: bool) -> bool {
-        Self::scan(root, shared).is_ok_and(|snapshot| &snapshot == self)
-    }
-}
-
-impl Sealed {
-    fn seal(temp: TempDir, count: usize, size: u64) -> io::Result<Self> {
-        let inventory = Inventory::capture(&temp.path().join("payload"), count, size, false)?;
-        Ok(Self { temp, inventory })
-    }
-
     fn take(self) -> Option<TempDir> {
-        self.inventory
-            .matches(&self.temp.path().join("payload"), false)
-            .then_some(self.temp)
+        let (current, ..) = Self::scan(&self.temp).ok()?;
+        (current == self.stamps).then_some(self.temp)
     }
 }
 
@@ -111,12 +82,8 @@ impl Entry {
     pub(super) fn charge(&self) -> u64 {
         let hot = crate::lock(&self.hot);
         self.bytes
-            + hot.target.as_ref().map_or(0, |t| t.inventory.bytes)
-            + hot
-                .sources
-                .iter()
-                .map(|s| s.copy.inventory.bytes)
-                .sum::<u64>()
+            + hot.target.as_ref().map_or(0, |t| t.bytes)
+            + hot.sources.iter().map(|s| s.copy.bytes).sum::<u64>()
     }
 
     pub(super) fn take_target(&self, key: &Key) -> Option<TempDir> {
@@ -134,7 +101,23 @@ impl Entry {
     }
 }
 
+// A clean source for the exact workspace and tree predicts the next
+// build. Do not pin an entry across an edit or revive an evicted cache.
+pub(crate) struct Hint(std::sync::Weak<Entry>);
+pub(crate) struct Candidate(Hint, Sealed);
+
 impl Cache {
+    pub(in crate::workspace) fn predict(&self, id: &str, tree: &str) -> Option<Hint> {
+        let entries = crate::lock(&self.entries);
+        let entry = entries.iter().rev().find(|e| {
+            let hot = crate::lock(&e.hot);
+            e.ready.load(Ordering::Relaxed)
+                && hot.target.is_none()
+                && hot.sources.iter().any(|s| s.owner == id && s.tree == tree)
+        })?;
+        Some(Hint(Arc::downgrade(entry)))
+    }
+
     pub(in crate::workspace) fn forget_workspace(&self, id: &str) {
         let entries = crate::lock(&self.entries).clone();
         for entry in entries {
@@ -173,6 +156,56 @@ impl Cache {
 }
 
 impl Store {
+    // Check the cache budget both before staging and after the edit.
+    // Another command can evict the prediction or use the space meanwhile.
+    fn predicted_entry(&self, hint: &Hint) -> Option<Arc<Entry>> {
+        let entry = hint.0.upgrade()?;
+        let entries = crate::lock(&self.builds.entries);
+        let used: u64 = entries.iter().map(|e| e.charge()).sum();
+        (entry.ready.load(Ordering::Relaxed)
+            && entries.iter().any(|e| Arc::ptr_eq(e, &entry))
+            && used + entry.bytes <= MAX_BYTES.min(self.config.max_bytes)
+            && crate::lock(&entry.hot).target.is_none())
+        .then(|| entry.clone())
+    }
+
+    pub(crate) fn prepare_edit(&self, hint: Hint) -> Option<Candidate> {
+        let _guard = self.lifecycle.try_read().ok()?;
+        let _writer = self.builds.writer.try_lock().ok()?;
+        let _helpers = self.builds.helpers.try_lock().ok()?;
+        let entry = self.predicted_entry(&hint)?;
+        {
+            let _guard = crate::lock(&self.verifying);
+            self.roots.verify(&entry.key.base).ok()?;
+        }
+        let pool = entry.key.base.join(DIRECTORY);
+        if !pool.symlink_metadata().ok()?.is_dir()
+            || !room(
+                &pool,
+                entry.bytes,
+                entry.products.len(),
+                self.builds.reserve,
+            )
+        {
+            return None;
+        }
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let (temp, files, bytes) = entry.stage(&pool, workers, &entry.key.members).ok()?;
+        let target = Sealed::seal(temp, files, bytes).ok()?;
+        tracing::debug!(target: "hocket::timing", bytes, files, "workspace hot target staged");
+        Some(Candidate(hint, target))
+    }
+
+    pub(crate) fn publish_edit(&self, Candidate(hint, target): Candidate) {
+        let (Ok(_guard), Ok(_writer)) = (self.lifecycle.try_read(), self.builds.writer.try_lock())
+        else {
+            return;
+        };
+        if let Some(entry) = self.predicted_entry(&hint) {
+            crate::lock(&entry.hot).target = Some(target);
+        }
+    }
+
     // Charged to normal bounded maintenance, before cleanup acknowledgment.
     // Never wait on another capture or interfere with normal task admission.
     pub(crate) fn warm_workspace(&self, db: &Database, path: &Path, input: &Binding) -> Result<()> {
@@ -180,11 +213,7 @@ impl Store {
             return Ok(());
         };
         let cache = &self.builds;
-        let (Ok(_guard), Ok(_writer), Ok(_helpers)) = (
-            self.lifecycle.try_read(),
-            cache.writer.try_lock(),
-            cache.helpers.try_lock(),
-        ) else {
+        let (Ok(_guard), Ok(_writer)) = (self.lifecycle.try_read(), cache.writer.try_lock()) else {
             return Ok(());
         };
         let entries = crate::lock(&cache.entries).clone();
@@ -209,24 +238,9 @@ impl Store {
         if !meta.is_dir() || meta.dev() != slot.symlink_metadata()?.dev() {
             return Ok(());
         }
-        let mut spare = MAX_BYTES
+        let spare = MAX_BYTES
             .min(self.config.max_bytes)
             .saturating_sub(entries.iter().map(|e| e.charge()).sum());
-        // Large APFS entries already have a verified directory template.
-        // Cloning it on demand avoids a second idle copy and a competing
-        // full read of the cache while the compiler is busy.
-        if entry.template.is_none()
-            && spare >= entry.bytes
-            && crate::lock(&entry.hot).target.is_none()
-            && room(&pool, entry.bytes, entry.products.len(), cache.reserve)
-        {
-            let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-            let (temp, files, bytes) = entry.stage(&pool, workers, &entry.key.members)?;
-            let target = Sealed::seal(temp, files, bytes)?;
-            crate::lock(&entry.hot).target = Some(target);
-            spare -= bytes;
-            tracing::debug!(target: "hocket::timing", bytes, files, "workspace hot target staged");
-        }
         if spare == 0
             || crate::lock(&entry.hot)
                 .sources
@@ -332,7 +346,6 @@ mod tests {
             ready: AtomicBool::new(false),
             products: vec![],
             tree: None,
-            template: None,
             bytes: 8,
             hot: Mutex::new(Pool {
                 target: Some(sealed(root)),
@@ -345,6 +358,7 @@ mod tests {
         assert_eq!(entry.charge(), 24);
         assert!(!cache.take_source("a", "tree", &root.join("pending")));
         cache.release(&entry.slot, true);
+        assert!(cache.predict("a", "tree").is_none());
         assert!(!cache.take_source("b", "tree", &root.join("sibling")));
         assert!(!cache.take_source("a", "older", &root.join("stale")));
         std::thread::scope(|s| {
@@ -357,7 +371,11 @@ mod tests {
         assert!(entry.take_target(&entry.key).is_none());
         assert_eq!(entry.charge(), 8);
         crate::lock(&entry.hot).sources.push_back(source());
+        assert!(cache.predict("a", "tree").is_some());
+        assert!(cache.predict("b", "tree").is_none());
+        assert!(cache.predict("a", "older").is_none());
         cache.forget_workspace("a");
+        assert!(cache.predict("a", "tree").is_none());
         assert_eq!(entry.charge(), 8);
         cache.release(&entry.slot, false);
         assert!(cache.claim(&entry.key).is_none());
