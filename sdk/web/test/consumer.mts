@@ -4,7 +4,7 @@ import {
 } from "@hocket/web";
 
 async function consume(spec: TaskSpec, signal: AbortSignal) {
-  const client = new HocketClient("http://127.0.0.1:8787");
+  const client = new HocketClient("http://127.0.0.1:8787", { bearerToken: "test-only" });
   const options = { signal, idempotencyKey: crypto.randomUUID() };
   try {
     const created: CreateTaskResponse = await client.submitTask(spec, options);

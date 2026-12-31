@@ -40,6 +40,26 @@ def streaming_client(stream: Stream) -> AsyncHocketClient:
 
 
 class StreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bearer_covers_requests_and_events(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.headers["authorization"], "Bearer test-only")
+            if request.url.path.endswith("/events"):
+                self.assertEqual(request.headers["accept"], "text/event-stream")
+                return httpx.Response(
+                    200, headers={"Content-Type": "text/event-stream"}, stream=Stream(RUNNING)
+                )
+            return httpx.Response(200, json={"id": "a"})
+
+        async with AsyncHocketClient(
+            bearer_token="test-only", transport=httpx.MockTransport(handler)
+        ) as client:
+            self.assertEqual((await client.get_task("a"))["id"], "a")
+            async with client.stream_task_events("a") as events:
+                self.assertEqual((await anext(events))["id"], "a")
+        with self.assertRaises(ValueError):
+            AsyncHocketClient(bearer_token="")
+
+
     async def test_fragmented_stream_stops_at_terminal_without_eof(self) -> None:
         data = (
             '\ufeffevent: task\r\ndata: {"id":"a",\r\n'

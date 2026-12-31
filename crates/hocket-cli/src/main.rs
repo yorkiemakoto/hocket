@@ -15,6 +15,9 @@ struct Cli {
     /// Base URL of the daemon.
     #[arg(long, global = true, default_value = "http://127.0.0.1:8787")]
     server: String,
+    /// Send the bearer token from this file to the selected daemon.
+    #[arg(long, global = true, value_name = "PATH")]
+    token_file: Option<PathBuf>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -105,10 +108,33 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()?;
+    let client = http_client(&cli)?;
     run_with(cli, client).await
+}
+
+fn http_client(cli: &Cli) -> Result<reqwest::Client, Box<dyn std::error::Error>> {
+    use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(30));
+    if cli.token_file.is_some() || matches!(cli.command, Commands::ApplyTrial { .. }) {
+        builder = builder
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none());
+    }
+    if let Some(file) = &cli.token_file {
+        let url = reqwest::Url::parse(&cli.server)?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err("do not combine --token-file with URL credentials".into());
+        }
+        let token =
+            hocket_core::access::read_token(file).map_err(|e| format!("--token-file: {e}"))?;
+        let mut value = HeaderValue::from_str(&format!("Bearer {token}"))?;
+        value.set_sensitive(true);
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, value);
+        builder = builder.default_headers(headers);
+    }
+    Ok(builder.build()?)
 }
 
 async fn run_with(cli: Cli, client: reqwest::Client) -> Result<(), Box<dyn std::error::Error>> {
@@ -181,7 +207,7 @@ async fn run_with_timing(
             revision,
             verified_by,
         } => {
-            trial::apply(&base, &id, &revision, &verified_by).await?;
+            trial::apply(&client, &base, &id, &revision, &verified_by).await?;
         }
         Commands::Status { id } => {
             let request = client.get(format!("{base}/v1/tasks/{id}"));
@@ -334,6 +360,7 @@ mod tests {
     fn cli(server: &str, command: Commands) -> Cli {
         Cli {
             server: server.to_string(),
+            token_file: None,
             command,
         }
     }
@@ -396,6 +423,43 @@ mod tests {
                 .contains("400 Bad Request")
         );
         print_json(&serde_json::json!({"ok": true}));
+    }
+
+    #[tokio::test]
+    async fn token_file_covers_submit_and_wait_without_putting_the_token_in_the_url() {
+        let repo = temp_repo();
+        let path = repo.join("auth");
+        std::fs::write(&path, "test-only\n").unwrap();
+        let server = server(&[
+            (202, r#"{"id":"one"}"#),
+            (200, r#"{"status":{"state":"completed"}}"#),
+        ])
+        .await;
+        let cli = Cli::try_parse_from([
+            "hocket",
+            "--server",
+            &server.base,
+            "submit",
+            "--wait",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--command",
+            "true",
+            "--token-file",
+            path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let client = http_client(&cli).unwrap();
+        run_with(cli, client).await.unwrap();
+        let requests = server.task.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for req in requests {
+            assert!(req
+                .to_ascii_lowercase()
+                .contains("\r\nauthorization: bearer test-only\r\n"));
+            assert!(!req.lines().next().unwrap().contains("test-only"));
+        }
+        std::fs::remove_dir_all(repo).unwrap();
     }
 
     #[tokio::test]
