@@ -150,6 +150,11 @@ Under the defaults, `.hocket/worktrees/<id>/` holds the checkout. Success
 and cancellation normally remove it, including any changes. Request
 `keep_worktree: true` to keep it. Inspect failed checkouts manually.
 
+Persistent [workspace builds](workspaces.md#shared-build-cache) can use
+`.hocket/worktrees/build-<uuid>/repo/`. The daemon can reuse that path
+after cleaning up the previous task. Identify tasks by ID and read logs
+from their output directories.
+
 The daemon retains `.hocket/outputs/<id>/` independently of the checkout.
 
 | Path | Contents | HTTP log stream |

@@ -151,12 +151,24 @@ impl TaskScheduler {
         if let Some(path) = &task.worktree_path {
             let expected = config.worktrees_root.canonicalize()?.join(&task.id);
             if task.workspace.is_some() {
-                if *path != expected.join("repo") {
+                let (store, db) = self.workspace_store()?;
+                if *path == expected.join("repo") {
+                    store.cleanup(path)?;
+                } else if path.parent().is_some_and(|slot| {
+                    slot.parent() == expected.parent()
+                        && crate::workspace::is_build_slot(slot)
+                        && *path == slot.join("repo")
+                }) {
+                    // Completed tasks release this name only after removing
+                    // their cleanup row. A later build may already own it.
+                    if task.state != TaskState::Completed || db.cleanup_pending(&task.id)? {
+                        store.cleanup(path)?;
+                    }
+                } else {
                     return Err(HocketError::WorktreeOwnership(
                         "workspace root changed".into(),
                     ));
                 }
-                self.workspace_store()?.0.cleanup(path)?;
             } else {
                 if *path != expected {
                     return Err(HocketError::WorktreeOwnership("task root changed".into()));

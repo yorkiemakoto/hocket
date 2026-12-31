@@ -1138,10 +1138,10 @@ impl TaskScheduler {
                     .expect("cleanup gate"),
             };
             let db = self.inner.database.clone().unwrap();
-            let build = build.filter(|_| {
-                self.task(id)
-                    .is_some_and(|t| t.state == TaskState::Completed)
-            });
+            let completed = self
+                .task(id)
+                .is_some_and(|t| t.state == TaskState::Completed);
+            let build = build.filter(|_| completed);
             let id = id.clone();
             let result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
@@ -1152,6 +1152,7 @@ impl TaskScheduler {
                 store.cleanup(&path)?;
                 let removed = start.elapsed();
                 db.cleaned(&id)?;
+                store.release_build(&path, completed);
                 tracing::debug!(target: "hocket::timing", task = %id,
                     cleanup_us = ?removed.as_micros(),
                     ack_us = ?start.elapsed().saturating_sub(removed).as_micros(),

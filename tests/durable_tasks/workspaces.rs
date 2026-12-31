@@ -1671,15 +1671,23 @@ async fn immutable_objects_survive_cross_commit_sharing_deletion_and_restart() {
 }
 
 #[cfg(not(feature = "cgroup"))]
-async fn wait_for_cleanup(root: &Path, id: &str) {
+async fn wait_for_build_cleanup(root: &Path) {
+    let trees = root.join(".hocket/worktrees");
     timeout(WAIT, async {
-        let path = root.join(".hocket/worktrees").join(id);
-        while path.exists() || path.with_extension("retiring").exists() {
+        // Each fixture runs one build at a time. Wait through the rename to
+        // .retiring and the sweep. The next admission also takes the DB lock.
+        while trees.read_dir().unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("build-")
+        }) {
             sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
+    sleep(Duration::from_millis(25)).await;
 }
 
 #[cfg(not(feature = "cgroup"))]
@@ -1725,12 +1733,12 @@ test ! -f "$0.fail"
     fs::write(tool.with_extension("fail"), "fail").unwrap();
     let failed = d.job(&p, &build, "").await;
     d.wait(&failed, "failed").await;
-    wait_for_cleanup(root, &failed).await;
+    wait_for_build_cleanup(root).await;
     assert!(!cache.exists());
     fs::remove_file(tool.with_extension("fail")).unwrap();
     let first = d.job(&p, &build, "").await;
     d.wait(&first, "completed").await;
-    wait_for_cleanup(root, &first).await;
+    wait_for_build_cleanup(root).await;
     assert_eq!(cache.read_dir().unwrap().count(), 1);
     d.delete(&p, 204).await;
     for _ in 0..2 {
@@ -1738,6 +1746,7 @@ test ! -f "$0.fail"
             .job(&q, &json!({"revision":child,"commands":[cmd]}), "")
             .await;
         d.wait(&next, "completed").await;
+        wait_for_build_cleanup(root).await;
         let log = d
             .get(&format!("/{next}/logs/stdout"))
             .await
@@ -1764,7 +1773,7 @@ test ! -f "$0.fail"
         .await
         .unwrap();
     assert!(log.contains("cold"), "{log}");
-    wait_for_cleanup(root, &next).await;
+    wait_for_build_cleanup(root).await;
     assert_eq!(cache.read_dir().unwrap().count(), 1);
     d.stop().await;
     let d = Daemon::with_flags(root, None, FLAGS).await;
@@ -1844,7 +1853,7 @@ fn main(){
                 .job(path, &json!({"revision":revision,"commands":[command]}), "")
                 .await;
             d.wait(&job, "completed").await;
-            wait_for_cleanup(root, &job).await;
+            wait_for_build_cleanup(root).await;
             let log = d
                 .get(&format!("/{job}/logs/stderr"))
                 .await
@@ -1870,7 +1879,69 @@ fn main(){
     let body = json!({"revision":changed,"commands":[command]});
     let job = d.job(&q, &body, "").await;
     d.wait(&job, "completed").await;
-    wait_for_cleanup(root, &job).await;
+    wait_for_build_cleanup(root).await;
     assert_eq!(cache.read_dir().unwrap().count(), files);
+    d.stop().await;
+}
+
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn expiring_a_build_record_never_reaps_the_next_occupant() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fixture();
+    let root = dir.path();
+    fs::write(root.join("source/Cargo.toml"), "project").unwrap();
+    git(root, &["add", "Cargo.toml"]);
+    git(root, &["commit", "-qm", "test build expiry"]);
+    let tool = root.join("cargo");
+    fs::write(
+        &tool,
+        r#"#!/bin/sh
+set -eu
+p=target/debug/incremental/lib
+if test -f "$p/cwd"; then
+    test "$(cat "$p/cwd")" = "$PWD"
+    test ! -e disposable
+    touch running
+    n=0
+    while test ! -e finish; do
+        n=$((n+1))
+        test "$n" -lt 250
+        sleep 0.05
+    done
+    test -f running
+else
+    mkdir -p "$p"
+    pwd > "$p/cwd"
+    touch disposable
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let flags = ["--workspaces-root", "spaces", "--task-retention-secs", "1"];
+    let d = Daemon::with_flags(root, None, &flags).await;
+    let (p, rev) = d.create().await;
+    let body = json!({"revision":rev,"commands":[format!("{} build", tool.display())]});
+    let first = d.job(&p, &body, "").await;
+    d.wait(&first, "completed").await;
+    wait_for_build_cleanup(root).await;
+    let out = root.join(".hocket/outputs").join(&first);
+    assert!(out.exists());
+    let repo = root
+        .join(".hocket/worktrees")
+        .join(format!("build-{first}/repo"));
+    let next = d.job(&p, &body, "").await;
+    timeout(WAIT, async {
+        while !repo.join("running").exists() || out.exists() {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(repo.join("Cargo.toml").is_file());
+    fs::write(repo.join("finish"), "").unwrap();
+    d.wait(&next, "completed").await;
+    wait_for_build_cleanup(root).await;
     d.stop().await;
 }

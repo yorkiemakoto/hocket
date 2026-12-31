@@ -10,8 +10,12 @@ fn repo(root: &Path, name: &str) -> PathBuf {
     path
 }
 
+fn detect(base: &Path, tree: &str, repo: &Path, commands: &[String]) -> Option<Key> {
+    Key::parse(base, tree, commands).filter(|key| key.accepts(repo))
+}
+
 fn key(base: &Path, tree: &str, path: &Path) -> Key {
-    Key::detect(base, tree, path, &["cargo build".into()]).unwrap()
+    detect(base, tree, path, &["cargo build".into()]).unwrap()
 }
 
 fn write(path: &Path) {
@@ -33,13 +37,13 @@ fn cache_never_claims_a_tracked_root_or_a_shell_pipeline() {
         "./cargo build",
         "zig build",
     ] {
-        assert!(Key::detect(base, "a", &path, &[cmd.into()]).is_none());
+        assert!(detect(base, "a", &path, &[cmd.into()]).is_none());
     }
-    assert!(Key::detect(base, "a", &path, &["cargo build".into(), "echo x".into()]).is_none());
+    assert!(detect(base, "a", &path, &["cargo build".into(), "echo x".into()]).is_none());
     fs::create_dir(path.join("target")).unwrap();
-    assert!(Key::detect(base, "a", &path, &["cargo build".into()]).is_none());
+    assert!(detect(base, "a", &path, &["cargo build".into()]).is_none());
     fs::write(path.join("build.zig"), "").unwrap();
-    let owner = Key::detect(base, "a", &path, &["zig build".into()]).unwrap();
+    let owner = detect(base, "a", &path, &["zig build".into()]).unwrap();
     fs::create_dir_all(path.join(".zig-cache/tmp")).unwrap();
     fs::write(path.join(".zig-cache/tmp/partial"), "bad").unwrap();
     fs::write(path.join(".zig-cache/state"), "ok").unwrap();
@@ -49,7 +53,7 @@ fn cache_never_claims_a_tracked_root_or_a_shell_pipeline() {
     fs::write(out.join("build.zig"), "").unwrap();
     assert!(cache.restore(
         &out,
-        &Key::detect(base, "a", &out, &["zig build".into()]).unwrap()
+        &detect(base, "a", &out, &["zig build".into()]).unwrap()
     ));
     assert!(out.join(".zig-cache/state").is_file());
     assert!(!out.join(".zig-cache/tmp").exists());
@@ -151,4 +155,29 @@ fn identical_payloads_survive_owner_removal_without_cross_revision_hits() {
     let last = repo(root, "last");
     assert!(!cache.restore(&last, &key(&next, "tree", &last)));
     assert!(cache.restore(&last, &key(&next, "changed", &last)));
+}
+
+#[test]
+fn only_one_build_claims_a_name_after_cleanup_and_failure_retires_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let slot = repo(base, "slot");
+    let path = repo(&slot, "repo");
+    let key = || key(base, "same", &path);
+    let owner = key();
+    let other = key();
+    let cache = Cache::default();
+    write(&path);
+    cache.remember(&path, owner, 64).unwrap();
+    assert!(cache.claim(&other).is_none());
+    fs::remove_dir_all(&slot).unwrap();
+    cache.release(&slot, true);
+    std::thread::scope(|s| {
+        let worker = s.spawn(|| cache.claim(&other));
+        let local = cache.claim(&other);
+        assert_eq!(local.xor(worker.join().unwrap()), Some(slot.clone()));
+    });
+    cache.release(&slot, false);
+    assert!(cache.claim(&other).is_none());
+    assert!(crate::lock(&cache.entries).is_empty());
 }

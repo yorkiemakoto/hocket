@@ -48,11 +48,11 @@ fn identity(dir: &Path) -> Option<Vec<(PathBuf, Stamp)>> {
         files.push((entry.path(), Stamp::new(&meta)));
     }
     files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    if files.is_empty()
-        || !files.len().is_multiple_of(2)
-        || files.chunks_exact(2).any(|pair| {
-            pair[0].0.extension().is_none_or(|e| e != "idx")
-                || pair[1].0 != pair[0].0.with_extension("pack")
+    let (pairs, trailing) = files.as_chunks::<2>();
+    if pairs.is_empty()
+        || !trailing.is_empty()
+        || pairs.iter().any(|[(index, _), (data, _)]| {
+            index.extension().is_none_or(|e| e != "idx") || *data != index.with_extension("pack")
         })
     {
         return None;

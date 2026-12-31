@@ -266,6 +266,14 @@ Builds with incremental compilation disabled keep that setting. Unrecognized
 builds still benefit from cross-commit source sharing. Ordinary worktrees
 and existing developer build directories are untouched.
 
+Rust compiler output can depend on the absolute checkout path. For an
+eligible build Hocket uses a directory named `build-<uuid>/repo` under
+the worktree root. A later build can reuse the name only after deletion
+and the database cleanup acknowledgement. Every use creates a fresh
+checkout with a new ownership record. If the name is busy, another build
+starts cold in its own directory without waiting. Task IDs, logs and
+task-local home directories stay independent.
+
 Hocket seals eligible files after a successful task. Identical payloads
 can share disk space across commits, even though a different source tree
 starts cold. A hit restores private copies using file clones when available

@@ -549,7 +549,29 @@ impl Store {
         let start = std::time::Instant::now();
         let (ws, tree) = db.revision(&input.id, &input.revision, true)?;
         let (dir, base) = self.paths(db, &ws)?;
-        let checkout = self.tasks.create(&dir, &ws.base, task)?;
+        let key = base
+            .as_deref()
+            .filter(|_| input.include_new.is_empty())
+            .and_then(|base| build::Key::parse(base, &tree, commands));
+        let slot = key.as_ref().and_then(|key| self.builds.claim(key));
+        let reused = slot.as_ref().and_then(|path| {
+            let name = path.file_name()?.to_str()?;
+            match self.tasks.create(&dir, &ws.base, name) {
+                Ok(checkout) => Some(checkout),
+                Err(_) => {
+                    self.builds.release(path, false);
+                    None
+                }
+            }
+        });
+        let warm = reused.is_some();
+        let checkout = match reused {
+            Some(path) => path,
+            None if key.is_some() => self
+                .tasks
+                .create(&dir, &ws.base, &format!("build-{task}"))?,
+            None => self.tasks.create(&dir, &ws.base, task)?,
+        };
         let repo = checkout.join("repo");
         match objects::checkout(&dir, &ws, &tree, &repo, self, base.as_deref(), input.save) {
             Ok(ready) => {
@@ -557,11 +579,9 @@ impl Store {
                     checkout_us = ?start.elapsed().as_micros(), entries_us = ?ready.entries.as_micros(),
                     materialize_us = ?ready.materialize.as_micros(), setup_us = ?ready.setup.as_micros(),
                     "workspace checkout stages");
-                let build = base
-                    .as_deref()
-                    .filter(|_| input.include_new.is_empty())
-                    .and_then(|base| build::Key::detect(base, &tree, &repo, commands))
-                    .filter(|key| !self.builds.restore(&repo, key));
+                let build = key
+                    .filter(|key| key.accepts(&repo))
+                    .filter(|key| !warm || !self.builds.restore(&repo, key));
                 Ok((
                     repo,
                     CheckoutState {
@@ -571,9 +591,16 @@ impl Store {
                 ))
             }
             Err(e) => {
+                self.builds.release(&checkout, false);
                 self.tasks.retire(&checkout)?;
                 Err(e)
             }
+        }
+    }
+
+    pub(crate) fn release_build(&self, path: &Path, completed: bool) {
+        if let Some(root) = path.parent().filter(|root| is_build_slot(root)) {
+            self.builds.release(root, completed);
         }
     }
 
@@ -655,4 +682,11 @@ impl Store {
         }
         self.tasks.retire(root)
     }
+}
+
+pub(crate) fn is_build_slot(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|s| s.strip_prefix("build-"))
+        .is_some_and(|id| check_id(id).is_ok())
 }

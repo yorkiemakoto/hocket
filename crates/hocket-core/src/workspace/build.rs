@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use tempfile::TempPath;
@@ -58,12 +59,7 @@ pub(crate) struct Key {
 }
 
 impl Key {
-    pub(super) fn detect(
-        base: &Path,
-        tree: &str,
-        repo: &Path,
-        commands: &[String],
-    ) -> Option<Self> {
+    pub(super) fn parse(base: &Path, tree: &str, commands: &[String]) -> Option<Self> {
         let [command] = commands else { return None };
         let args = crate::exec::plain_argv(command)?;
         let args = match args.as_slice() {
@@ -77,7 +73,7 @@ impl Key {
         if !tool.is_absolute() && tool.components().count() != 1 {
             return None;
         }
-        let (layout, project) = match (tool.file_name()?.to_str()?, verb.as_str()) {
+        let layout = match (tool.file_name()?.to_str()?, verb.as_str()) {
             ("cargo", "build" | "check" | "test")
                 if !rest.iter().any(|s| {
                     s.starts_with("--target-dir")
@@ -85,22 +81,26 @@ impl Key {
                         || s.starts_with("--config")
                 }) =>
             {
-                (Layout::Cargo, "Cargo.toml")
+                Layout::Cargo
             }
-            ("zig", "build") if !rest.iter().any(|s| s.starts_with("--cache-dir")) => {
-                (Layout::Zig, "build.zig")
-            }
+            ("zig", "build") if !rest.iter().any(|s| s.starts_with("--cache-dir")) => Layout::Zig,
             _ => return None,
         };
-        if !repo.join(project).is_file() || repo.join(layout.root()).try_exists().ok()? {
-            return None;
-        }
         Some(Self {
             base: base.into(),
             tree: tree.into(),
             command: command.clone(),
             layout,
         })
+    }
+
+    pub(super) fn accepts(&self, repo: &Path) -> bool {
+        let project = match self.layout {
+            Layout::Cargo => "Cargo.toml",
+            Layout::Zig => "build.zig",
+        };
+        repo.join(project).is_file()
+            && matches!(repo.join(self.layout.root()).try_exists(), Ok(false))
     }
 }
 
@@ -117,6 +117,8 @@ struct Product {
 
 struct Entry {
     key: Key,
+    slot: PathBuf,
+    ready: AtomicBool,
     products: Vec<Product>,
     bytes: u64,
 }
@@ -147,6 +149,31 @@ impl Cache {
 
     pub(super) fn retire(&self, base: &Path) {
         crate::lock(&self.entries).retain(|e| e.key.base != base);
+    }
+
+    // rustc records the absolute checkout path. Lend its *name* to at
+    // most one subsequent build. Every invocation gets a newly reserved
+    // directory and owner token. Contenders proceed on a fresh path.
+    pub(super) fn claim(&self, key: &Key) -> Option<PathBuf> {
+        let entries = crate::lock(&self.entries);
+        let entry = entries.iter().find(|entry| entry.key == *key)?;
+        entry
+            .ready
+            .swap(false, Ordering::Relaxed)
+            .then(|| entry.slot.clone())
+    }
+
+    // The previous task must be gone from both the filesystem and the
+    // durable cleanup queue before its name can be reserved again.
+    pub(super) fn release(&self, slot: &Path, completed: bool) {
+        let mut entries = crate::lock(&self.entries);
+        if completed {
+            if let Some(entry) = entries.iter().find(|e| e.slot == slot) {
+                entry.ready.store(true, Ordering::Relaxed);
+            }
+        } else {
+            entries.retain(|e| e.slot != slot);
+        }
     }
 
     // Insufficient room, failed validation and unsupported filesystems are
@@ -266,6 +293,8 @@ impl Cache {
         tracing::debug!(target: "hocket::timing", bytes,
             files = products.len(), "workspace build cache stored");
         entries.push_back(Arc::new(Entry {
+            slot: repo.parent().expect("workspace task root").to_owned(),
+            ready: AtomicBool::new(false),
             key,
             products,
             bytes,

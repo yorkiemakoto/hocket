@@ -242,6 +242,14 @@ impl Database {
         Ok((revision, abandoned))
     }
 
+    pub(crate) fn cleanup_pending(&self, task: &str) -> Result<bool> {
+        Ok(lock(&self.0).query_one(
+            "SELECT EXISTS(SELECT 1 FROM workspace_cleanup WHERE task=?)",
+            [task],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn cleaned(&self, task: &str) -> Result<()> {
         lock(&self.0).execute("DELETE FROM workspace_cleanup WHERE task=?", [task])?;
         Ok(())
