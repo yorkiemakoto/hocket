@@ -908,6 +908,12 @@ pub(super) struct Stamp {
 }
 
 impl Stamp {
+    pub(super) fn before(&self, fence: &fs::Metadata) -> bool {
+        self.dev == fence.dev()
+            && self.ctime.1 != 0
+            && self.ctime < (fence.ctime(), fence.ctime_nsec())
+    }
+
     fn private(meta: &fs::Metadata) -> Result<Self> {
         if !meta.is_file() || meta.nlink() != 1 {
             return Err(invalid("invalid workspace checkout"));
@@ -951,7 +957,6 @@ impl Baseline {
         captured: Option<Vec<Stamp>>,
     ) -> Result<Self> {
         let mut originals = HashMap::with_capacity(files.len());
-        let boundary = (fence.ctime(), fence.ctime_nsec());
         if captured.as_ref().is_some_and(|v| v.len() != files.len()) {
             return Err(git_error("incomplete workspace baseline"));
         }
@@ -963,7 +968,7 @@ impl Baseline {
             };
             // Files in the same timestamp tick as the end of checkout may
             // have indistinguishable writes. Re-read those and coarse clocks.
-            let reusable = stamp.dev == fence.dev() && stamp.ctime.1 != 0 && stamp.ctime < boundary;
+            let reusable = stamp.before(fence);
             originals.insert(
                 name,
                 Original {
@@ -987,9 +992,40 @@ pub(super) struct Checkout {
 // Enumerate the immutable revision before reserving a build slot. The
 // compiler cache and the checkout must see exactly the same file set.
 pub(super) struct CheckoutPlan {
+    tree: String,
     src: Repository,
     pub files: Files,
     listing: Duration,
+}
+
+impl CheckoutPlan {
+    pub(super) fn size(&self) -> Result<u64> {
+        self.files.values().try_fold(0u64, |sum, &(_, id)| {
+            let size = self.src.find_header(id).map_err(git_error)?.size();
+            Ok(sum.saturating_add(size))
+        })
+    }
+
+    pub(super) fn write(self, path: &Path, store: &Store, base: &Path, commit: &str) -> Result<()> {
+        if store.clone_checkouts && base.join(cow::BASE).is_dir() {
+            let tree = self
+                .src
+                .find_commit(oid(commit)?)
+                .map_err(git_error)?
+                .tree_id()
+                .map_err(git_error)?;
+            return restore_files(
+                &store.seeds,
+                &self.src,
+                base,
+                path,
+                tree.detach(),
+                &self.files,
+            );
+        }
+        fs::create_dir(path)?;
+        materialize(&self.src, path, &self.files)
+    }
 }
 
 pub(super) fn plan(dir: &Path, tree: &str) -> Result<CheckoutPlan> {
@@ -998,6 +1034,7 @@ pub(super) fn plan(dir: &Path, tree: &str) -> Result<CheckoutPlan> {
     src.object_cache_size_if_unset(4 * 1024 * 1024);
     let files = entries(&src, oid(tree)?)?;
     Ok(CheckoutPlan {
+        tree: tree.to_owned(),
         src,
         files,
         listing: start.elapsed(),
@@ -1017,6 +1054,7 @@ pub(super) fn checkout(
     let base = &ws.base;
     let bare = dir.join("store.git");
     let CheckoutPlan {
+        tree,
         src,
         files,
         listing,
@@ -1034,7 +1072,12 @@ pub(super) fn checkout(
     let cached = shared
         .filter(|_| seed.is_none() && files.len() >= PARALLEL_FILES)
         .and_then(|dir| store.cache.get(dir, base_tree.detach()));
-    let captured = if let Some(seed) = seed {
+    let captured = if store.builds.take_source(&ws.id, &tree, path) {
+        for &(_, id) in files.values() {
+            check_blob(&src, id)?;
+        }
+        None
+    } else if let Some(seed) = seed {
         restore_files(&store.seeds, &src, seed, path, base_tree.detach(), &files)?;
         None
     } else {

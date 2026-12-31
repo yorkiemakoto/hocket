@@ -1031,7 +1031,12 @@ impl TaskScheduler {
         mut leases: TaskLeases,
     ) {
         let id = &queued.id;
-        let CheckoutState { baseline, build } = state;
+        let CheckoutState {
+            baseline,
+            build,
+            warming,
+        } = state;
+        let cold = (build.is_some() && !input.save).then(|| input.clone());
         let checkout = self.task(id).and_then(|t| t.worktree_path);
         let mut saved = None;
         let store = self.inner.workspaces.clone().unwrap();
@@ -1127,6 +1132,13 @@ impl TaskScheduler {
         }
         // Cleanup runs after publication without compute leases. A committed
         // success has a durable cleanup record until removal is acknowledged.
+        // The optional preparation owns a maintenance permit. Drain even
+        // on failures and cancellation, before retiring or releasing a slot.
+        if let Some(preparation) = warming {
+            if let Err(error) = preparation.await {
+                tracing::debug!(%error, "workspace preparation stopped");
+            }
+        }
         if let Some(path) = checkout.filter(|_| !quarantine && self.check_storage().is_ok()) {
             let permit = match cleanup {
                 Some(permit) => permit,
@@ -1148,6 +1160,11 @@ impl TaskScheduler {
                 let start = std::time::Instant::now();
                 if let Some(key) = build {
                     store.remember_build(&path, key);
+                    if let Some(owner) = cold {
+                        if let Err(error) = store.warm_workspace(&db, &path, &owner) {
+                            tracing::debug!(%error, "skipped private workspace preparation");
+                        }
+                    }
                 }
                 store.cleanup(&path)?;
                 let removed = start.elapsed();
@@ -1216,6 +1233,28 @@ impl TaskScheduler {
         // write could otherwise finish after the terminal snapshot.
         self.checkpoint(id, TaskState::Running, leases.summary(), None, None)
             .await?;
+        // On a hit the immutable inputs already exist. Overlap the next
+        // private copy with compilation, never reading the running checkout.
+        if let Some(ws) = workspace.filter(|w| {
+            !w.save
+                && checkout_state.build.is_none()
+                && worktree
+                    .parent()
+                    .is_some_and(crate::workspace::is_build_slot)
+        }) {
+            let store = self.inner.workspaces.clone().unwrap();
+            if let Ok(permit) = store.maintenance.clone().try_acquire_owned() {
+                let db = self.inner.database.clone().unwrap();
+                let path = worktree.clone();
+                let input = ws.clone();
+                checkout_state.warming = Some(tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    if let Err(error) = store.warm_workspace(&db, &path, &input) {
+                        tracing::debug!(%error, "skipped private workspace preparation");
+                    }
+                }));
+            }
+        }
         for command in &spec.commands {
             tokio::select! {
                 biased;

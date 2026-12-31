@@ -2084,3 +2084,118 @@ fi
     wait_for_build_cleanup(root).await;
     d.stop().await;
 }
+#[cfg(not(feature = "cgroup"))]
+#[tokio::test]
+async fn hot_checkouts_do_not_carry_task_files_or_damaged_preparations() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fixture();
+    let root = dir.path();
+    fs::write(root.join("source/Cargo.toml"), "project\n").unwrap();
+    git(root, &["add", "Cargo.toml"]);
+    git(root, &["commit", "-qm", "hot fixture"]);
+    let tool = root.join("cargo");
+    fs::write(
+        &tool,
+        r#"#!/bin/sh
+set -eu
+test ! -e untracked
+test ! -e .git/left-over
+test ! -e target/debug/program
+p=target/debug/incremental/lib
+if test -f "$p/state"; then
+    grep -qx original "$p/state"
+    echo warm
+else
+    mkdir -p "$p"
+    i=0
+    while test "$i" -lt 16; do
+        dd if=/dev/zero of="$p/$i" bs=65536 count=1 2>/dev/null
+        i=$((i+1))
+    done
+    echo cold
+fi
+echo original > "$p/state"
+echo dirty > limit
+touch untracked .git/left-over target/debug/program
+test ! -f "$0.fail"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let cmd = format!("{} build", tool.display());
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    let (p, rev) = d.create().await;
+    let (q, child) = d.fork(&p, &rev).await;
+    let cache = base_dir(root, &p).join("build-cache");
+    let build = json!({"revision":rev,"commands":[cmd]});
+    let first = d.job(&p, &build, "").await;
+    d.wait(&first, "completed").await;
+    wait_for_build_cleanup(root).await;
+    let prepared = |name: &str| {
+        cache
+            .read_dir()
+            .unwrap()
+            .map(|e| e.unwrap().path().join("payload").join(name))
+            .find(|p| p.is_file())
+    };
+    let source = prepared("limit");
+    let target = prepared("debug/incremental/lib/state");
+    // Coarse timestamp filesystems can decline speculative preparation.
+    if cfg!(target_os = "macos") {
+        assert!(source.is_some() && target.is_some());
+    }
+    let edit = "test ! -e .git/left-over && test ! -e untracked && test ! -e target && grep -qx broken limit && echo private > limit";
+    let sibling = d
+        .job(
+            &q,
+            &json!({"revision":child,"commands":[edit],"save":true}),
+            "",
+        )
+        .await;
+    d.wait(&sibling, "completed").await;
+    if let Some(path) = source {
+        // Saving a sibling cannot have taken the parent's private copy.
+        assert_eq!(fs::read_to_string(&path).unwrap(), "broken\n");
+        fs::write(path, "spoilt\n").unwrap();
+    }
+    let saved = d
+        .job(
+            &p,
+            &json!({"revision":rev,"commands":[edit],"save":true}),
+            "",
+        )
+        .await;
+    d.wait(&saved, "completed").await;
+    assert!(prepared("limit").is_none());
+    if let Some(path) = target {
+        fs::write(path, "tampered\n").unwrap();
+    }
+    let restored = d.job(&p, &build, "").await;
+    d.wait(&restored, "completed").await;
+    wait_for_build_cleanup(root).await;
+    let log = d
+        .get(&format!("/{restored}/logs/stdout"))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(log.contains("warm"), "{log}");
+    // Both task failure and the idle sweep must drop speculative files.
+    fs::write(tool.with_extension("fail"), "fail").unwrap();
+    let fail = d
+        .job(&q, &json!({"revision":child,"commands":[cmd]}), "")
+        .await;
+    d.wait(&fail, "failed").await;
+    wait_for_build_cleanup(root).await;
+    assert_eq!(cache.read_dir().unwrap().count(), 0);
+    fs::remove_file(tool.with_extension("fail")).unwrap();
+    let restart = d
+        .job(&q, &json!({"revision":child,"commands":[cmd]}), "")
+        .await;
+    d.wait(&restart, "completed").await;
+    wait_for_build_cleanup(root).await;
+    d.stop().await;
+    let d = Daemon::with_flags(root, None, FLAGS).await;
+    assert!(!cache.exists());
+    d.stop().await;
+}

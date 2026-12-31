@@ -13,6 +13,7 @@ use objects::Baseline;
 pub(crate) struct CheckoutState {
     pub baseline: Option<Baseline>,
     pub build: Option<build::Key>,
+    pub warming: Option<tokio::task::JoinHandle<()>>,
 }
 
 use std::collections::BTreeMap;
@@ -521,6 +522,7 @@ impl Store {
     fn retire(&self, db: &Database, id: &str, expiry: bool) -> Result<()> {
         let (removed, unused) = db.retire(id, expiry)?;
         if removed {
+            self.builds.forget_workspace(id);
             self.roots.retire(&self.config.root.join(id))?;
         }
         if let Some(base) = unused {
@@ -610,6 +612,7 @@ impl Store {
                     CheckoutState {
                         baseline: ready.baseline,
                         build,
+                        warming: None,
                     },
                 ))
             }

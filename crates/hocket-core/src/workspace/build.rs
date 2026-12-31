@@ -3,6 +3,7 @@
 //! Keep the policy for *which* files a compiler can validate separate from
 //! the content store. Never substitute a task result or a final executable.
 mod cargo;
+mod hot;
 use super::objects::{cas, Files, Stamp};
 use super::{cow, fs, File, OpenOptionsExt, Path, PathBuf, PermissionsExt};
 use sha2::{Digest, Sha256};
@@ -148,6 +149,7 @@ struct Entry {
     products: Vec<Product>,
     // Keep the sealed files at their relative paths for an APFS tree clone.
     tree: Option<tempfile::TempDir>,
+    hot: Mutex<hot::Pool>,
     bytes: u64,
 }
 
@@ -263,6 +265,17 @@ impl Cache {
         if !room(slot, entry.bytes, entry.products.len(), self.reserve) {
             return None;
         }
+        let prepared = |staging, files, bytes| Prepared {
+            staging,
+            files,
+            bytes,
+            cross_revision: entry.key.tree != key.tree,
+            cross_commit: entry.key.base != key.base,
+        };
+        if let Some(staging) = entry.take_target(key) {
+            tracing::debug!(target: "hocket::timing", "workspace hot target restored");
+            return Some(prepared(staging, entry.products.len(), entry.bytes));
+        }
         // One large restore at a time may borrow up to three more workers.
         // Contending restores continue without waiting for them.
         let helpers = (entry.bytes >= 32 << 20)
@@ -274,13 +287,7 @@ impl Cache {
             1
         };
         match entry.stage(slot, workers, &key.members) {
-            Ok((staging, files, bytes)) => Some(Prepared {
-                staging,
-                files,
-                bytes,
-                cross_revision: entry.key.tree != key.tree,
-                cross_commit: entry.key.base != key.base,
-            }),
+            Ok((staging, files, bytes)) => Some(prepared(staging, files, bytes)),
             Err(error) => {
                 crate::lock(&self.entries).retain(|e| !Arc::ptr_eq(e, &entry));
                 tracing::debug!(%error,"discarding workspace build cache");
@@ -402,7 +409,7 @@ impl Cache {
         }
         let mut entries = crate::lock(&self.entries);
         while entries.len() >= MAX_RECIPES
-            || entries.iter().map(|e| e.bytes).sum::<u64>() + bytes > limit
+            || entries.iter().map(|e| e.charge()).sum::<u64>() + bytes > limit
         {
             entries.pop_front();
         }
@@ -411,6 +418,7 @@ impl Cache {
         entries.push_back(Arc::new(Entry {
             slot: repo.parent().expect("workspace task root").to_owned(),
             ready: AtomicBool::new(false),
+            hot: Mutex::default(),
             key,
             products,
             tree,

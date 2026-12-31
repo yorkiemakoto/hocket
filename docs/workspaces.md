@@ -320,6 +320,41 @@ of the last workspace on the base discard cached build files. Budget for
 metadata, temporarily staged files and active builds separately. This cache
 can add disk usage to an idle daemon. It never stores a task result.
 
+#### Private hot workspaces
+
+After a successful Cargo build, Hocket can prepare two parts of the next
+checkout in advance. Keep running the same command. For example, run
+`cargo build`, save an edit to a tracked Rust file, then run `cargo build`
+on the new revision.
+
+1. The edit takes a clean source copy for that workspace ID and exact Git
+   tree. The daemon creates a new index and Git metadata. A sibling fork
+   cannot consume the parent's copy. No untracked files, modified sources
+   or hooks from the preceding command carry over.
+2. The next compatible build can take a private, preverified compiler tree
+   by rename while the daemon checks out the edited sources. A changed
+   local library still requires the filtered restore described above.
+   Each copy goes to one task. Commands never share a writable `target`.
+
+The first preparation runs during cleanup. On a hit it can overlap the
+build under a maintenance permit. It reads the pinned Git tree and the
+immutable compiler cache. Only a successful task with acknowledged cleanup
+releases its slot. The daemon checks the entire prepared file and directory
+inventory again before handoff, including inode, size, mode, link count and
+change times. An uncertain timestamp or a missing or modified file sends
+the checkout through the normal restore path.
+
+This optimization trades idle space and background I/O for shorter waits.
+It requires the same filesystem for the store and task roots, a current
+revision on the original base, and at least 16 compiler files totaling
+1 MiB or more. Each eligible cache entry can hold one prepared compiler
+tree and up to four workspace-specific source copies of at most 4,096 files
+and 16 MiB each. These bytes count toward the same cache limit. The daemon
+can skip preparation under contention or low disk space. With
+`RUST_LOG=hocket::timing=debug`, look for `workspace hot source restored`
+and `workspace hot target restored` to check actual reuse.
+
+
 ### Checkout and save costs
 
 When the storage and task roots support file cloning, Hocket can also build

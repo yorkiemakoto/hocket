@@ -20,6 +20,11 @@ edits and commits can share incremental state, registry dependencies and
 some unchanged local libraries. Cargo layout and dependency checks limit
 which libraries qualify.
 A reused entry still incurs private checkout, validation and cleanup costs.
+[Private hot workspaces](workspaces.md#private-hot-workspaces) can move
+part of that work into the preceding build or its cleanup. This consumes
+idle space within the cache budget and may compete for I/O during builds.
+The daemon discards each task's writable checkout, including local changes
+that were never saved.
 Keep commands away from the daemon's files. Anyone with daemon access can
 inspect and delete retained workspaces.
 
