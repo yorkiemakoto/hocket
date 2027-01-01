@@ -71,7 +71,8 @@
       </section>
       <section id="choice">
         <h2>Which should I use?</h2>
-        <p><a href="{{docs}}install.md">Install Hocket</a> and run <code>hocket demo --repo . --copies 4</code> at a trusted Git root to measure idle space for your own committed files. The demo checks one small edit per copy and skips project builds. Allow room for four full worktrees.</p>
+        <p><a href="{{root}}docs/#install">Install Hocket with Homebrew</a> and measure idle space at the root of a trusted repository. The <a href="{{root}}docs/#demo">offline demo</a> compares four copies of committed <code>HEAD</code>. It checks one small edit per copy and skips project builds. Allow room for four worktrees and the Hocket store.</p>
+        {{repo_demo}}
         <p><strong>Keep a Git worktree</strong> when you spend the day editing and rebuilding in the same directory. A previously built directory can already have everything the next command needs. At one copy, Git finished sooner through removal in all four tests.</p>
         <p><strong>Use persistent workspaces</strong> when most attempts sit idle between checks. Import a base once, fork it for each attempt and record the revision you reviewed. You can inspect the diff without a checkout, then run a task against that exact revision.</p>
         <p>Ordinary Hocket tasks use a fresh Git worktree by default. Enable persistent workspaces on a trusted host to try this workflow. Commands run with the daemon user’s privileges.</p>

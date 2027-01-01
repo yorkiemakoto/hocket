@@ -3,7 +3,7 @@
     <h1>Hocket</h1>
     <p>A single-host execution kernel for coding agents. Fork a workspace for each approach, run your usual tests and keep the fixes for review.</p>
     <div class="actions">
-      <a class="start" href="#quickstart">Get started {{icon:arrow}}</a>
+      <a class="start" href="#quickstart">Install &amp; try {{icon:arrow}}</a>
       <a class="text-link" href="{{root}}git-worktree/">Compare with Git {{icon:arrow}}</a>
     </div>
   </div>
@@ -27,12 +27,25 @@
     <figcaption>In a <a href="https://www.dictionary.com/browse/hocket">hocket</a>, one voice sings while another rests.</figcaption>
   </figure>
 </div>
+<section class="wrap split" id="quickstart">
+  <div>
+    <h2>Install with <em>Homebrew</em></h2>
+    <p>Run <code>hocket demo</code> to compare idle disk usage for four saved workspaces and four Git worktrees. The demo creates a temporary repository and cleans up afterward.</p>
+    <p class="note">No Rust toolchain, running daemon or model key required.</p>
+  </div>
+  <div>
+    {{homebrew}}
+    <div class="install-links">
+      <a class="text-link" href="{{root}}docs/#repo-demo">Try your own repository {{icon:arrow}}</a>
+      <a class="text-link" href="{{repo}}/releases/latest">Download binaries {{icon:out}}</a>
+    </div>
+  </div>
+</section>
 <section class="wrap section split" id="storage">
   <div>
     <div class="eyebrow">Workspace storage · APFS</div>
     <h2>16 idle workspaces in <em>less space than 4 Git worktrees</em></h2>
     <p>We measured this in all four repositories. Hocket keeps a shared base and the saved edits for each fix. When you run another task, it checks out that revision in a private directory.</p>
-    <p><a href="{{docs}}install.md">Install Hocket</a> and run <code>hocket demo</code> to measure idle space on your machine. No server or model key required.</p>
     <a class="more" href="{{root}}git-worktree/">Compare space and time {{icon:arrow}}</a>
   </div>
   <div class="storage-sample">
@@ -110,13 +123,13 @@
     <p class="note">Each row is one run. Host load varied. Model replies and waits were replayed.</p>
   </div>
 </section>
-<section class="section band" id="quickstart">
+<section class="section band" id="first-task">
   <div class="wrap split">
     <div>
       <h2>Run your first task</h2>
-      <p>Build from source on macOS or Linux with stable Rust, Cargo, a C compiler and Git. No model key required.</p>
+      <p>After <a href="#quickstart">installing Hocket</a>, start the daemon in a private directory. Open a second terminal at the root of a trusted Git repository to read its latest commit.</p>
       <p>Keep the daemon on loopback. Only run trusted code and clients. By default, anyone who can reach it can run commands as its user.</p>
-      <a class="more" href="{{root}}docs/#clients">Use Python or JavaScript {{icon:arrow}}</a>
+      <a class="more" href="{{root}}docs/#logs">Read the command output {{icon:arrow}}</a>
     </div>
     <div class="examples">{{setup}}</div>
   </div>

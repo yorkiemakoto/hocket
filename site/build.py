@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import shutil
+from html import escape
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
@@ -20,13 +21,13 @@ DOCS = REPO + "/blob/main/docs/"
 PAGES = {
     "": (
         "home", "Hocket — Single-host execution kernel for coding agents",
-        "Run trusted coding agents on one host. Fork saved workspaces, test changes in private "
-        "checkouts and compare disk usage with Git worktrees across four repositories.",
+        "Run trusted coding agents on one host. Install Hocket with Homebrew and run hocket demo "
+        "to compare workspace storage with Git worktrees on your own machine.",
     ),
     "docs/": (
-        "docs", "Run your first coding agent task | Hocket documentation",
-        "Build Hocket on Linux or macOS, start hocketd and run a Git task. "
-        "Learn how to read logs, use the Python and Web SDKs and tune execution slots.",
+        "docs", "Install Hocket with Homebrew and run hocket demo | Hocket documentation",
+        "Install prebuilt binaries on macOS or Linux, compare disk usage offline with hocket demo, "
+        "then run your first task with hocketd and read its logs.",
     ),
     "dsh/": (
         "dsh", "Hocket for DeepSeek Harness (DSH) — Try two fixes in parallel",
@@ -60,6 +61,10 @@ PAGES = {
     ),
 }
 DATA = ("repair-64.csv", "repair-sessions.csv")
+BREW = """brew tap yorkiemakoto/hocket https://github.com/yorkiemakoto/hocket.git
+brew install yorkiemakoto/hocket/hocket
+hocket demo"""
+REPO_DEMO = "hocket demo --repo . --copies 4"
 
 
 def render(template, **values):
@@ -69,6 +74,14 @@ def render(template, **values):
     text = text.replace("{{docs}}", DOCS).replace("{{repo}}", REPO).replace("{{base}}", BASE)
     text = re.sub(r"{{icon:(\w+)}}", r'<svg class="icon" aria-hidden="true"><use href="#\1"/></svg>', text)
     return text
+
+
+def terminal(label, commands):
+    # Keep the real newlines for clipboard and plain-text readers.
+    lines = "\n".join(f"<span>{escape(line)}</span>" for line in commands.splitlines())
+    # Let narrow screens wrap the tap URL after its hostname without adding a space.
+    lines = re.sub(r"(https://[^/\s]+/)", r"\1<wbr>", lines)
+    return render("terminal.html", label=escape(label), commands=lines)
 
 
 BACKENDS = {
@@ -231,6 +244,10 @@ def check(pages):
 
 
 def build():
+    # Keep the copyable commands and search summary in sync with the install guide.
+    guide = (ROOT / "docs/install.md").read_text(encoding="utf-8")
+    if f"```sh\n{BREW}\n```" not in guide or f"\n{REPO_DEMO}\n" not in guide:
+        raise ValueError("Check the website commands against docs/install.md")
     (OUT / "data").mkdir(parents=True, exist_ok=True)
     for name in (*DATA, storage.CSV):
         shutil.copyfile(ROOT / "docs" / name, OUT / "data" / name)
@@ -241,7 +258,9 @@ def build():
         digest = hashlib.sha256((OUT / "assets" / filename).read_bytes()).hexdigest()
         versions["assets/" + filename] = "assets/" + filename + "?v=" + digest[:10]
     pages = {}
-    partials = dict(setup=render("setup.html"), diff=render("diff.html"),
+    partials = dict(homebrew=terminal("Homebrew · macOS & Linux", BREW),
+                    repo_demo=terminal("From your Git root", REPO_DEMO),
+                    setup=render("setup.html"), diff=render("diff.html"),
                     merge_demo=render("merge-demo.html"), **results(), **storage.results())
     for path, (name, title, description) in PAGES.items():
         root = "../" if path else "./"
@@ -271,7 +290,7 @@ def build():
     for path in PAGES:
         ET.SubElement(ET.SubElement(sitemap, "url"), "loc").text = BASE + path
     ET.ElementTree(sitemap).write(OUT / "sitemap.xml", encoding="utf-8", xml_declaration=True)
-    (OUT / "llms.txt").write_text(render("llms.txt"), encoding="utf-8")
+    (OUT / "llms.txt").write_text(render("llms.txt", commands=BREW, command=REPO_DEMO), encoding="utf-8")
     check(pages)
     for svg in (OUT / "assets").glob("*.svg"):
         ET.parse(svg)
