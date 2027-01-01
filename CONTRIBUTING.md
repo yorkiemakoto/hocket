@@ -60,8 +60,8 @@ and run `python3 scripts/release.py assemble` from the same commit.
    compare its four digests with `SHA256SUMS` and submit the file as
    `Formula/hocket.rb` in a follow-up PR. Use the published checksums,
    since rebuilding can change the archive. The workflow never writes
-   directly to `main`. Before the first promotion, the tap offers
-   [HEAD builds](docs/install.md#homebrew).
+   directly to `main`. After merging, test the [stable install](docs/install.md#homebrew)
+   from a fresh tap and check the version of both executables.
 
 ## Testing
 

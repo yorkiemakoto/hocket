@@ -32,13 +32,13 @@ arrived in 33.6 seconds with Hocket and 23.3 seconds with Git.
 
 ## Try it locally
 
-On macOS or Linux, [install Hocket](docs/install.md) with Homebrew.
-Until the first stable package, `--HEAD` builds from source. The demo
-runs offline with Git and `du`. It starts no server and needs no model key.
+[Install Hocket](docs/install.md) with Homebrew on macOS or Linux.
+Homebrew downloads both binaries for your machine. The demo runs offline
+with Git and `du`. It starts no server and needs no model key.
 
 ```sh
 brew tap yorkiemakoto/hocket https://github.com/yorkiemakoto/hocket.git
-brew install --HEAD yorkiemakoto/hocket/hocket
+brew install yorkiemakoto/hocket/hocket
 hocket demo
 ```
 
@@ -69,9 +69,11 @@ and [test one with your latest changes](#workspace-merge). You can also
 > repository restrictions and command limits](docs/reference.md#daemon-access)
 > as needed. They are optional and provide [no sandbox](docs/limitations.md).
 
-To run two tasks with one CPU slot and one I/O slot on Linux or macOS,
-you need Rust 1.95 or later with Cargo, a C compiler for bundled SQLite, Git, curl
-and jq. No model credentials are needed.
+To run two tasks with one CPU slot and one I/O slot, you need Git, curl
+and jq. If you installed the binaries, skip the Cargo build and use
+`hocketd` and `hocket` in place of the `./target/debug/` paths below.
+Building from source also requires Rust 1.95 or later with Cargo and a
+C compiler for bundled SQLite. No model credentials are needed.
 
 **Terminal 1** — build from source and leave the daemon running.
 
