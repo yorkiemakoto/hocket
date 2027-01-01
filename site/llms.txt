@@ -4,6 +4,8 @@
 
 The daemon runs commands as its user. Keep it on loopback with trusted clients and code. Optional controls include bearer authentication, repository roots and per-command resource limits. Hocket does not sandbox commands. Clients own agent sessions and real model calls. The daemon's optional model step is a mock wait.
 
+For an offline storage comparison, [install Hocket]({{docs}}install.md) and run `hocket demo`. Use `hocket demo --repo . --copies 4` to compare four copies of a trusted local repository’s committed HEAD. No daemon or model key is required.
+
 ## DeepSeek Harness and persistent workspaces
 
 The DSH plugin lets DeepSeek Harness try two fixes from one tracked snapshot. Hocket runs approved commands outside the DSH sandbox. Model requests can incur fees. Workspace Merge combines a saved trial with current tracked edits in a new workspace. Conflicts leave both inputs intact. DSH requires fresh verification, human diff review and explicit apply for a merged trial.

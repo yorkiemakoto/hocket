@@ -1,3 +1,4 @@
+mod demo;
 mod trial;
 
 use std::path::PathBuf;
@@ -24,6 +25,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Compare idle workspace storage with Git worktrees locally. No daemon or model needed.
+    Demo(demo::Options),
     /// Submit a task.
     Submit(SubmitArgs),
     /// Review and apply a verified MCP merge in this checkout, without staging.
@@ -108,6 +111,9 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    if let Commands::Demo(options) = cli.command {
+        return demo::run(options).await;
+    }
     let client = http_client(&cli)?;
     run_with(cli, client).await
 }
@@ -156,6 +162,7 @@ async fn run_with_timing(
     let base = cli.server.trim_end_matches('/').to_string();
 
     match cli.command {
+        Commands::Demo(_) => unreachable!("demo runs before HTTP client setup"),
         Commands::Submit(args) => {
             let repo = std::fs::canonicalize(&args.repo)
                 .map_err(|err| format!("cannot resolve --repo {}: {err}", args.repo.display()))?;
@@ -375,6 +382,8 @@ mod tests {
     #[test]
     fn clap_parses_every_command_shape() {
         let cases = [
+            vec!["hocket", "demo"],
+            vec!["hocket", "demo", "--repo", ".", "--copies", "8"],
             vec![
                 "hocket",
                 "submit",

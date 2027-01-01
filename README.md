@@ -30,7 +30,33 @@ arrived in 33.6 seconds with Hocket and 23.3 seconds with Git.
 
 [Explore 1–32 workspaces](https://yorkiemakoto.github.io/hocket/git-worktree/) · [Compare timings](#workspace-storage-and-latency) · [Method and data](docs/comparison.md#workspace-storage)
 
-**Try it locally.** Ordinary tasks use a fresh Git worktree by default.
+## Try it locally
+
+On macOS or Linux, [install Hocket](docs/install.md) with Homebrew.
+Until the first stable package, `--HEAD` builds from source. The demo
+runs offline with Git and `du`. It starts no server and needs no model key.
+
+```sh
+brew tap yorkiemakoto/hocket https://github.com/yorkiemakoto/hocket.git
+brew install --HEAD yorkiemakoto/hocket/hocket
+hocket demo
+```
+
+The demo creates a sample Git repository. To compare four copies of your
+own trusted repository's committed `HEAD`, run this at its root.
+
+```sh
+hocket demo --repo . --copies 4
+```
+
+Hocket saves a different edit in each workspace, reopens it to
+verify the change and measures idle space against Git worktrees. All copies
+live in a temporary directory. Allow room for the full checkouts.
+
+From this checkout, run `cargo run --locked -p hocket-cli -- demo`.
+See also [release archives and checksums](docs/install.md#release-archives).
+
+Ordinary tasks use a fresh Git worktree by default.
 To save and revisit edits, [run the workspace example](docs/workspaces.md#try-it-locally)
 without a model key. Or start two fixes in [DeepSeek Harness](#deepseek-harness-plugin)
 and [test one with your latest changes](#workspace-merge). You can also

@@ -335,6 +335,7 @@ submitting again.
 
 | Command | Purpose |
 | --- | --- |
+| `demo [--repo DIR] [--copies N]` | [Compare idle disk usage locally](install.md#run-the-demo). No daemon connection or token file. Defaults to a generated Git repository and 4 copies per side (1–32). |
 | `submit` | `--repo` (required, canonicalized locally), `--base` (default `HEAD`), `--command` (repeatable, in order), `--llm-provider` (default `mock`), `--llm-wait-ms` (default `0`), `--keep-worktree`, `--idempotency-key`, `--wait` |
 | `apply-trial <id> <revision> --verified-by <task-id>` | [Review and apply a tested merge](mcp-trials.md#approve-at-the-terminal) from the original checkout, interactively on loopback |
 | `status <id>` | Print the task resource |
