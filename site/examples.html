@@ -14,7 +14,7 @@
     <div class="article">
       <section id="fixture">
         <h2>Start with a tiny repository</h2>
-        <p>Follow <a href="{{root}}docs/#install">Install and run</a> first. Keep the default daemon running on loopback. Use one Bash or Zsh terminal in the Hocket directory for the steps below. You’ll need Git, curl, jq and Python 3 on the task’s <code>/usr/bin:/bin</code> path.</p>
+        <p>First <a href="{{root}}docs/#install">install Hocket</a> and <a href="{{root}}docs/#first-task">start the daemon</a> on loopback. Use one Bash or Zsh terminal for the steps below. You’ll need Git, curl, jq and Python 3 on the task’s <code>/usr/bin:/bin</code> path.</p>
         <p>This example creates a disposable local Git repository. It sets an author for one commit and leaves your Git settings intact. The edit is scripted, so you can work offline without a model key.</p>
         <div class="codebox">
           <div class="bar">{{icon:terminal}} Set up the example</div>
@@ -26,7 +26,6 @@ git -C "$repo" add queue_limit.py
 git -C "$repo" -c user.name=Demo -c user.email=demo@example.org \
   commit --no-gpg-sign -qm "Add queue limit"
 rev=$(git -C "$repo" rev-parse HEAD)
-cli=./target/debug/hocket
 base=http://127.0.0.1:8787</code></pre>
         </div>
       </section>
@@ -35,7 +34,7 @@ base=http://127.0.0.1:8787</code></pre>
         <p>Pin both tasks to the same commit. Ask the first task to print the source and evaluate the full queue. The command succeeds when it prints an answer, even if the answer is wrong.</p>
         <div class="codebox">
           <div class="bar">{{icon:terminal}} Read and observe</div>
-          <pre><code>a=$("$cli" submit --repo "$repo" --base "$rev" \
+          <pre><code>a=$(hocket submit --repo "$repo" --base "$rev" \
   --command 'cat queue_limit.py' \
   --command 'python3 -c "from queue_limit import has_room
 print(has_room(3, 3))"' --wait | jq -sr 'last.id')
@@ -48,7 +47,7 @@ curl -fsS "$base/v1/tasks/$a/logs/stdout"</code></pre>
         <p>Keep the edit, tests and patch export in one submission. The commands run in order in the same worktree. Check one spot below capacity, exactly at capacity and one spot above.</p>
         <div class="codebox">
           <div class="bar">{{icon:terminal}} Apply the fix</div>
-          <pre><code>b=$("$cli" submit --repo "$repo" --base "$rev" \
+          <pre><code>b=$(hocket submit --repo "$repo" --base "$rev" \
   --command 'sed "s/&lt;=/&lt;/" queue_limit.py &gt; fixed.py &amp;&amp; mv fixed.py queue_limit.py' \
   --command 'python3 -c "from queue_limit import has_room
 assert has_room(2, 3)
@@ -56,7 +55,7 @@ assert not has_room(3, 3)
 assert not has_room(4, 3)"' \
   --command 'git diff --check' \
   --command 'git diff -- queue_limit.py' --wait | jq -sr 'last.id')
-"$cli" status "$b" | jq .status.state</code></pre>
+hocket status "$b" | jq .status.state</code></pre>
         </div>
         <p>Expect <code>"completed"</code>. If the task failed, inspect <code>status.error</code> and <code>logs/stderr</code> before continuing. A failed worktree may still be present.</p>
       </section>
@@ -76,27 +75,26 @@ git -C "$repo" worktree list</code></pre>
       </section>
       <section id="handoff">
         <h2>Watch a slot change hands</h2>
-        <p>For a separate experiment, stop the idle daemon with Ctrl+C. From the Hocket directory start it with a single pair of slots. Stopping an in-memory daemon clears its task index, so finish reading the earlier logs first.</p>
+        <p>For a separate experiment, stop the idle daemon with Ctrl+C. Restart it in a private directory with a single pair of slots. Stopping an in-memory daemon clears its task index, so finish reading the earlier logs first.</p>
         <div class="codebox">
           <div class="bar">{{icon:terminal}} Terminal 1</div>
           <pre><code>umask 077
-RUST_LOG=info ./target/debug/hocketd --cpu-slots 1 --io-slots 1</code></pre>
+RUST_LOG=info hocketd --cpu-slots 1 --io-slots 1</code></pre>
         </div>
         <p>Once the daemon is listening, paste the whole block in a second terminal. This time A uses the daemon’s mock wait. B can use the same pair before A cleans up.</p>
         <div class="codebox">
-          <div class="bar">{{icon:terminal}} Terminal 2 · Hocket directory</div>
-          <pre><code>cli=./target/debug/hocket
-id=$("$cli" submit --repo . --command 'echo A' \
+          <div class="bar">{{icon:terminal}} Terminal 2 · Trusted Git root</div>
+          <pre><code>id=$(hocket submit --repo . --command 'echo A' \
   --llm-wait-ms 5000 | jq -er .id)
-"$cli" submit --repo . --command 'echo B' --wait
-"$cli" status "$id" | jq '.status | {state, leases}'</code></pre>
+hocket submit --repo . --command 'echo B' --wait
+hocket status "$id" | jq '.status | {state, leases}'</code></pre>
         </div>
         <p>When B completes, A should show <code>suspended_llm</code>, <code>cpu: false</code>, <code>io: false</code> and one mock stream. Repeat the status command after five seconds to see <code>completed</code>. If both finished before you checked, increase the mock wait.</p>
         <a href="{{root}}#architecture">Replay the handoff diagram {{icon:arrow}}</a>
       </section>
       <section id="http">
         <h2>Follow a task over HTTP</h2>
-        <p>With either daemon configuration running, submit a task directly from the Hocket directory. The events endpoint sends a current snapshot and streams updates until the task ends. Reconnecting gets the latest state.</p>
+        <p>With either daemon configuration running, submit a task from a trusted Git root. The events endpoint sends a current snapshot and streams updates until the task ends. Reconnecting gets the latest state.</p>
         <div class="codebox">
           <div class="bar">{{icon:terminal}} Submit and stream</div>
           <pre><code>base=http://127.0.0.1:8787

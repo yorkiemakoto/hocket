@@ -21,6 +21,8 @@ for (const box of document.querySelectorAll('.codebox')) {
   const button = document.createElement('button');
   button.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#copy"/></svg><span aria-live="polite">Copy</span>';
   const label = button.querySelector('span');
+  const bar = box.querySelector('.bar');
+  button.setAttribute('aria-label', 'Copy code · ' + bar.textContent.trim());
   let timer;
   button.addEventListener('click', async () => {
     try {
@@ -37,7 +39,7 @@ for (const box of document.querySelectorAll('.codebox')) {
     clearTimeout(timer);
     timer = setTimeout(() => { label.textContent = 'Copy'; }, 1800);
   });
-  box.querySelector('.bar').append(button);
+  bar.append(button);
 }
 
 const score = document.querySelector('.score');
@@ -171,7 +173,7 @@ if (slots) {
       (cpu.value === io.value ? 'The pools are balanced.' :
         (cpu.valueAsNumber < io.valueAsNumber ? 'CPU' : 'I/O') + ' slots set the limit.');
     slots.querySelector('code').textContent =
-      'umask 077\n./target/debug/hocketd --cpu-slots ' + cpu.value + ' --io-slots ' + io.value;
+      'umask 077\nhocketd --cpu-slots ' + cpu.value + ' --io-slots ' + io.value;
   }
   slots.addEventListener('input', updateSlots);
   updateSlots();

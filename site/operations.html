@@ -27,12 +27,11 @@
       </section>
       <section id="metrics">
         <h2>Read the queue</h2>
-        <p>Run from the <a href="{{root}}docs/#install">built checkout</a> with a local daemon and jq. Choose a task ID from the list to inspect one worker.</p>
+        <p>Use the <a href="{{root}}docs/#install">installed CLI</a> with a <a href="{{root}}docs/#first-task">local daemon</a> and jq. Choose a task ID from the list to inspect one worker.</p>
         <div class="codebox">
           <div class="bar">{{icon:terminal}} Snapshot the scheduler</div>
-          <pre><code>cli=./target/debug/hocket
-"$cli" list --limit 5 | jq '.items[] | {id, state: .status.state}'
-"$cli" metrics | jq '{
+          <pre><code>hocket list --limit 5 | jq '.items[] | {id, state: .status.state}'
+hocket metrics | jq '{
   active_tasks, queued_tasks, suspended_tasks,
   cpu_slots_used, cpu_slots_total, io_slots_used, io_slots_total,
   llm_providers, tasks_completed, tasks_failed
@@ -60,7 +59,7 @@
           <div class="codebox">
             <div class="bar">{{icon:terminal}} Start a daemon with these limits</div>
             <pre><code>umask 077
-./target/debug/hocketd --cpu-slots 4 --io-slots 2</code></pre>
+hocketd --cpu-slots 4 --io-slots 2</code></pre>
           </div>
         </div>
         <p>Stop the previous daemon before starting another with different flags. Compare equal arrival rates on a quiet host. Count unfinished work every few seconds, including work still in the client. Check progress for each long session alongside short-job latency.</p>
@@ -76,7 +75,7 @@
           <dt><code>--task-timeout-ms</code> · off by default</dt>
           <dd>Starts at submission and includes queueing and mock waits. Expiry requests cancellation. Cleanup can finish after the deadline.</dd>
         </dl>
-        <p>For manual cancellation use <code>./target/debug/hocket cancel TASK_ID</code> with your own task ID. A terminal task returns HTTP 409. Read the final status before deciding whether to retry.</p>
+        <p>For manual cancellation use <code>hocket cancel TASK_ID</code> with your own task ID. A terminal task returns HTTP 409. Read the final status before deciding whether to retry.</p>
       </section>
       <section id="files">
         <h2>Keep the output you need</h2>
@@ -94,7 +93,7 @@
           <div class="bar">{{icon:terminal}} Start with durable task history</div>
           <pre><code>umask 077
 mkdir -p .hocket
-./target/debug/hocketd --database .hocket/tasks.db</code></pre>
+hocketd --database .hocket/tasks.db</code></pre>
         </div>
         <p>Use the same directory, database, roots and backend on restart. After a crash, only unstarted, unexpired admissions rejoin the queue. Interrupted work can show <code>failed</code> with an unknown outcome. Inspect processes, files and external effects before submitting replacement work. Retrying the original key still returns the failed record.</p>
         <a href="{{docs}}reference.md#durable-tasks">Read the recovery rules {{icon:out}}</a>

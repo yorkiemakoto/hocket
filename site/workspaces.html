@@ -88,14 +88,13 @@ python3 -B -m unittest</code></pre>
       </section>
       <section id="python">
         <h2>Run a merge without a model key</h2>
-        <p>Use the Python SDK directly on a trusted host with <a href="{{root}}docs/#install">the build prerequisites</a>, Git 2.38+ and Python 3.11+. The daemon needs Git and Python 3 on its command path. Make sure port 8787 is free, then run these commands from the Hocket repository root.</p>
+        <p>Use the Python SDK directly on a trusted host with <a href="{{root}}docs/#install">Hocket installed</a>, Git 2.38+ and Python 3.11+. The daemon needs Git and Python 3 on its command path. Make sure port 8787 is free, then run these commands from the root of a <a href="{{repo}}">Hocket source checkout</a> for access to the SDK.</p>
         <div class="codebox">
           <div class="bar">{{icon:terminal}} Terminal 1 · Local daemon</div>
-          <pre><code>cargo build --locked -p hocketd
-umask 077
+          <pre><code>umask 077
 data=$(mktemp -d)
 echo "$data"
-./target/debug/hocketd --addr 127.0.0.1:8787 \
+hocketd --addr 127.0.0.1:8787 \
   --database "$data/tasks.db" \
   --workspaces-root "$data/spaces" \
   --worktrees-root "$data/trees" \

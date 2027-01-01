@@ -1,10 +1,12 @@
 <div class="wrap subpage">
   <div class="eyebrow">Documentation</div>
-  <h1>Run a coding agent task</h1>
-  <p class="lead">Hocket runs shell commands on the same host as your repository. Your client decides what to do next, and the daemon handles queuing, checkout, execution and cleanup.</p>
+  <h1>Install Hocket <em>and try it locally</em></h1>
+  <p class="lead">Start with an offline comparison of Hocket workspaces and Git worktrees. When you’re ready to run your own commands, start the daemon and submit a task.</p>
   <div class="columns">
     <aside aria-label="Guide sections">
-      <a href="#install">Install and run</a>
+      <a href="#install">Install Hocket</a>
+      <a href="#demo">Run the demo</a>
+      <a href="#first-task">Run a task</a>
       <a href="#logs">Read logs</a>
       <a href="#clients">Python and Web SDKs</a>
       <a href="#workspaces">Save and merge edits</a>
@@ -16,9 +18,43 @@
     </aside>
     <div class="article">
       <section id="install">
-        <h2>Install and run</h2>
-        <p>To compare local workspace storage first, follow the <a href="{{docs}}install.md">Homebrew and binary installation guide</a> and run <code>hocket demo</code>. You can run the demo offline without starting the daemon.</p>
-        <p>On macOS or Linux, install stable Rust with Cargo, a C compiler for bundled SQLite, and Git. Run these commands on a trusted machine. The daemon listens on <code>127.0.0.1:8787</code> by default. Add <code>--token-file PATH</code> to require a bearer token.</p>
+        <h2>Install with Homebrew</h2>
+        <p>On macOS or Linux, add the Hocket tap once. Homebrew downloads the prebuilt <code>hocket</code> CLI and <code>hocketd</code> daemon for ARM64 or x86-64. No Rust toolchain is required. The last line runs the demo.</p>
+        {{homebrew}}
+        <p>Prefer a direct download? Get the archive for your machine and <code>SHA256SUMS</code> from the <a href="{{repo}}/releases/latest">latest release</a>. Follow the <a href="{{docs}}install.md#release-archives">verification and installation steps</a>. Linux builds use glibc. The macOS binaries are not notarized.</p>
+        <details id="source">
+          <summary>Build from source</summary>
+          <p>Install Git, Rust 1.95 or later with Cargo and a C compiler for bundled SQLite. Run the export in each terminal from the Hocket root to use the examples below.</p>
+          <div class="codebox">
+            <div class="bar">{{icon:terminal}} From source</div>
+            <pre><code>git clone https://github.com/yorkiemakoto/hocket.git
+cd hocket
+cargo build --release --locked -p hocket-cli -p hocketd
+export PATH="$PWD/target/release:$PATH"
+hocket demo</code></pre>
+          </div>
+        </details>
+      </section>
+      <section id="demo">
+        <h2>Run the demo</h2>
+        <p><code>hocket demo</code> creates a temporary Git repository with 64 text files. It saves a different edit in each of four workspaces, reopens them to check the edits and compares their idle disk usage with four Git worktrees. It then removes the temporary files.</p>
+        <p>The demo runs offline with Git, <code>/bin/sh</code> and <code>du</code>. You don’t need a running daemon, an agent or a model key.</p>
+        <figure>
+          <figcaption>Example · four copies per side <span>Hocket v0.1.0 · APFS</span></figcaption>
+          <div class="row"><span>Git</span><b style="--pct:100%"></b><span>2,192 KiB</span></div>
+          <div class="row"><span>Hocket</span><b style="--pct:52.55%"></b><span>1,152 KiB</span></div>
+        </figure>
+        <p class="note">One run on an Apple Silicon Mac with APFS. Your numbers will vary. <code>du -sk</code> can count shared blocks twice. At one copy, Hocket’s metadata can cost more than a Git worktree.</p>
+        <h3 id="repo-demo">Try your own repository</h3>
+        <p>Run this at the root of a trusted local repository. The demo uses committed <code>HEAD</code> and leaves your files, index and existing worktrees alone.</p>
+        {{repo_demo}}
+        <p>Allow space for the Git checkouts and Hocket storage. Start with <code>--copies 1</code> for a large repository. You can request 1–32 copies per side. The demo checks small edits and skips project builds.</p>
+        <a href="{{root}}git-worktree/">Compare storage and build times on four repositories {{icon:arrow}}</a>
+      </section>
+      <section id="first-task">
+        <h2>Run your first task</h2>
+        <p>Start <code>hocketd</code> in a private directory. In a second terminal, change to the root of a trusted Git repository with at least one commit. The CLI will read the latest commit in a fresh checkout.</p>
+        <p>Keep the daemon on <code>127.0.0.1:8787</code> with trusted clients. By default anyone who can reach it can run commands as its user. To require a bearer token, pass <code>--token-file PATH</code> to both programs.</p>
         {{setup}}
         <p>Using DeepSeek Harness? <a href="{{root}}dsh/#install">Install the DSH plugin</a> and use its workspace-enabled daemon configuration. The quickstart above keeps task state in memory.</p>
         <p>Want to change code next? <a href="{{root}}examples/">Fix a queue boundary error</a> in two tasks and compare the resulting diff with the untouched repository.</p>
@@ -29,7 +65,7 @@
         <div class="codebox">
           <div class="bar">{{icon:terminal}} Terminal 2</div>
           <pre><code>id=TASK_ID
-./target/debug/hocket status "$id"
+hocket status "$id"
 curl -fsS "http://127.0.0.1:8787/v1/tasks/$id/logs/stdout"</code></pre>
         </div>
         <p>For the example above, stdout contains the most recent commit’s short hash and subject. Use a commit ID as <code>base_ref</code> when the revision must stay fixed.</p>
@@ -37,7 +73,7 @@ curl -fsS "http://127.0.0.1:8787/v1/tasks/$id/logs/stdout"</code></pre>
       <section id="clients">
         <h2>Python and Web SDKs</h2>
         <h3>Submit a task with Python</h3>
-        <p>Use Python 3.11 or newer in a virtual environment. From the Hocket directory, run <code>python -m pip install ./sdk/python</code>. Leave the daemon running and execute this script from the same directory.</p>
+        <p>The SDK examples need a <a href="{{repo}}">Hocket source checkout</a>. Clone it with <code>git clone https://github.com/yorkiemakoto/hocket.git</code> if you installed only the binaries. From the Hocket root, use a Python 3.11+ virtual environment and run <code>python -m pip install ./sdk/python</code>. Leave the daemon running and execute this script from the same directory.</p>
         <div class="codebox">
           <div class="bar">Python</div>
           <pre><code>import asyncio
@@ -63,9 +99,8 @@ asyncio.run(main())</code></pre>
         <p>The Web SDK includes a local JavaScript example. From the repository root with Node.js 22+ and npm installed, start the example and open the loopback URL it prints.</p>
         <div class="codebox">
           <div class="bar">{{icon:terminal}} Web SDK</div>
-          <pre><code>cargo build --locked -p hocketd
-cd sdk/web
-npm run example</code></pre>
+          <pre><code>cd sdk/web
+HOCKETD_BIN="$(command -v hocketd)" npm run example</code></pre>
         </div>
         <p>Choose <strong>Run task</strong> to see a mock wait and read stdout. The example starts a local daemon and proxies requests on the same origin. See the <a href="{{repo}}/blob/main/sdk/web/README.md">Web SDK guide</a> for installation and event streaming.</p>
       </section>
@@ -77,7 +112,7 @@ npm run example</code></pre>
       </section>
       <section id="scheduling">
         <h2>How many tasks can run together?</h2>
-        <p>A running command needs one CPU slot and one I/O slot. With the default four CPU and two I/O slots, at most two tasks run commands concurrently. Queued tasks hold neither slot. Run <code>./target/debug/hocket metrics</code> to see current usage.</p>
+        <p>A running command needs one CPU slot and one I/O slot. With the default four CPU and two I/O slots, at most two tasks run commands concurrently. Queued tasks hold neither slot. Run <code>hocket metrics</code> to see current usage.</p>
         <h3>When an agent needs a model reply</h3>
         <p>Save the first task’s output, call your model from the client, then submit a second task with the context it needs. That frees both slots during the wait. A model request made inside a shell command holds both slots. The built-in <code>--llm-wait-ms</code> step simulates a wait after commands finish.</p>
         <p>Each submission gets a fresh checkout by default. Export patches you need before cleanup. To inspect files in place, set <code>keep_worktree</code> and plan to clean up later.</p>
