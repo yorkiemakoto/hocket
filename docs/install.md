@@ -6,32 +6,31 @@ configuring an agent or sending code to a model.
 
 ## Homebrew
 
-This repository doubles as the tap. Add it once, using the full Git URL.
+This repository doubles as the tap. Add it once using the full Git URL.
+Homebrew selects the archive for your OS and CPU, verifies its SHA-256
+against the [tap formula](../Formula/hocket.rb) and installs both
+`hocket` and `hocketd`. The stable release needs no Rust toolchain.
 
 ```sh
 brew tap yorkiemakoto/hocket https://github.com/yorkiemakoto/hocket.git
-```
-
-Until the first stable formula lands, build the current main branch with
-Homebrew. This path needs a compiler and installs Rust as a build dependency.
-
-```sh
-brew install --HEAD yorkiemakoto/hocket/hocket
+brew install yorkiemakoto/hocket/hocket
 hocket demo
 ```
 
-Once the [tap formula](../Formula/hocket.rb) lists a stable version, use
-`brew install yorkiemakoto/hocket/hocket` for the prebuilt pair. Homebrew
-selects the OS and CPU and checks the archive against the pinned SHA-256.
-To switch from HEAD, uninstall the HEAD build first. Remove the tools with
-`brew uninstall yorkiemakoto/hocket/hocket` and `brew untap yorkiemakoto/hocket`.
-No service starts automatically.
+No service starts automatically. To upgrade, run `brew update` and
+`brew upgrade yorkiemakoto/hocket/hocket`. To remove both tools and
+the tap, run `brew uninstall yorkiemakoto/hocket/hocket` followed by
+`brew untap yorkiemakoto/hocket`.
+
+For a development build, `brew install --HEAD yorkiemakoto/hocket/hocket`
+compiles the main branch and installs Rust as a build dependency.
+To switch from HEAD to stable, run `brew update`, uninstall the HEAD
+build, then run the stable install command above.
 
 ## Release archives
 
-Tagged builds appear on [GitHub Releases](https://github.com/yorkiemakoto/hocket/releases).
-If there is no release yet, use Homebrew HEAD or [build locally](#from-source).
-Each release includes `SHA256SUMS` and a compressed archive per target.
+The [latest release](https://github.com/yorkiemakoto/hocket/releases/latest)
+includes `SHA256SUMS` and a compressed archive per target.
 
 | System | `uname -m` | Archive suffix | Build host |
 | --- | --- | --- | --- |
