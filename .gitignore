@@ -1,4 +1,5 @@
 /target
+/dist/
 .hocket/
 
 # Generated GitHub Pages website

@@ -17,6 +17,7 @@
     <div class="article">
       <section id="install">
         <h2>Install and run</h2>
+        <p>To compare local workspace storage first, follow the <a href="{{docs}}install.md">Homebrew and binary installation guide</a> and run <code>hocket demo</code>. You can run the demo offline without starting the daemon.</p>
         <p>On macOS or Linux, install stable Rust with Cargo, a C compiler for bundled SQLite, and Git. Run these commands on a trusted machine. The daemon listens on <code>127.0.0.1:8787</code> by default. Add <code>--token-file PATH</code> to require a bearer token.</p>
         {{setup}}
         <p>Using DeepSeek Harness? <a href="{{root}}dsh/#install">Install the DSH plugin</a> and use its workspace-enabled daemon configuration. The quickstart above keeps task state in memory.</p>

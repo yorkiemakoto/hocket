@@ -35,6 +35,34 @@ cargo build --workspace --locked
 The [quickstart](README.md#quickstart) uses curl and jq to inspect two tasks
 sharing one CPU and one I/O slot.
 
+## Release packages
+
+[Release packages](.github/workflows/release.yml) builds `hocket` and
+`hocketd` natively on macOS and Linux for ARM64 and x86-64. CLI and packaging
+pull requests and manual runs produce a downloadable `hocket-release`
+artifact. They have read-only repository access. Each runner extracts its
+archive outside the checkout and runs both version checks and `hocket demo`.
+The assembly job checks the complete set and tests the generated Homebrew
+formula against the local archive on Apple Silicon.
+
+For a local package, build with `cargo build --release --locked -p hocket-cli -p hocketd`
+and run `python3 scripts/release.py package --target "$(rustc -vV | sed -n 's/^host: //p')"`.
+To regenerate the release metadata, place all four native archives in `dist/`
+and run `python3 scripts/release.py assemble` from the same commit.
+
+1. Review a dry run on the intended commit. Confirm the version of both
+   packages in the workspace and the locked dependency graph.
+2. When ready to publish, push a stable `vMAJOR.MINOR.PATCH` tag matching
+   that version. Only a tag push can publish the checked archives,
+   `SHA256SUMS` and `hocket.rb`. The release job requires contents write
+   access and an existing tag. Never replace a published tag.
+3. To promote the stable tap, download `hocket.rb` from that release,
+   compare its four digests with `SHA256SUMS` and submit the file as
+   `Formula/hocket.rb` in a follow-up PR. Use the published checksums,
+   since rebuilding can change the archive. The workflow never writes
+   directly to `main`. Before the first promotion, the tap offers
+   [HEAD builds](docs/install.md#homebrew).
+
 ## Testing
 
 ```bash
